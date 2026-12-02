@@ -7,10 +7,11 @@ use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
-use stripsmith_app::DocId;
+use stripsmith_app::{DocId, Row};
 use stripsmith_model::validate;
 use stripsmith_render::PreviewOptions;
 
+use crate::data_panel::row_hash;
 use crate::interact::{self, Drag, DragKind, Handle};
 use crate::mapping::{LabelLayout, Mapping};
 use crate::state::{Editor, MAX_ZOOM, MIN_ZOOM};
@@ -23,10 +24,14 @@ const FIT_PADDING: f32 = 48.0;
 /// Overhang of snap guides beyond the label, points.
 const GUIDE_OVERHANG: f32 = 12.0;
 
-/// Rendered preview of the document's current revision.
+/// Rendered preview of the document's current revision with the selected
+/// data row.
 #[derive(Default)]
 pub struct PreviewCache {
-    key: Option<(DocId, u64)>,
+    /// Document, revision and hash of the bound row values.
+    key: Option<(DocId, u64, u64)>,
+    /// Row values of the last render.
+    pub data: Row,
     texture: Option<TextureHandle>,
     /// Model validation, missing asset and render issues of the revision.
     pub issue_count: usize,
@@ -59,16 +64,19 @@ impl CanvasState {
     }
 }
 
-/// Re-renders the preview texture when the document revision changed.
+/// Re-renders the preview texture when the document revision or the
+/// selected row's values changed.
 pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
     let info = editor.info();
-    let key = (info.id.clone(), info.revision);
+    let data = editor.data.selected_data();
+    let key = (info.id.clone(), info.revision, row_hash(&data));
     if editor.preview.key.as_ref() == Some(&key) {
         return;
     }
     let cache = &mut editor.preview;
     cache.key = Some(key);
     cache.error = None;
+    cache.data = data.clone();
 
     let template = editor
         .workspace
@@ -86,7 +94,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
         .unwrap_or(0);
 
     let started = Instant::now();
-    match editor.workspace.render_labels(&editor.doc, &[]) {
+    match editor.workspace.render_labels(&editor.doc, &[data]) {
         Ok(labels) => {
             let Some(label) = labels.into_iter().next() else {
                 return;

@@ -1,16 +1,17 @@
 //! Inspector forms of each element kind, and the placeholder hint and
 //! field menu below placeholder-capable fields.
 
-use eframe::egui::{self, Id, RichText, ScrollArea, Ui};
+use eframe::egui::{self, Id, RichText, Ui};
 use egui_phosphor::regular as icon;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use stripsmith_model::{
-    AlignH, AlignV, BarcodeProps, Command, Dither, Element, ElementKind, FontSize, ImageFit,
-    ImageProps, LineDirection, LineProps, QrEcc, QrProps, RectProps, Symbology, TextProps,
-    placeholders,
+    AlignH, AlignV, BarcodeProps, Command, Dither, Element, ElementKind, FontRef, FontSize,
+    ImageFit, ImageProps, LineDirection, LineProps, QrEcc, QrProps, RectProps, Symbology,
+    TextProps, placeholders,
 };
 
+use crate::fonts;
 use crate::inspector::{Form, grid, row_label};
 use crate::state::Editor;
 use crate::theme::{self, IconButton};
@@ -20,20 +21,8 @@ use crate::tools;
 /// inspector's default width, so the panel does not grow with the
 /// selection.
 const COMBO_WIDTH: f32 = 136.0;
-/// Width of the font family field, points.
-const FAMILY_WIDTH: f32 = 128.0;
-
-const WEIGHTS: [(u16, &str); 9] = [
-    (100, "Thin"),
-    (200, "Extra light"),
-    (300, "Light"),
-    (400, "Regular"),
-    (500, "Medium"),
-    (600, "Semibold"),
-    (700, "Bold"),
-    (800, "Extra bold"),
-    (900, "Black"),
-];
+/// Width of the font family button, points.
+const FAMILY_WIDTH: f32 = 168.0;
 
 const SYMBOLOGIES: [(Symbology, &str); 9] = [
     (Symbology::Code128, "Code 128"),
@@ -252,50 +241,49 @@ fn text(ui: &mut Ui, form: &mut Form<'_>, id: &str, t: &TextProps) {
     theme::section_heading(ui, "Font");
     grid("font-grid").show(ui, |ui| {
         let label = row_label(ui, "Family");
-        ui.horizontal(|ui| {
-            // A fixed width: widths derived from the grid's available
-            // width grow the column every frame.
-            ui.allocate_ui(egui::vec2(FAMILY_WIDTH, 24.0), |ui| {
-                form.text(ui, ("family", id), &t.font.family, false, |s| {
-                    update(id, "font", json!({ "family": s }))
-                })
-                .labelled_by(label);
-            });
-            let families = form.families.clone();
-            ui.menu_button(icon::CARET_DOWN, |ui| {
-                ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                    for f in &families {
-                        if ui.selectable_label(*f == t.font.family, f).clicked() {
-                            if *f != t.font.family {
-                                form.immediate
-                                    .push(update(id, "font", json!({ "family": f })));
-                            }
-                            ui.close();
-                        }
-                    }
-                });
-            })
-            .response
-            .on_hover_text("Font families");
-        });
+        if let Some(change) = fonts::family_selector(
+            ui,
+            form.fonts,
+            form.workspace,
+            form.doc,
+            &t.font,
+            label,
+            FAMILY_WIDTH,
+        ) {
+            form.immediate.push(update(id, "font", change));
+        }
         ui.end_row();
 
+        let info = form.fonts.family(&t.font.family).cloned();
         let label = row_label(ui, "Weight");
         ui.horizontal(|ui| {
-            let mut weights: Vec<(u16, &str)> = WEIGHTS.to_vec();
-            if !weights.iter().any(|(w, _)| *w == t.font.weight) {
-                weights.push((t.font.weight, "Custom"));
-            }
+            let weights = fonts::weight_choices(info.as_ref(), t.font.weight);
+            let options: Vec<(u16, &str)> = weights.iter().map(|(w, n)| (*w, n.as_str())).collect();
             let weight = t.font.weight;
-            if let Some(w) = choice_sized(ui, ("weight", id), label, weight, &weights, 104.0) {
+            if let Some(w) = choice_sized(ui, ("weight", id), label, weight, &options, 112.0) {
                 form.immediate
                     .push(update(id, "font", json!({ "weight": w })));
             }
+            let has_italic = info
+                .as_ref()
+                .is_none_or(|f| f.faces.iter().any(|face| face.italic));
             let mut italic = t.font.italic;
-            if ui.checkbox(&mut italic, "Italic").changed() {
+            let r = ui
+                .add_enabled(
+                    has_italic || italic,
+                    egui::Checkbox::new(&mut italic, "Italic"),
+                )
+                .on_disabled_hover_text("The family has no italic face");
+            if r.changed() {
                 form.immediate
                     .push(update(id, "font", json!({ "italic": italic })));
             }
+        });
+        ui.end_row();
+
+        row_label(ui, "Face");
+        face_note(ui, info.as_ref(), &t.font, |face| {
+            form.fonts.is_embedded_face(face)
         });
         ui.end_row();
 
@@ -376,6 +364,59 @@ fn text(ui: &mut Ui, form: &mut Form<'_>, id: &str, t: &TextProps) {
         }
         ui.end_row();
     });
+}
+
+/// Shows where the element's face comes from and its embedding licence.
+fn face_note(
+    ui: &mut Ui,
+    info: Option<&stripsmith_render::FontFamilyInfo>,
+    font: &FontRef,
+    embedded: impl Fn(&stripsmith_render::FaceInfo) -> bool,
+) {
+    let p = theme::current(ui);
+    let generic = fonts::GENERIC_FAMILIES
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(font.family.trim()));
+    let (text, color, hover) =
+        match info.and_then(|f| fonts::nearest_face(f, font.weight, font.italic)) {
+            _ if generic => (
+                "Generic family".to_owned(),
+                p.text_weak,
+                "Resolved to an installed family when rendering; not embedded".to_owned(),
+            ),
+            None => (
+                format!("{}  Not installed", icon::WARNING),
+                p.warn,
+                "Renders with the sans-serif fallback".to_owned(),
+            ),
+            Some(face) => {
+                let (origin, source) = match &face.source {
+                    stripsmith_render::FontSource::Embedded { file_name } if embedded(face) => {
+                        ("Embedded", file_name.clone())
+                    }
+                    stripsmith_render::FontSource::Embedded { file_name } => {
+                        ("Installed", file_name.clone())
+                    }
+                    stripsmith_render::FontSource::System { path } => ("Installed", path.clone()),
+                };
+                let restricted = face.embedding == stripsmith_render::Embedding::Restricted;
+                (
+                    format!(
+                        "{}  {origin}, {}",
+                        if restricted {
+                            icon::LOCK
+                        } else {
+                            icon::SEAL_CHECK
+                        },
+                        fonts::embedding_text(face.embedding)
+                    ),
+                    if restricted { p.warn } else { p.text_weak },
+                    format!("{}\n{source}", face.post_script_name),
+                )
+            }
+        };
+    ui.label(RichText::new(text).small().color(color))
+        .on_hover_text(hover);
 }
 
 fn barcode(ui: &mut Ui, form: &mut Form<'_>, id: &str, b: &BarcodeProps) {

@@ -7,26 +7,32 @@
 //! [`tools`] (element creation), [`snap`] (snapping), [`actions`] (edit
 //! actions), [`clipboard`] (copy and paste), [`live`] (live re-render),
 //! [`mapping`] (mm ↔ screen), [`inspector`] and [`properties`] (property
-//! forms), [`fields`] (fields editor), [`files`] (dialogs, open/save) and
-//! [`prefs`] (persisted preferences).
+//! forms), [`fonts`] (font selector), [`products`] (tape product picker),
+//! [`fields`] (fields editor), [`data_panel`] (data rows, batch preview),
+//! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences) and
+//! [`ui_font`] (UI font preparation).
 
 pub mod actions;
 pub mod app;
 pub mod canvas;
 pub mod clipboard;
+pub mod data_panel;
 pub mod fields;
 pub mod files;
+pub mod fonts;
 pub mod inspector;
 pub mod interact;
 pub mod live;
 pub mod mapping;
 pub mod prefs;
+pub mod products;
 pub mod properties;
 pub mod snap;
 pub mod state;
 pub mod theme;
 pub mod toolbar;
 pub mod tools;
+pub mod ui_font;
 
 pub use app::{AppOptions, StripsmithApp};
 

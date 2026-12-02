@@ -204,9 +204,13 @@ pub(crate) fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
 pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = theme::current(ui);
     ui.add(
-        egui::Button::new(RichText::new(text).color(p.on_accent).strong())
-            .fill(p.accent)
-            .min_size(egui::vec2(88.0, 28.0)),
+        egui::Button::new(
+            RichText::new(text)
+                .color(p.on_accent)
+                .family(theme::semibold()),
+        )
+        .fill(p.accent)
+        .min_size(egui::vec2(88.0, 28.0)),
     )
 }
 

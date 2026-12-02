@@ -13,7 +13,7 @@ use stripsmith_app::{Workspace, WorkspaceOptions};
 use crate::files::{self, Action, FileState, UNTITLED};
 use crate::prefs::{self, Prefs};
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View};
-use crate::{canvas, fields, inspector, theme, toolbar};
+use crate::{canvas, data_panel, fields, inspector, theme, toolbar};
 
 /// Start-up options.
 #[derive(Debug, Clone, Default)]
@@ -228,6 +228,7 @@ impl eframe::App for StripsmithApp {
             .size_range(240.0..=440.0)
             .frame(bar.inner_margin(Margin::same(theme::PANEL_MARGIN)))
             .show(ui, |ui| inspector::show(ui, &mut self.editor));
+        data_panel::show(ui, &mut self.editor);
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.error_banner(ui);
             canvas::show(ui, &mut self.editor);

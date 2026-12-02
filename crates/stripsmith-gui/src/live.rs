@@ -1,16 +1,14 @@
 //! Live re-render of the label while frames are dragged.
 //!
-//! `Workspace` renders only open documents, so a drag renders a hidden
-//! draft document: a copy of the template and its assets, whose frames
-//! follow the pointer. The draft closes when the drag ends. Documents with
-//! embedded fonts stay on the texture-cut preview, since the draft cannot
-//! carry their fonts.
+//! A drag renders an edited copy of the template, whose frames follow the
+//! pointer, with the document's assets and embedded fonts
+//! (`Workspace::render_template`); the document changes only when the drag
+//! ends.
 
 use std::time::Instant;
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use stripsmith_app::{DocId, Workspace};
-use stripsmith_model::{Command, Frame};
+use stripsmith_model::{Frame, Template};
 use stripsmith_render::PreviewOptions;
 
 use crate::mapping::LabelLayout;
@@ -22,7 +20,6 @@ pub const LIVE_LIMIT_MS: f32 = 15.0;
 /// Draft render of a drag in progress.
 #[derive(Default)]
 pub struct LiveRender {
-    draft: Option<DocId>,
     /// Frames of the last draft render.
     frames: Vec<(String, Frame)>,
     /// Preview of the draft with its layout, which differs from the
@@ -35,17 +32,23 @@ pub struct LiveRender {
 impl LiveRender {
     /// Returns whether a draft preview is ready to paint.
     pub fn is_showing(&self) -> bool {
-        self.draft.is_some() && self.texture.is_some()
+        self.texture.is_some()
     }
 
-    /// Closes the draft document and drops the preview.
-    pub fn discard(&mut self, workspace: &mut Workspace) {
-        if let Some(id) = self.draft.take() {
-            // The draft was never saved; closing cannot lose work.
-            let _ = workspace.close(&id);
-        }
+    /// Drops the draft preview at the end of a drag.
+    pub fn discard(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Returns the template with the drag's frames applied; `None` when an
+/// element no longer exists.
+fn draft(template: &Template, frames: &[(String, Frame)]) -> Option<Template> {
+    let mut t = template.clone();
+    for (id, frame) in frames {
+        t.elements.iter_mut().find(|e| e.id == *id)?.frame = *frame;
+    }
+    Some(t)
 }
 
 /// Renders the drag's frames into the draft preview when the document
@@ -55,55 +58,31 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, frames: &[(String, Frame
         .preview
         .render_ms
         .is_some_and(|ms| ms < LIVE_LIMIT_MS);
-    if editor.live.off || !fast {
-        return editor.live.is_showing();
-    }
-    if editor.live.frames == frames {
+    if editor.live.off || !fast || editor.live.frames == frames {
         return editor.live.is_showing();
     }
     let started = Instant::now();
-    if editor.live.draft.is_none() && !open_draft(editor) {
-        editor.live.off = true;
-        return false;
-    }
-    let Some(draft) = editor.live.draft.clone() else {
-        return false;
-    };
-    let commands = frames
-        .iter()
-        .map(|(id, frame)| Command::SetFrame {
-            id: id.clone(),
-            frame: *frame,
-        })
-        .collect();
-    if editor.workspace.apply(&draft, commands).is_err() {
+    let Some(template) = draft(editor.template(), frames) else {
         editor.live.off = true;
         return editor.live.is_showing();
-    }
+    };
     editor.live.frames = frames.to_vec();
-    let label = match editor.workspace.render_labels(&draft, &[]) {
-        Ok(mut labels) if !labels.is_empty() => labels.remove(0),
-        _ => {
-            editor.live.off = true;
-            return editor.live.is_showing();
-        }
+    let data = editor.data.selected_data();
+    let layout = editor
+        .profile()
+        .and_then(|profile| LabelLayout::new(&template, &profile));
+    let label = editor
+        .workspace
+        .render_template(&editor.doc, &template, &data);
+    let (Ok(label), Some(layout)) = (label, layout) else {
+        editor.live.off = true;
+        return editor.live.is_showing();
     };
     let img = label.preview(&PreviewOptions {
         scale: 1.0,
         show_printable_area: false,
         show_margins: false,
     });
-    let layout = match (
-        editor.workspace.template(&draft),
-        editor.workspace.profile(&draft),
-    ) {
-        (Ok(t), Ok(p)) => LabelLayout::new(t, &p),
-        _ => None,
-    };
-    let Some(layout) = layout else {
-        editor.live.off = true;
-        return editor.live.is_showing();
-    };
     let size = [img.width() as usize, img.height() as usize];
     let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     match &mut editor.live.texture {
@@ -124,34 +103,24 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, frames: &[(String, Frame
     true
 }
 
-fn open_draft(editor: &mut Editor) -> bool {
-    let Ok(doc) = editor.workspace.document(&editor.doc) else {
-        return false;
-    };
-    if !doc.resources.fonts.is_empty() {
-        return false;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stripsmith_model::{ElementKind, RectProps};
+
+    #[test]
+    fn draft_moves_frames_and_rejects_unknown_ids() {
+        let mut t = stripsmith_app::new_template("t", 12.0);
+        t.elements.push(stripsmith_model::Element {
+            id: "rect-1".into(),
+            name: None,
+            frame: Frame::new(0.0, 0.0, 5.0, 5.0),
+            kind: ElementKind::Rect(RectProps::default()),
+        });
+        let moved = Frame::new(3.0, 1.0, 5.0, 5.0);
+        let d = draft(&t, &[("rect-1".into(), moved)]).unwrap();
+        assert_eq!(d.elements[0].frame, moved);
+        assert_eq!(t.elements[0].frame, Frame::new(0.0, 0.0, 5.0, 5.0));
+        assert!(draft(&t, &[("nope".into(), moved)]).is_none());
     }
-    let template = doc.template().clone();
-    let assets = doc.resources.assets.clone();
-    let draft = editor
-        .workspace
-        .new_document(template.tape.width_mm, &template.name);
-    let ok = editor
-        .workspace
-        .apply(
-            &draft,
-            vec![Command::ReplaceTemplate {
-                template: Box::new(template),
-            }],
-        )
-        .is_ok()
-        && assets
-            .into_iter()
-            .all(|(path, bytes)| editor.workspace.add_asset(&draft, &path, bytes).is_ok());
-    if !ok {
-        let _ = editor.workspace.close(&draft);
-        return false;
-    }
-    editor.live.draft = Some(draft);
-    true
 }

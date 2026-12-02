@@ -119,7 +119,11 @@ pub fn top(
                 ui.ctx().set_theme(*theme_pref);
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("stripsmith").color(p.text_weak).strong());
+            ui.label(
+                RichText::new("stripsmith")
+                    .color(p.text_weak)
+                    .family(theme::semibold()),
+            );
         });
     });
 }

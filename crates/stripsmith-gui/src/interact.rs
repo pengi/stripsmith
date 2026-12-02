@@ -215,7 +215,7 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
             if drag.kind == DragKind::Marquee {
                 editor.selection = drag.base_selection;
             }
-            editor.live.discard(&mut editor.workspace);
+            editor.live.discard();
             return;
         }
         if response.dragged() {
@@ -465,7 +465,7 @@ fn update_drag(
 }
 
 fn finish_drag(drag: Drag, mapping: &Mapping, editor: &mut Editor) {
-    editor.live.discard(&mut editor.workspace);
+    editor.live.discard();
     match drag.kind {
         DragKind::Move | DragKind::Resize(_) => {
             let commands = drag

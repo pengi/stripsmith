@@ -9,9 +9,12 @@ use stripsmith_model::{Command, DeviceProfile, Template};
 
 use crate::canvas::{CanvasState, PreviewCache};
 use crate::clipboard::Clipboard;
+use crate::data_panel::DataState;
+use crate::fonts::FontsState;
 use crate::inspector::InspectorState;
 use crate::live::LiveRender;
 use crate::prefs::ZoomMode;
+use crate::products::ProductsState;
 use crate::tools::{self, Tool};
 
 /// Default tape width of new documents, mm.
@@ -111,8 +114,12 @@ pub struct Editor {
     pub live: LiveRender,
     /// Zoom mode of newly opened documents.
     pub zoom_mode: ZoomMode,
-    /// Font family names of the open document, listed once per document.
-    font_families: Option<(DocId, Vec<String>)>,
+    /// Font catalogue and samples of the font selector.
+    pub fonts: FontsState,
+    /// Tape catalogue of the product picker.
+    pub products: ProductsState,
+    /// Data rows of the data panel; session data, not in the template.
+    pub data: DataState,
 }
 
 impl Editor {
@@ -132,30 +139,10 @@ impl Editor {
             clipboard: Clipboard::default(),
             live: LiveRender::default(),
             zoom_mode: ZoomMode::Fit,
-            font_families: None,
+            fonts: FontsState::default(),
+            products: ProductsState::default(),
+            data: DataState::default(),
         }
-    }
-
-    /// Returns the font families available to the document: generic
-    /// families first, then installed, workspace and embedded families.
-    pub fn font_families(&mut self) -> &[String] {
-        let stale = self
-            .font_families
-            .as_ref()
-            .is_none_or(|(doc, _)| *doc != self.doc);
-        if stale {
-            let mut names: Vec<String> = ["sans-serif", "serif", "monospace"]
-                .map(str::to_owned)
-                .into();
-            if let Ok(families) = self.workspace.fonts(None, Some(&self.doc)) {
-                names.extend(families.into_iter().map(|f| f.family));
-            }
-            self.font_families = Some((self.doc.clone(), names));
-        }
-        self.font_families
-            .as_ref()
-            .map(|(_, names)| names.as_slice())
-            .unwrap_or(&[])
     }
 
     pub fn template(&self) -> &Template {
@@ -263,7 +250,10 @@ impl Editor {
         self.canvas = CanvasState::default();
         self.inspector = InspectorState::default();
         self.tool = Tool::Select;
-        self.live.discard(&mut self.workspace);
+        self.live.discard();
+        self.fonts.invalidate();
+        self.fonts.last_embed = None;
+        self.data.reset();
     }
 
     /// Drops selected ids whose elements no longer exist (after undo,

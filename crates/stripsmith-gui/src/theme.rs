@@ -1,6 +1,7 @@
 //! Design tokens, their application to egui styles, and the icon button
 //! widget shared by toolbars and the tool palette.
 
+use crate::ui_font;
 use eframe::egui::{
     self, Color32, CornerRadius, FontFamily, FontId, Margin, Response, Sense, Shadow, Stroke,
     TextStyle, Theme, ThemePreference, Ui, Vec2, Visuals, Widget, WidgetInfo,
@@ -109,21 +110,46 @@ pub fn install(ctx: &egui::Context, preference: ThemePreference) {
     ctx.set_theme(preference);
 }
 
-/// Returns egui's default fonts with the Phosphor icon font as the second
-/// proportional font, so icons mix into ordinary labels without shadowing
-/// text glyphs.
+/// Inter 4.1 (SIL OFL 1.1, `assets/fonts/OFL-Inter.txt`): the UI font, the
+/// static TTFs of `extras/ttf` in the release archive `Inter-4.1.zip`.
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+/// Family name of the semibold UI face, for headings.
+const SEMIBOLD: &str = "semibold";
+
+/// Returns the font family of headings and titles.
+pub fn semibold() -> FontFamily {
+    FontFamily::Name(SEMIBOLD.into())
+}
+
+/// Returns Inter for every family, with the Phosphor icon font behind it,
+/// so icons mix into ordinary labels (see [`ui_font`]).
+/// Monospace text uses Inter as well; the UI bundles no monospace face.
 fn fonts() -> egui::FontDefinitions {
     // egui-phosphor 0.14 builds against an older egui; only its font bytes
     // and glyph constants are used, so the egui versions need not match.
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
+    for (name, bytes) in [("inter", INTER_REGULAR), ("inter-semibold", INTER_SEMIBOLD)] {
+        // Inter's own PUA glyphs would shadow the icons behind it.
+        let data = match ui_font::without_private_use(bytes) {
+            Some(patched) => egui::FontData::from_owned(patched),
+            None => egui::FontData::from_static(bytes),
+        };
+        fonts.font_data.insert(name.to_owned(), data.into());
+    }
     fonts.font_data.insert(
         "phosphor".to_owned(),
         egui::FontData::from_static(egui_phosphor::Variant::Regular.font_bytes()).into(),
     );
-    if let Some(keys) = fonts.families.get_mut(&FontFamily::Proportional) {
-        let at = keys.len().min(1);
-        keys.insert(at, "phosphor".to_owned());
-    }
+    let regular = vec!["inter".to_owned(), "phosphor".to_owned()];
+    fonts
+        .families
+        .insert(FontFamily::Proportional, regular.clone());
+    fonts.families.insert(FontFamily::Monospace, regular);
+    fonts.families.insert(
+        semibold(),
+        vec!["inter-semibold".to_owned(), "phosphor".to_owned()],
+    );
     fonts
 }
 
@@ -139,10 +165,7 @@ fn apply(style: &mut egui::Style, theme: Theme) {
             TextStyle::Button,
             FontId::new(13.5, FontFamily::Proportional),
         ),
-        (
-            TextStyle::Heading,
-            FontId::new(15.5, FontFamily::Proportional),
-        ),
+        (TextStyle::Heading, FontId::new(15.5, semibold())),
         (
             TextStyle::Monospace,
             FontId::new(12.5, FontFamily::Monospace),
@@ -337,7 +360,7 @@ pub fn section_heading(ui: &mut Ui, text: &str) -> egui::Id {
         .label(
             egui::RichText::new(text.to_uppercase())
                 .size(11.0)
-                .strong()
+                .family(semibold())
                 .color(p.text_weak),
         )
         .id;

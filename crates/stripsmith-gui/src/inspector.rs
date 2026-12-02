@@ -15,8 +15,12 @@ use stripsmith_model::{
     Rotation, TapeSpec, Template,
 };
 
+use stripsmith_app::{DocId, Workspace};
+
 use crate::actions::{self, EditAction};
 use crate::fields::{self, RenamePrompt};
+use crate::fonts::{self, FontsState};
+use crate::products::{self, ProductsState};
 use crate::properties;
 use crate::state::{Editor, round_mm};
 use crate::theme;
@@ -162,12 +166,17 @@ pub(crate) struct Form<'a> {
     pub immediate: Vec<Command>,
     /// Field names of the template, for placeholder hints.
     pub fields: Vec<String>,
-    /// Font families for the family menu.
-    pub families: Vec<String>,
+    /// Workspace and document, for font samples.
+    pub workspace: &'a mut Workspace,
+    pub doc: &'a DocId,
+    pub fonts: &'a mut FontsState,
+    pub products: &'a mut ProductsState,
     /// Element whose image asset the user asked to replace.
     pub replace_image: Option<String>,
     /// Edit action chosen from the inspector's buttons.
     pub action: Option<EditAction>,
+    /// The user asked to embed the template's fonts.
+    pub embed_fonts: bool,
 }
 
 impl Form<'_> {
@@ -247,28 +256,44 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let template = editor.template().clone();
     let profile = editor.profile();
     let selection = editor.selection.clone();
-    let families = match selection.as_slice() {
-        [id] if matches!(
-            template.element(id).map(|e| &e.kind),
-            Some(ElementKind::Text(_))
-        ) =>
-        {
-            editor.font_families().to_vec()
-        }
-        _ => Vec::new(),
-    };
+    let embedded: Vec<(String, usize)> = editor
+        .workspace
+        .document(&editor.doc)
+        .map(|d| {
+            d.resources
+                .fonts
+                .iter()
+                .map(|(name, data)| (name.clone(), data.len()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let doc = editor.doc.clone();
+    // Lists fonts once per document, for the selector and the font status
+    // of the template settings.
+    editor.fonts.families(&mut editor.workspace, &doc);
+    let Editor {
+        inspector,
+        workspace,
+        fonts,
+        products,
+        ..
+    } = editor;
     let mut form = Form {
-        state: &mut editor.inspector,
+        state: inspector,
         immediate: Vec::new(),
         fields: template.fields.iter().map(|f| f.name.clone()).collect(),
-        families,
+        workspace,
+        doc: &doc,
+        fonts,
+        products,
         replace_image: None,
         action: None,
+        embed_fonts: false,
     };
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match selection.as_slice() {
-            [] => template_section(ui, &mut form, &template, profile.as_ref()),
+            [] => template_section(ui, &mut form, &template, profile.as_ref(), &embedded),
             [id] => match template.element(id) {
                 Some(e) => element_section(ui, &mut form, e),
                 None => {
@@ -286,6 +311,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         immediate,
         replace_image,
         action,
+        embed_fonts,
         ..
     } = form;
     let finished = editor.inspector.take_finished();
@@ -304,6 +330,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     }
     if let Some(action) = action {
         actions::perform(ui.ctx(), editor, action);
+    }
+    if embed_fonts {
+        fonts::embed(editor);
     }
 }
 
@@ -362,7 +391,7 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
     let p = theme::current(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new(kind_icon(&e.kind)).size(18.0).color(p.accent));
-        ui.label(RichText::new(kind_name(&e.kind)).strong());
+        ui.label(RichText::new(kind_name(&e.kind)).family(theme::semibold()));
         ui.label(RichText::new(&e.id).color(p.text_weak).small());
     });
     ui.add_space(6.0);
@@ -459,39 +488,10 @@ fn rotation_text(r: Rotation) -> &'static str {
     }
 }
 
-/// Paints a small colour swatch; a checker pattern stands for clear tape.
-fn swatch(ui: &mut Ui, color: &Color) {
-    let p = theme::current(ui);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-    let r = egui::CornerRadius::same(4);
-    match stripsmith_render::color_rgb(color) {
-        Some([red, g, b]) => {
-            ui.painter()
-                .rect_filled(rect, r, egui::Color32::from_rgb(red, g, b));
-        }
-        None => {
-            ui.painter().rect_filled(rect, r, egui::Color32::WHITE);
-            for (dx, dy) in [(0.0, 0.0), (8.0, 8.0)] {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(rect.min + egui::vec2(dx, dy), egui::vec2(8.0, 8.0)),
-                    egui::CornerRadius::ZERO,
-                    egui::Color32::from_gray(200),
-                );
-            }
-        }
-    }
-    ui.painter().rect_stroke(
-        rect,
-        r,
-        egui::Stroke::new(1.0, p.border),
-        egui::StrokeKind::Inside,
-    );
-}
-
 fn color_combo(ui: &mut Ui, salt: &str, label: Id, current: &Color) -> Option<Color> {
     let mut sel = current.clone();
     ui.horizontal(|ui| {
-        swatch(ui, current);
+        products::swatch(ui, current, 16.0);
         egui::ComboBox::from_id_salt(salt)
             .selected_text(current.to_string())
             .width(150.0)
@@ -512,11 +512,12 @@ fn template_section(
     form: &mut Form<'_>,
     t: &Template,
     profile: Option<&DeviceProfile>,
+    embedded: &[(String, usize)],
 ) {
     let p = theme::current(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon::TAG).size(18.0).color(p.accent));
-        ui.label(RichText::new("Template").strong());
+        ui.label(RichText::new("Template").family(theme::semibold()));
     });
     ui.add_space(6.0);
 
@@ -534,6 +535,15 @@ fn template_section(
     });
 
     theme::section_heading(ui, "Target tape");
+    if let Some(product) = products::product_picker(ui, form.products, &t.tape, profile) {
+        form.immediate.push(products::tape_command(
+            t,
+            profile,
+            &product,
+            form.state.scale_on_width_change,
+        ));
+    }
+    ui.add_space(4.0);
     let set_tape = |tape: TapeSpec| Command::SetTape { tape };
     grid("tape-grid").show(ui, |ui| {
         let label = row_label(ui, "Width");
@@ -719,4 +729,9 @@ fn template_section(
     }
 
     fields::section(ui, form, t);
+
+    ui.add_space(6.0);
+    if fonts::template_section(ui, form.fonts, t, embedded) {
+        form.embed_fonts = true;
+    }
 }

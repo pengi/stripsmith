@@ -20,11 +20,23 @@ pub fn harness_with(
     path: Option<PathBuf>,
     theme: ThemePreference,
 ) -> Harness<'static, StripsmithApp> {
+    harness_fonts(path, theme, Vec::new())
+}
+
+/// Returns the app like [`harness_with`] with `extra` font directories
+/// after the render fixtures.
+pub fn harness_fonts(
+    path: Option<PathBuf>,
+    theme: ThemePreference,
+    extra: Vec<PathBuf>,
+) -> Harness<'static, StripsmithApp> {
+    let mut font_dirs = vec![crates_dir().join("stripsmith-render/tests/fixtures/fonts")];
+    font_dirs.extend(extra);
     let options = AppOptions {
         path,
         workspace: WorkspaceOptions {
             system_fonts: false,
-            font_dirs: vec![crates_dir().join("stripsmith-render/tests/fixtures/fonts")],
+            font_dirs,
         },
         theme: Some(theme),
         prefs: Default::default(),
