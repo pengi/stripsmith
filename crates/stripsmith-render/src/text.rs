@@ -233,6 +233,89 @@ pub(crate) fn draw_text(
     out
 }
 
+/// Largest sample width, in pixels; longer samples are cut.
+const MAX_SAMPLE_WIDTH: usize = 2048;
+
+/// Antialiased coverage of one line of text, for font selectors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontSample {
+    pub width: usize,
+    pub height: usize,
+    /// Coverage per pixel, rows top to bottom, 0 (none) to 255 (full).
+    pub alpha: Vec<u8>,
+    /// Family drawn; generic names (`sans-serif`) map to an installed one.
+    pub family: String,
+}
+
+/// Draws `text` on one line at `size_px` in the face `font` resolves to.
+/// Returns `None` for unknown families (no fallback face is drawn), empty
+/// text and sizes outside 1 to 512 px.
+pub(crate) fn draw_sample(
+    store: &mut FontStore,
+    font: &FontRef,
+    text: &str,
+    size_px: f32,
+) -> Option<FontSample> {
+    if text.trim().is_empty() || !(1.0..=512.0).contains(&size_px) {
+        return None;
+    }
+    let resolved = store.resolve(font, "")?;
+    if resolved
+        .notes
+        .iter()
+        .any(|(code, _)| *code == RenderIssueCode::UnknownFontFamily)
+    {
+        return None;
+    }
+    let style = if font.italic {
+        Style::Italic
+    } else {
+        Style::Normal
+    };
+    let attrs = Attrs::new()
+        .family(Family::Name(&resolved.family))
+        .weight(Weight(font.weight))
+        .style(style);
+    let line = text.lines().next().unwrap_or("");
+    let mut buffer = Buffer::new(&mut store.system, Metrics::new(size_px, size_px));
+    buffer.set_wrap(Wrap::None);
+    buffer.set_size(None, None);
+    buffer.set_text(line, &attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(&mut store.system, false);
+    let line_w = buffer
+        .layout_runs()
+        .map(|r| r.line_w)
+        .fold(0.0_f32, f32::max);
+    let (asc, desc) = store.em_metrics(resolved.face);
+    // One pixel of padding keeps antialiased edges inside the image.
+    let width = ((line_w.ceil() as usize) + 2).clamp(1, MAX_SAMPLE_WIDTH);
+    let height = ((asc + desc) * size_px).ceil() as usize + 2;
+    let baseline = (asc * size_px).round() + 1.0;
+    let mut alpha = vec![0_u8; width * height];
+    let FontStore { system, swash, .. } = store;
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            if glyph.glyph_id == 0 {
+                continue;
+            }
+            let physical = glyph.physical((1.0, baseline), 1.0);
+            swash.with_pixels(system, physical.cache_key, Color(0xFF00_0000), |x, y, c| {
+                let (px, py) = (physical.x + x, physical.y + y);
+                if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+                    let a = &mut alpha[py as usize * width + px as usize];
+                    *a = a.saturating_add(c.a());
+                }
+            });
+        }
+    }
+    Some(FontSample {
+        width,
+        height,
+        alpha,
+        family: resolved.family,
+    })
+}
+
 /// Returns the largest size in steps of 0.1 pt, at most `max_pt`, at which
 /// the text fits `area`; [`MIN_FIT_PT`] when nothing fits.
 fn fit_size(store: &mut FontStore, shaper: &mut Shaper, area: &BoxPx, max_pt: f64) -> f64 {
@@ -360,6 +443,25 @@ mod tests {
             one.size_pt,
             two.size_pt
         );
+    }
+
+    #[test]
+    fn sample_draws_known_families_only() {
+        let mut store = store();
+        let font = FontRef::default();
+        let s = draw_sample(&mut store, &font, "Sample", 24.0).unwrap();
+        assert_eq!(s.family, "DejaVu Sans");
+        assert_eq!(s.alpha.len(), s.width * s.height);
+        assert!(s.width > 60 && s.height >= 24, "{}x{}", s.width, s.height);
+        assert!(s.alpha.contains(&255));
+        assert!(s.alpha.iter().any(|a| *a > 0 && *a < 255), "antialiased");
+        let unknown = FontRef {
+            family: "No Such Font".into(),
+            ..FontRef::default()
+        };
+        assert!(draw_sample(&mut store, &unknown, "Sample", 24.0).is_none());
+        assert!(draw_sample(&mut store, &font, " ", 24.0).is_none());
+        assert!(draw_sample(&mut store, &font, "Sample", 0.0).is_none());
     }
 
     #[test]

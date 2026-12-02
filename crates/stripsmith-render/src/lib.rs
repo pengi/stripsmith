@@ -29,9 +29,10 @@ pub use fonts::{Embedding, FaceInfo, FontFamilyInfo, FontFile, FontSource};
 pub use issue::{RenderError, RenderIssue, RenderIssueCode};
 pub use preview::{PreviewOptions, color_rgb, encode_png, preview};
 pub use resources::{MemoryResources, Resources};
+pub use text::FontSample;
 
 use raster::{Coverage, DotFrame, to_bitmap};
-use text::{BoxPx, SizeRule, TextSpec, draw_text};
+use text::{BoxPx, SizeRule, TextSpec, draw_sample, draw_text};
 
 /// Largest element content rasterised, in dots (about a 24 mm × 3 m frame).
 const MAX_CONTENT_DOTS: usize = 64 * 1024 * 1024;
@@ -126,6 +127,14 @@ impl Renderer {
     /// bundle. `None` for generic (`sans-serif`, ...) and unknown families.
     pub fn font_file_for(&mut self, font: &FontRef) -> Option<FontFile> {
         self.fonts.font_file(font)
+    }
+
+    /// Draws `text` on one line in the face `font` resolves to, antialiased,
+    /// for font selectors. `None` for unknown families, empty text and
+    /// sizes outside 1 to 512 px. Fonts come from the last
+    /// [`Renderer::load_fonts`] or render.
+    pub fn font_sample(&mut self, font: &FontRef, text: &str, size_px: f32) -> Option<FontSample> {
+        draw_sample(&mut self.fonts, font, text, size_px)
     }
 
     /// Binds `data` into the template's placeholders and renders the label

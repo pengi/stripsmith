@@ -164,6 +164,78 @@ fn embed_fonts_copies_used_faces() {
 }
 
 #[test]
+fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("embedded.strip");
+    {
+        let mut ws = workspace();
+        let id = ws.new_document(12.0, "t");
+        ws.apply(&id, vec![text("{{ name }}", "DejaVu Sans")])
+            .unwrap();
+        ws.apply(
+            &id,
+            vec![Command::AddField {
+                field: stripsmith_model::Field::new("name"),
+                index: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(ws.embed_fonts(&id).unwrap().embedded, ["DejaVuSans.ttf"]);
+        ws.save(&id, Some(&path)).unwrap();
+    }
+    // No installed or workspace fonts: only the embedded face can draw.
+    let mut ws = Workspace::new(WorkspaceOptions {
+        system_fonts: false,
+        font_dirs: Vec::new(),
+    })
+    .unwrap();
+    let id = ws.open(&path).unwrap();
+    let before = ws.template(&id).unwrap().clone();
+    let revision = ws.list()[0].revision;
+
+    let mut edited = before.clone();
+    edited.elements[0].frame.x = 10.0;
+    let mut data = Map::new();
+    data.insert("name".into(), json!("Ada"));
+    let label = ws.render_template(&id, &edited, &data).unwrap();
+    assert!(label.issues.is_empty(), "{:?}", label.issues);
+    let own = ws.render_labels(&id, &[data.clone()]).unwrap().remove(0);
+    assert_ne!(label.bitmap, own.bitmap, "edited frame renders elsewhere");
+    let preview = ws
+        .preview_template(&id, &edited, &data, PreviewRequest::default())
+        .unwrap();
+    assert!(preview.issues.is_empty(), "{:?}", preview.issues);
+
+    assert_eq!(ws.template(&id).unwrap(), &before);
+    assert_eq!(ws.list()[0].revision, revision);
+    assert!(!ws.list()[0].dirty);
+    assert!(!ws.list()[0].can_undo);
+
+    // Missing required value fails like a document render.
+    let err = ws.render_template(&id, &edited, &Map::new()).unwrap_err();
+    assert!(err.to_string().contains("name"), "{err}");
+    let err = ws
+        .render_template(&DocId::from("doc-9"), &edited, &data)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[workspace error]: Unknown document `doc-9`"
+    );
+
+    let sample = ws
+        .font_sample(Some(&id), &FontRef::default(), "DejaVu Sans", 20.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sample.family, "DejaVu Sans");
+    assert!(
+        ws.font_sample(None, &FontRef::default(), "x", 20.0)
+            .unwrap()
+            .is_none(),
+        "no fonts without the document"
+    );
+}
+
+#[test]
 fn validate_reports_tape_mismatch_and_rows() {
     let mut ws = workspace();
     let id = ws.new_document(12.0, "t");

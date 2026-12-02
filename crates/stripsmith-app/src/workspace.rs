@@ -17,8 +17,8 @@ use stripsmith_model::{
     validate,
 };
 use stripsmith_render::{
-    FontFamilyInfo, MemoryResources, PreviewOptions, RenderedLabel, Renderer, RendererOptions,
-    Resources, encode_png,
+    FontFamilyInfo, FontSample, MemoryResources, PreviewOptions, RenderedLabel, Renderer,
+    RendererOptions, Resources, encode_png,
 };
 
 use crate::check::check_template;
@@ -263,6 +263,35 @@ fn numbered(rows: &[Row]) -> Vec<(usize, Row)> {
         .enumerate()
         .map(|(i, r)| (i + 1, r))
         .collect()
+}
+
+fn check_scale(scale: f32) -> Result<()> {
+    if scale > 0.0 && scale <= MAX_PREVIEW_SCALE {
+        Ok(())
+    } else {
+        Err(AppError::workspace(format!(
+            "Invalid scale {scale}, expected above 0 and at most {MAX_PREVIEW_SCALE}"
+        )))
+    }
+}
+
+fn preview_outcome(label: RenderedLabel, request: PreviewRequest) -> Result<PreviewOutcome> {
+    let image = label.preview(&PreviewOptions {
+        scale: request.scale,
+        show_printable_area: request.overlays,
+        show_margins: request.overlays,
+    });
+    Ok(PreviewOutcome {
+        png: encode_png(&image)?,
+        width: image.width(),
+        height: image.height(),
+        length_mm: label.length_mm,
+        issues: label
+            .issues
+            .into_iter()
+            .map(|i| Issue::from_render(i, None))
+            .collect(),
+    })
 }
 
 fn is_ext(path: &Path, ext: &str) -> bool {
@@ -589,14 +618,76 @@ impl Workspace {
     }
 
     fn render_at(&mut self, idx: usize, data: &Map<String, Value>) -> Result<RenderedLabel> {
+        self.render_with(idx, None, data)
+    }
+
+    /// Renders `template` (the document's own when `None`) with the
+    /// document's assets and fonts.
+    fn render_with(
+        &mut self,
+        idx: usize,
+        template: Option<&Template>,
+        data: &Map<String, Value>,
+    ) -> Result<RenderedLabel> {
         let doc = &self.docs[idx].1;
-        let template = &doc.document.template;
+        let template = template.unwrap_or(&doc.document.template);
         let profile = profile_of(template)?;
         let resources = Layered {
             doc: &doc.resources,
             extra: &self.extra_fonts,
         };
         Ok(self.renderer.render(template, data, &profile, &resources)?)
+    }
+
+    /// Renders `template` with `data` bound, using the assets and embedded
+    /// fonts of document `id`. The document stays unchanged; front ends
+    /// render edits in progress (a drag) this way before applying them.
+    pub fn render_template(
+        &mut self,
+        id: &DocId,
+        template: &Template,
+        data: &Map<String, Value>,
+    ) -> Result<RenderedLabel> {
+        let idx = self.index(id)?;
+        self.render_with(idx, Some(template), data)
+    }
+
+    /// Renders `template` like [`Workspace::render_template`] and returns
+    /// it as PNG like [`Workspace::render_preview`].
+    pub fn preview_template(
+        &mut self,
+        id: &DocId,
+        template: &Template,
+        data: &Map<String, Value>,
+        request: PreviewRequest,
+    ) -> Result<PreviewOutcome> {
+        let idx = self.index(id)?;
+        check_scale(request.scale)?;
+        let label = self.render_with(idx, Some(template), data)?;
+        preview_outcome(label, request)
+    }
+
+    /// Draws `text` on one line in the face `font` resolves to, for font
+    /// selectors; with `doc`, that document's embedded fonts take part.
+    /// `None` for unknown families, empty text and sizes outside 1 to
+    /// 512 px. See [`Renderer::font_sample`].
+    pub fn font_sample(
+        &mut self,
+        doc: Option<&DocId>,
+        font: &FontRef,
+        text: &str,
+        size_px: f32,
+    ) -> Result<Option<FontSample>> {
+        let empty = MemoryResources::default();
+        let doc_res = match doc {
+            Some(id) => &self.docs[self.index(id)?].1.resources,
+            None => &empty,
+        };
+        self.renderer.load_fonts(&Layered {
+            doc: doc_res,
+            extra: &self.extra_fonts,
+        });
+        Ok(self.renderer.font_sample(font, text, size_px))
     }
 
     /// Renders the label with `data` bound and returns it as PNG.
@@ -607,29 +698,9 @@ impl Workspace {
         request: PreviewRequest,
     ) -> Result<PreviewOutcome> {
         let idx = self.index(id)?;
-        if !(request.scale > 0.0 && request.scale <= MAX_PREVIEW_SCALE) {
-            return Err(AppError::workspace(format!(
-                "Invalid scale {}, expected above 0 and at most {MAX_PREVIEW_SCALE}",
-                request.scale
-            )));
-        }
+        check_scale(request.scale)?;
         let label = self.render_at(idx, data)?;
-        let image = label.preview(&PreviewOptions {
-            scale: request.scale,
-            show_printable_area: request.overlays,
-            show_margins: request.overlays,
-        });
-        Ok(PreviewOutcome {
-            png: encode_png(&image)?,
-            width: image.width(),
-            height: image.height(),
-            length_mm: label.length_mm,
-            issues: label
-                .issues
-                .into_iter()
-                .map(|i| Issue::from_render(i, None))
-                .collect(),
-        })
+        preview_outcome(label, request)
     }
 
     /// Renders one label per row (no rows: one label with field defaults).

@@ -1,4 +1,5 @@
-//! Reads data rows from CSV or JSON files and applies `--set` overrides.
+//! Reads data rows from CSV or JSON files, writes them as CSV and applies
+//! `--set` overrides.
 
 use std::path::Path;
 
@@ -101,6 +102,33 @@ fn read_json(path: &Path) -> Result<Vec<Row>, AppError> {
         .collect()
 }
 
+/// Returns `rows` as CSV text: a header of `columns`, then one record per
+/// row. Values that are not strings are written as JSON; absent values as
+/// empty cells. Keys outside `columns` are left out.
+pub fn rows_to_csv(columns: &[String], rows: &[Row]) -> Result<String, AppError> {
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    let invalid = |e: csv::Error| AppError::Data(format!("Cannot write CSV: {e}"));
+    writer.write_record(columns).map_err(invalid)?;
+    for row in rows {
+        let record = columns.iter().map(|c| match row.get(c) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+        });
+        writer.write_record(record).map_err(invalid)?;
+    }
+    let bytes = writer
+        .into_inner()
+        .map_err(|e| AppError::Data(format!("Cannot write CSV: {e}")))?;
+    String::from_utf8(bytes).map_err(|e| AppError::Data(format!("Cannot write CSV: {e}")))
+}
+
+/// Writes `rows` to a CSV file; see [`rows_to_csv`].
+pub fn write_csv(path: &Path, columns: &[String], rows: &[Row]) -> Result<(), AppError> {
+    let text = rows_to_csv(columns, rows)?;
+    crate::state::write_atomic(path, text.as_bytes())
+}
+
 /// Parses `FIELD=VALUE` pairs of `--set`.
 pub fn parse_sets(sets: &[String]) -> Result<Vec<(String, String)>, AppError> {
     sets.iter()
@@ -151,6 +179,26 @@ pub fn select_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_round_trip() {
+        let dir = std::env::temp_dir().join(format!("stripsmith-data-{}", std::process::id()));
+        let path = dir.join("rows.csv");
+        let columns = vec!["name".to_owned(), "note".to_owned()];
+        let mut a = Row::new();
+        a.insert("name".into(), Value::String("Ada, \"the first\"".into()));
+        a.insert("extra".into(), Value::String("dropped".into()));
+        let mut b = Row::new();
+        b.insert("note".into(), Value::from(42));
+        write_csv(&path, &columns, &[a, b]).unwrap();
+        let rows = read_rows(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "Ada, \"the first\"");
+        assert_eq!(rows[0]["note"], "");
+        assert!(!rows[0].contains_key("extra"));
+        assert_eq!(rows[1]["note"], "42");
+    }
 
     #[test]
     fn sets_and_rows() {

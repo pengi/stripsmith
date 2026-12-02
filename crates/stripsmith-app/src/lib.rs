@@ -31,7 +31,7 @@ pub mod workspace;
 
 pub use check::check_template;
 pub use config::{Config, PrinterEntry, add_printer, remove_printer, valid_name};
-pub use data::{Row, parse_sets, read_rows, select_rows};
+pub use data::{Row, parse_sets, read_rows, rows_to_csv, select_rows, write_csv};
 pub use discover::{DiscoveredPrinter, discover};
 pub use error::{AppError, Result};
 pub use issue::{Issue, Note, Warning, has_errors, row_tag};
