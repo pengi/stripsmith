@@ -1,0 +1,6 @@
+{
+  "format": "stripsmith-template",
+  "format_version": 1,
+  "generator": "stripsmith 0.1.0",
+  "main": "template.json"
+}

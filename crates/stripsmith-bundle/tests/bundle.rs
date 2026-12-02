@@ -1,0 +1,284 @@
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+
+use stripsmith_bundle::{Bundle, BundleError, Limits, load_template_json};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+fn model_sample() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../stripsmith-model/tests/fixtures/sample.json")
+}
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.strip")
+}
+
+fn sample_bundle() -> Bundle {
+    let mut b = Bundle::new(load_template_json(model_sample()).unwrap());
+    b.add_asset("assets/logo.svg", b"<svg/>".to_vec()).unwrap();
+    b.add_font("Inter.ttf", vec![0, 1, 0, 0, 9]).unwrap();
+    b.extra
+        .insert("scripts/hook.lua".to_owned(), b"print(1)".to_vec());
+    b.thumbnail = Some(vec![0x89, b'P', b'N', b'G']);
+    b
+}
+
+fn zip_bytes(b: &Bundle) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    b.write_zip(&mut out).unwrap();
+    out.into_inner()
+}
+
+/// Builds a zip from (name, data) pairs, bypassing `Bundle` validation.
+fn raw_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in entries {
+        zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn manifest(version: u32) -> String {
+    format!(
+        r#"{{"format":"stripsmith-template","format_version":{version},"generator":"t","main":"template.json"}}"#
+    )
+}
+
+fn template_json() -> Vec<u8> {
+    std::fs::read(model_sample()).unwrap()
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+#[test]
+fn zip_round_trip() {
+    let b = sample_bundle();
+    let loaded = Bundle::from_zip_reader(Cursor::new(zip_bytes(&b))).unwrap();
+    assert_eq!(loaded, b);
+}
+
+#[test]
+fn file_round_trip_and_atomic_save() {
+    let dir = tmp();
+    let path = dir.path().join("a.strip");
+    let b = sample_bundle();
+    b.save(&path).unwrap();
+    assert_eq!(Bundle::load(&path).unwrap(), b);
+    // No temp files remain next to the target.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn failed_save_keeps_old_file() {
+    let dir = tmp();
+    let path = dir.path().join("a.strip");
+    sample_bundle().save(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut bad = sample_bundle();
+    bad.extra.insert("../x".to_owned(), vec![]);
+    assert!(bad.save(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn dir_round_trip() {
+    let dir = tmp();
+    let b = sample_bundle();
+    b.save_dir(dir.path().join("d")).unwrap();
+    assert_eq!(Bundle::load(dir.path().join("d")).unwrap(), b);
+}
+
+#[test]
+fn save_dir_prunes_removed_resources() {
+    let dir = tmp();
+    let root = dir.path().join("d");
+    let mut b = sample_bundle();
+    b.save_dir(&root).unwrap();
+    b.remove_asset("assets/logo.svg");
+    b.remove_font("fonts/Inter.ttf");
+    b.thumbnail = None;
+    b.save_dir(&root).unwrap();
+    assert_eq!(Bundle::load(&root).unwrap(), b);
+}
+
+#[test]
+fn zip_dir_zip_is_byte_identical() {
+    let dir = tmp();
+    let b = sample_bundle();
+    let first = zip_bytes(&b);
+    let loaded = Bundle::from_zip_reader(Cursor::new(first.clone())).unwrap();
+    loaded.save_dir(dir.path().join("d")).unwrap();
+    let again = Bundle::load(dir.path().join("d")).unwrap();
+    assert_eq!(zip_bytes(&again), first);
+}
+
+#[test]
+fn output_is_deterministic() {
+    let b = sample_bundle();
+    assert_eq!(zip_bytes(&b), zip_bytes(&b.clone()));
+}
+
+#[test]
+fn mimetype_is_first_and_stored() {
+    let bytes = zip_bytes(&sample_bundle());
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let first = archive.by_index(0).unwrap();
+    assert_eq!(first.name().unwrap(), "mimetype");
+    assert_eq!(first.compression(), CompressionMethod::Stored);
+}
+
+#[test]
+fn rejects_unsafe_paths() {
+    for name in ["../x", "/abs", "a\\b", "a/../b", "a//b", "a\0b", "C:/x"] {
+        let bytes = raw_zip(&[
+            ("manifest.json", manifest(1).as_bytes()),
+            ("template.json", &template_json()),
+            (name, b"x"),
+        ]);
+        let err = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap_err();
+        assert!(
+            matches!(err, BundleError::InvalidPath(_)),
+            "{name:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn rejects_unsafe_paths_on_add_and_save() {
+    let mut b = sample_bundle();
+    assert!(b.add_asset("../assets/x.png", vec![]).is_err());
+    assert!(b.add_asset("other/x.png", vec![]).is_err());
+    assert!(b.add_font("a/b.ttf", vec![]).is_err());
+    assert!(b.add_font("a.txt", vec![]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlink_in_dir_form() {
+    let dir = tmp();
+    let root = dir.path().join("d");
+    sample_bundle().save_dir(&root).unwrap();
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, b"s").unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("assets/link.png")).unwrap();
+    let err = Bundle::load(&root).unwrap_err();
+    assert!(matches!(err, BundleError::Symlink(_)), "{err}");
+}
+
+#[test]
+fn missing_manifest_or_template() {
+    let no_manifest = raw_zip(&[("template.json", &template_json())]);
+    let err = Bundle::from_zip_reader(Cursor::new(no_manifest)).unwrap_err();
+    assert!(matches!(&err, BundleError::MissingEntry(n) if n == "manifest.json"));
+    let no_template = raw_zip(&[("manifest.json", manifest(1).as_bytes())]);
+    let err = Bundle::from_zip_reader(Cursor::new(no_template)).unwrap_err();
+    assert!(matches!(&err, BundleError::MissingEntry(n) if n == "template.json"));
+}
+
+#[test]
+fn unsupported_format_version() {
+    let bytes = raw_zip(&[
+        ("manifest.json", manifest(2).as_bytes()),
+        ("template.json", &template_json()),
+    ]);
+    let err = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap_err();
+    assert!(matches!(
+        err,
+        BundleError::UnsupportedVersion { found: 2, .. }
+    ));
+    assert!(err.to_string().starts_with("[format error]: "));
+}
+
+#[test]
+fn invalid_template_names_entry() {
+    let bytes = raw_zip(&[
+        ("manifest.json", manifest(1).as_bytes()),
+        ("template.json", br#"{"bogus":1}"#),
+    ]);
+    let err = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap_err();
+    assert!(err.to_string().contains("`template.json`"), "{err}");
+}
+
+#[test]
+fn size_limits() {
+    let bytes = zip_bytes(&sample_bundle());
+    let base = Limits::default();
+    let cases = [
+        Limits {
+            max_entries: 3,
+            ..base
+        },
+        Limits {
+            max_entry_bytes: 4,
+            ..base
+        },
+        Limits {
+            max_total_bytes: 100,
+            ..base
+        },
+    ];
+    for limits in cases {
+        let err =
+            Bundle::from_zip_reader_with_limits(Cursor::new(bytes.clone()), limits).unwrap_err();
+        assert!(matches!(err, BundleError::LimitExceeded { .. }), "{err}");
+    }
+    // A compressible entry far above the limit fails without being buffered.
+    let mut b = sample_bundle();
+    b.extra.insert("scripts/big".to_owned(), vec![0; 1_000_000]);
+    let limits = Limits {
+        max_entry_bytes: 10_000,
+        ..base
+    };
+    let err = Bundle::from_zip_reader_with_limits(Cursor::new(zip_bytes(&b)), limits).unwrap_err();
+    assert!(matches!(err, BundleError::LimitExceeded { .. }), "{err}");
+}
+
+#[test]
+fn size_limits_apply_to_dir_form() {
+    let dir = tmp();
+    sample_bundle().save_dir(dir.path()).unwrap();
+    let limits = Limits {
+        max_entry_bytes: 4,
+        ..Limits::default()
+    };
+    let err = Bundle::load_with_limits(dir.path(), limits).unwrap_err();
+    assert!(matches!(err, BundleError::LimitExceeded { .. }), "{err}");
+}
+
+#[test]
+fn missing_and_unused_assets() {
+    let mut b = Bundle::new(load_template_json(model_sample()).unwrap());
+    let refs = b.missing_assets();
+    b.add_asset("assets/unused.png", vec![1]).unwrap();
+    assert_eq!(b.unused_assets(), vec!["assets/unused.png".to_owned()]);
+    for r in &refs {
+        b.add_asset(r.clone(), vec![1]).unwrap();
+    }
+    assert!(b.missing_assets().is_empty());
+    b.remove_asset("assets/unused.png");
+    assert!(b.unused_assets().is_empty());
+}
+
+#[test]
+fn fonts_iterate() {
+    let b = sample_bundle();
+    let fonts: Vec<_> = b.font_data().collect();
+    assert_eq!(fonts, vec![("fonts/Inter.ttf", &[0u8, 1, 0, 0, 9][..])]);
+}
+
+#[test]
+fn bare_json_loads() {
+    let t = load_template_json(model_sample()).unwrap();
+    assert!(!t.elements.is_empty());
+}
+
+#[test]
+fn fixture_dir_loads() {
+    let b = Bundle::load(fixture_dir()).unwrap();
+    assert_eq!(b.template, load_template_json(model_sample()).unwrap());
+    assert!(b.assets.is_empty());
+}
