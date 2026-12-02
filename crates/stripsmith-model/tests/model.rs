@@ -1,0 +1,582 @@
+use serde_json::{Map, Value, json};
+use stripsmith_model::*;
+
+const SAMPLE: &str = include_str!("fixtures/sample.json");
+
+fn sample() -> Template {
+    serde_json::from_str(SAMPLE).expect("sample fixture parses")
+}
+
+fn to_json(t: &Template) -> Value {
+    serde_json::to_value(t).unwrap()
+}
+
+fn props(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => panic!("expected object"),
+    }
+}
+
+fn data(v: Value) -> Map<String, Value> {
+    props(v)
+}
+
+fn codes(issues: &[Issue]) -> Vec<IssueCode> {
+    issues.iter().map(|i| i.code).collect()
+}
+
+#[test]
+fn sample_round_trip_is_canonical() {
+    let t = sample();
+    let fixture: Value = serde_json::from_str(SAMPLE).unwrap();
+    assert_eq!(to_json(&t), fixture);
+    let text = serde_json::to_string_pretty(&t).unwrap();
+    let back: Template = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, t);
+}
+
+#[test]
+fn sample_validates_clean() {
+    let t = sample();
+    let issues = validate(&t, &pt_p750w(), Some(&t.tape));
+    assert!(issues.is_empty(), "{issues:#?}");
+}
+
+#[test]
+fn unknown_keys_rejected() {
+    let bad = SAMPLE.replace("\"ecc\": \"medium\"", "\"ecc\": \"medium\", \"colour\": 1");
+    assert!(serde_json::from_str::<Template>(&bad).is_err());
+}
+
+#[test]
+fn minimal_element_json_uses_defaults() {
+    let cmd: Command = serde_json::from_value(json!({
+        "op": "add_element",
+        "kind": {"type": "text", "content": "Hi"},
+        "frame": {"x": 0, "y": 0, "w": 10, "h": 5}
+    }))
+    .unwrap();
+    let mut t = sample();
+    cmd.apply(&mut t).unwrap();
+    let e = t.element("text-2").unwrap();
+    assert_eq!(e.frame.rotation, Rotation::R0);
+    let ElementKind::Text(text) = &e.kind else {
+        panic!("expected text")
+    };
+    assert_eq!(text.font, FontRef::default());
+}
+
+fn all_commands() -> Vec<Command> {
+    let other_tape = TapeSpec::laminated(24.0, Color::Yellow, Color::Black);
+    let mut replacement = sample();
+    replacement.name = "Other".into();
+    replacement.elements.clear();
+    vec![
+        Command::AddElement {
+            kind: ElementKind::Line(LineProps::default()),
+            frame: Frame::new(1.0, 2.0, 10.0, 0.5),
+            name: Some("Rule".into()),
+            id: None,
+            index: Some(1),
+        },
+        Command::RemoveElement { id: "qr-1".into() },
+        Command::DuplicateElement {
+            id: "text-1".into(),
+            new_id: None,
+            dx_mm: 3.0,
+            dy_mm: 0.0,
+        },
+        Command::SetFrame {
+            id: "rect-1".into(),
+            frame: Frame {
+                rotation: Rotation::R90,
+                ..Frame::new(0.5, 0.5, 9.0, 9.0)
+            },
+        },
+        Command::MoveElement {
+            id: "text-1".into(),
+            dx_mm: 0.1,
+            dy_mm: 0.2,
+        },
+        Command::UpdateElement {
+            id: "text-1".into(),
+            properties: props(
+                json!({"content": "Hello {{ name }}", "size": {"mode": "points", "pt": 12.0}}),
+            ),
+        },
+        Command::UpdateElement {
+            id: "qr-1".into(),
+            properties: props(
+                json!({"type": "barcode", "data": "{{ name }}", "symbology": "code39"}),
+            ),
+        },
+        Command::ReplaceElementKind {
+            id: "rect-1".into(),
+            kind: ElementKind::Rect(RectProps {
+                fill: true,
+                ..RectProps::default()
+            }),
+        },
+        Command::RenameElement {
+            id: "qr-1".into(),
+            name: Some("Code".into()),
+        },
+        Command::ReorderElement {
+            id: "rect-1".into(),
+            position: ZPosition::Front,
+        },
+        Command::ReorderElement {
+            id: "text-1".into(),
+            position: ZPosition::Back,
+        },
+        Command::ReorderElement {
+            id: "text-1".into(),
+            position: ZPosition::Index(1),
+        },
+        Command::AddField {
+            field: Field::new("serial"),
+            index: Some(0),
+        },
+        Command::UpdateField {
+            name: "name".into(),
+            properties: props(json!({"name": "person", "default": null, "label": "Person"})),
+        },
+        Command::ReplaceField {
+            name: "name".into(),
+            field: Field {
+                required: false,
+                ..Field::new("name")
+            },
+        },
+        Command::RemoveField {
+            name: "name".into(),
+        },
+        Command::SetTape {
+            tape: other_tape.clone(),
+        },
+        Command::SetRequirements {
+            requirements: Requirements {
+                enforce_tape_color: false,
+                ..Requirements::default()
+            },
+        },
+        Command::SetLength {
+            length: LabelLength::Auto { min_mm: 30.0 },
+        },
+        Command::SetMargins {
+            margins: Margins {
+                leading_mm: 3.0,
+                trailing_mm: 4.0,
+            },
+        },
+        Command::SetHalfCut { enabled: false },
+        Command::SetDevice {
+            device: "other".into(),
+        },
+        Command::RenameTemplate {
+            name: "Renamed".into(),
+        },
+        Command::DescribeTemplate {
+            description: "New".into(),
+        },
+        Command::ConvertToTape { tape: other_tape },
+        Command::ReplaceTemplate {
+            template: Box::new(replacement),
+        },
+        Command::Batch {
+            commands: vec![
+                Command::MoveElement {
+                    id: "qr-1".into(),
+                    dx_mm: 1.0,
+                    dy_mm: 0.0,
+                },
+                Command::RemoveElement { id: "qr-1".into() },
+                Command::RenameTemplate { name: "B".into() },
+            ],
+        },
+    ]
+}
+
+#[test]
+fn every_command_inverts_exactly() {
+    let mut ops = std::collections::BTreeSet::new();
+    for cmd in all_commands() {
+        let original = sample();
+        let mut t = original.clone();
+        let inverse = cmd
+            .apply(&mut t)
+            .unwrap_or_else(|e| panic!("{}: {e}", cmd.op_name()));
+        let after = to_json(&t);
+        assert_ne!(
+            after,
+            to_json(&original),
+            "{} changed nothing",
+            cmd.op_name()
+        );
+        let redo = inverse.apply(&mut t).unwrap();
+        assert_eq!(to_json(&t), to_json(&original), "{} inverse", cmd.op_name());
+        redo.apply(&mut t).unwrap();
+        assert_eq!(to_json(&t), after, "{} redo", cmd.op_name());
+
+        // Commands survive JSON as an MCP client sends them.
+        let wire: Command = serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap();
+        assert_eq!(wire, cmd);
+        ops.insert(cmd.op_name());
+    }
+    assert_eq!(ops.len(), 24, "every command variant covered");
+}
+
+#[test]
+fn failing_command_leaves_template_unchanged() {
+    let original = sample();
+    let failing = [
+        Command::RemoveElement { id: "nope".into() },
+        Command::AddElement {
+            kind: ElementKind::Qr(QrProps::default()),
+            frame: Frame::new(0.0, 0.0, 1.0, 1.0),
+            name: None,
+            id: Some("text-1".into()),
+            index: None,
+        },
+        Command::ReorderElement {
+            id: "text-1".into(),
+            position: ZPosition::Index(3),
+        },
+        Command::AddField {
+            field: Field::new("bad name"),
+            index: None,
+        },
+        Command::AddField {
+            field: Field::new("name"),
+            index: None,
+        },
+        Command::UpdateElement {
+            id: "text-1".into(),
+            properties: props(json!({"size": "huge"})),
+        },
+        Command::ConvertToTape {
+            tape: TapeSpec::laminated(13.0, Color::White, Color::Black),
+        },
+        Command::Batch {
+            commands: vec![
+                Command::RenameTemplate { name: "B".into() },
+                Command::RemoveElement { id: "qr-1".into() },
+                Command::RemoveElement { id: "qr-1".into() },
+            ],
+        },
+    ];
+    for cmd in failing {
+        let mut t = original.clone();
+        let err = cmd.apply(&mut t).unwrap_err();
+        assert!(err.to_string().starts_with('['), "{err}");
+        assert_eq!(t, original, "{}", cmd.op_name());
+    }
+}
+
+#[test]
+fn error_messages() {
+    let mut t = sample();
+    let err = Command::RemoveElement {
+        id: "text-4".into(),
+    }
+    .apply(&mut t)
+    .unwrap_err();
+    assert_eq!(err.to_string(), "[model error]: Unknown element `text-4`");
+    let err = Command::Batch {
+        commands: vec![Command::RemoveField { name: "x".into() }],
+    }
+    .apply(&mut t)
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[model error]: Cannot apply batch step 0: [model error]: Unknown field `x`"
+    );
+}
+
+#[test]
+fn undo_redo_sequence() {
+    let mut doc = Document::new(sample());
+    let original = to_json(&doc.template);
+    assert!(!doc.is_dirty());
+    assert!(!doc.undo().unwrap());
+
+    doc.execute(Command::MoveElement {
+        id: "text-1".into(),
+        dx_mm: 1.0,
+        dy_mm: 0.0,
+    })
+    .unwrap();
+    doc.execute(Command::AddElement {
+        kind: ElementKind::Rect(RectProps::default()),
+        frame: Frame::new(0.0, 0.0, 2.0, 2.0),
+        name: None,
+        id: None,
+        index: None,
+    })
+    .unwrap();
+    let two = to_json(&doc.template);
+    assert!(doc.is_dirty());
+    assert_eq!(doc.revision(), 2);
+    assert!(doc.template.element("rect-2").is_some());
+
+    assert!(doc.undo().unwrap());
+    assert!(doc.template.element("rect-2").is_none());
+    assert!(doc.undo().unwrap());
+    assert_eq!(to_json(&doc.template), original);
+    assert!(!doc.is_dirty());
+    assert!(!doc.can_undo());
+
+    assert!(doc.redo().unwrap());
+    assert!(doc.redo().unwrap());
+    assert!(!doc.redo().unwrap());
+    assert_eq!(to_json(&doc.template), two);
+    assert_eq!(doc.template.element("rect-2").unwrap().id, "rect-2");
+    assert_eq!(doc.revision(), 6);
+
+    doc.mark_saved();
+    assert!(doc.undo().unwrap());
+    assert!(doc.is_dirty());
+    // A new edit discards the redo stack holding the saved state.
+    doc.execute(Command::RenameTemplate { name: "X".into() })
+        .unwrap();
+    assert!(!doc.can_redo());
+    assert!(doc.is_dirty());
+    assert!(doc.undo().unwrap());
+    assert!(doc.is_dirty());
+}
+
+#[test]
+fn bind_resolves_placeholders() {
+    let t = sample();
+    let bound = bind(&t, &data(json!({"name": "Grace Hopper", "extra": 1}))).unwrap();
+    let text = bound.template.element("text-1").unwrap();
+    let ElementKind::Text(text) = &text.kind else {
+        panic!("expected text")
+    };
+    assert_eq!(text.content, "Grace Hopper");
+    assert_eq!(bound.values.get("name"), Some(&json!("Grace Hopper")));
+    assert!(bound.values.get("extra").is_none());
+
+    // Falls back to the default.
+    let bound = bind(&t, &Map::new()).unwrap();
+    let ElementKind::Qr(qr) = &bound.template.element("qr-1").unwrap().kind else {
+        panic!("expected qr")
+    };
+    assert_eq!(qr.data, "Ada Lovelace");
+
+    // Filters and non-string values.
+    let mut t2 = t.clone();
+    Command::UpdateElement {
+        id: "text-1".into(),
+        properties: props(json!({"content": "{{ name | upper }} #{{ n }}\n"})),
+    }
+    .apply(&mut t2)
+    .unwrap();
+    Command::AddField {
+        field: Field::new("n"),
+        index: None,
+    }
+    .apply(&mut t2)
+    .unwrap();
+    let bound = bind(&t2, &data(json!({"name": "ada", "n": 7}))).unwrap();
+    let ElementKind::Text(p) = &bound.template.element("text-1").unwrap().kind else {
+        panic!("expected text")
+    };
+    assert_eq!(p.content, "ADA #7\n");
+}
+
+#[test]
+fn bind_is_strict() {
+    let mut t = sample();
+    Command::UpdateElement {
+        id: "text-1".into(),
+        properties: props(json!({"content": "{{ name }} {{ nope }}"})),
+    }
+    .apply(&mut t)
+    .unwrap();
+    let err = bind(&t, &Map::new()).unwrap_err();
+    assert!(
+        matches!(err, ModelError::PlaceholderRender { ref element, .. } if element == "text-1"),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with("[bind error]: Cannot render placeholders in `text-1`")
+    );
+
+    let mut t = sample();
+    t.fields[0].default = None;
+    let err = bind(&t, &data(json!({"name": null}))).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[bind error]: Missing value for required field `name`"
+    );
+
+    t.fields[0].required = false;
+    let bound = bind(&t, &Map::new()).unwrap();
+    assert_eq!(bound.values["name"], json!(""));
+}
+
+#[test]
+fn placeholder_listing_per_element() {
+    let t = sample();
+    let map = template_placeholders(&t).unwrap();
+    assert_eq!(map.len(), 2);
+    assert!(map["text-1"].contains("name"));
+    assert!(!map.contains_key("rect-1"));
+}
+
+#[test]
+fn validation_checks() {
+    let p = pt_p750w();
+
+    // Outside printable area and invalid sizes.
+    let mut t = sample();
+    t.elements[1].frame.y = 5.0; // qr bottom 13 mm > 9.88 mm
+    t.elements[2].frame.w = 0.0;
+    t.elements[0].frame.w = 60.0; // past fixed content length of 50 mm
+    let issues = validate(&t, &p, None);
+    let outside: Vec<_> = issues
+        .iter()
+        .filter(|i| i.code == IssueCode::OutsidePrintableArea)
+        .map(|i| i.element_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(outside, ["rect-1", "qr-1"]);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.code == IssueCode::InvalidSize && i.element_id.as_deref() == Some("text-1"))
+    );
+    assert!(has_errors(&issues));
+
+    // Unknown placeholder and bad syntax.
+    let mut t = sample();
+    if let ElementKind::Text(text) = &mut t.elements[2].kind {
+        text.content = "{{ nope }}".into();
+    }
+    if let ElementKind::Qr(qr) = &mut t.elements[1].kind {
+        qr.data = "{{ name ".into();
+    }
+    let c = codes(&validate(&t, &p, None));
+    assert!(c.contains(&IssueCode::UnknownPlaceholder));
+    assert!(c.contains(&IssueCode::InvalidPlaceholderSyntax));
+
+    // Required field without default.
+    let mut t = sample();
+    t.fields[0].default = None;
+    let issues = validate(&t, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::RequiredFieldWithoutDefault]);
+    assert_eq!(issues[0].severity, Severity::Warning);
+    assert!(!has_errors(&issues));
+
+    // Unsupported tape width.
+    let mut t = sample();
+    t.tape.width_mm = 13.0;
+    assert!(codes(&validate(&t, &p, None)).contains(&IssueCode::UnsupportedTapeWidth));
+
+    // Loaded tape mismatch names what to switch to.
+    let t = sample();
+    let loaded = TapeSpec::laminated(24.0, Color::Yellow, Color::Black);
+    let issues = validate(&t, &p, Some(&loaded));
+    let mismatches: Vec<_> = issues
+        .iter()
+        .filter(|i| i.code == IssueCode::TapeMismatch)
+        .collect();
+    assert_eq!(mismatches.len(), 2);
+    assert_eq!(
+        mismatches[0].to_string(),
+        "[validation error]: Expected tape width 12 mm, loaded 24 mm: \
+         switch to 12 mm laminated, black on white tape"
+    );
+    let mut relaxed = t.clone();
+    relaxed.requirements.enforce_tape_color = false;
+    let loaded = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+    assert!(validate(&relaxed, &p, Some(&loaded)).is_empty());
+
+    // Half cut on non-laminated media.
+    let mut t = sample();
+    t.tape.media = MediaKind::NonLaminated;
+    let issues = validate(&t, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::HalfCutUnsupported]);
+    assert_eq!(issues[0].severity, Severity::Warning);
+    t.half_cut = false;
+    assert!(validate(&t, &p, None).is_empty());
+
+    // Remaining checks: duplicates, properties, length, margins, device.
+    let mut t = sample();
+    t.elements[1].id = "rect-1".into();
+    t.fields.push(t.fields[0].clone());
+    if let ElementKind::Rect(r) = &mut t.elements[0].kind {
+        r.stroke_mm = -1.0;
+    }
+    t.length = LabelLength::Fixed { mm: 2000.0 };
+    t.margins.leading_mm = 0.5;
+    t.device = "other".into();
+    let c = codes(&validate(&t, &p, None));
+    for code in [
+        IssueCode::DuplicateElementId,
+        IssueCode::DuplicateFieldName,
+        IssueCode::InvalidProperty,
+        IssueCode::LengthOutOfRange,
+        IssueCode::MarginBelowMinimum,
+        IssueCode::DeviceMismatch,
+    ] {
+        assert!(c.contains(&code), "{code}");
+    }
+}
+
+#[test]
+fn convert_12_to_24_mm() {
+    let p = pt_p750w();
+    let t = sample();
+    let mut converted = t.clone();
+    let tape = TapeSpec::laminated(24.0, Color::White, Color::Black);
+    let inverse = Command::ConvertToTape { tape: tape.clone() }
+        .apply(&mut converted)
+        .unwrap();
+
+    let s = p.printable_height_mm(24.0).unwrap() / p.printable_height_mm(12.0).unwrap();
+    assert!((s - 128.0 / 70.0).abs() < 1e-12);
+    assert_eq!(converted.tape, tape);
+    assert_eq!(converted.margins, t.margins);
+
+    let qr = converted.element("qr-1").unwrap().frame;
+    assert!((qr.x - 0.5 * s).abs() < 1e-9);
+    assert!((qr.h - 9.0 * s).abs() < 1e-9);
+    let ElementKind::Text(text) = &converted.element("text-1").unwrap().kind else {
+        panic!("expected text")
+    };
+    assert_eq!(text.size, FontSize::FitFrame { max_pt: 24.0 * s });
+    let ElementKind::Rect(rect) = &converted.element("rect-1").unwrap().kind else {
+        panic!("expected rect")
+    };
+    assert!((rect.stroke_mm - 0.3 * s).abs() < 1e-12);
+    let LabelLength::Fixed { mm } = converted.length else {
+        panic!("expected fixed length")
+    };
+    assert!((mm - (50.0 * s + 4.0)).abs() < 1e-9);
+
+    // Layout that fit 12 mm fits 24 mm.
+    assert!(validate(&converted, &p, Some(&tape)).is_empty());
+
+    inverse.apply(&mut converted).unwrap();
+    assert_eq!(converted, t);
+}
+
+#[test]
+fn schemas_describe_types() {
+    let template = serde_json::to_value(template_schema()).unwrap();
+    assert!(template["properties"]["elements"].is_object());
+    let command = serde_json::to_string(&command_schema()).unwrap();
+    for op in ["add_element", "convert_to_tape", "update_element", "batch"] {
+        assert!(command.contains(op), "{op}");
+    }
+}
+
+#[test]
+fn catalogue_covers_sample_tape() {
+    let p = pt_p750w();
+    let t = sample();
+    assert!(p.catalogue_for_width(12.0).any(|c| *c == t.tape));
+}

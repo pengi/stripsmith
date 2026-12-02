@@ -1,0 +1,394 @@
+use std::collections::BTreeSet;
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::binding::placeholders;
+use crate::element::{Element, ElementKind, FontSize};
+use crate::profile::DeviceProfile;
+use crate::tape::TapeSpec;
+use crate::template::{LabelLength, Template, is_valid_field_name};
+
+/// Slack for float comparisons against the printable area, in mm. Frames
+/// produced by `convert_to_tape` land on the boundary up to rounding error.
+const EPS_MM: f64 = 1e-6;
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Blocks printing.
+    Error,
+    /// Prints, but likely not as intended.
+    Warning,
+}
+
+/// Stable issue identifier; serialized in snake_case.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueCode {
+    OutsidePrintableArea,
+    InvalidSize,
+    InvalidProperty,
+    DuplicateElementId,
+    DuplicateFieldName,
+    InvalidFieldName,
+    InvalidPlaceholderSyntax,
+    UnknownPlaceholder,
+    RequiredFieldWithoutDefault,
+    UnsupportedTapeWidth,
+    DeviceMismatch,
+    TapeMismatch,
+    HalfCutUnsupported,
+    LengthOutOfRange,
+    MarginBelowMinimum,
+}
+
+impl IssueCode {
+    /// Returns the snake_case code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IssueCode::OutsidePrintableArea => "outside_printable_area",
+            IssueCode::InvalidSize => "invalid_size",
+            IssueCode::InvalidProperty => "invalid_property",
+            IssueCode::DuplicateElementId => "duplicate_element_id",
+            IssueCode::DuplicateFieldName => "duplicate_field_name",
+            IssueCode::InvalidFieldName => "invalid_field_name",
+            IssueCode::InvalidPlaceholderSyntax => "invalid_placeholder_syntax",
+            IssueCode::UnknownPlaceholder => "unknown_placeholder",
+            IssueCode::RequiredFieldWithoutDefault => "required_field_without_default",
+            IssueCode::UnsupportedTapeWidth => "unsupported_tape_width",
+            IssueCode::DeviceMismatch => "device_mismatch",
+            IssueCode::TapeMismatch => "tape_mismatch",
+            IssueCode::HalfCutUnsupported => "half_cut_unsupported",
+            IssueCode::LengthOutOfRange => "length_out_of_range",
+            IssueCode::MarginBelowMinimum => "margin_below_minimum",
+        }
+    }
+}
+
+impl fmt::Display for IssueCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Problem found by [`validate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Issue {
+    pub severity: Severity,
+    pub code: IssueCode,
+    /// Element the issue concerns, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<String>,
+    /// Terse headline without the bracketed prefix.
+    pub message: String,
+}
+
+impl fmt::Display for Issue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.severity {
+            Severity::Error => "validation error",
+            Severity::Warning => "validation warning",
+        };
+        write!(f, "[{kind}]: {}", self.message)
+    }
+}
+
+/// Returns whether any issue has error severity.
+pub fn has_errors(issues: &[Issue]) -> bool {
+    issues.iter().any(|i| i.severity == Severity::Error)
+}
+
+struct Collector(Vec<Issue>);
+
+impl Collector {
+    fn push(
+        &mut self,
+        severity: Severity,
+        code: IssueCode,
+        element: Option<&str>,
+        message: String,
+    ) {
+        self.0.push(Issue {
+            severity,
+            code,
+            element_id: element.map(str::to_owned),
+            message,
+        });
+    }
+
+    fn error(&mut self, code: IssueCode, element: Option<&str>, message: String) {
+        self.push(Severity::Error, code, element, message);
+    }
+
+    fn warning(&mut self, code: IssueCode, element: Option<&str>, message: String) {
+        self.push(Severity::Warning, code, element, message);
+    }
+}
+
+/// Checks a template against a device profile and, if given, the loaded
+/// tape. Returns errors (printing refused) and warnings.
+pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>) -> Vec<Issue> {
+    let mut c = Collector(Vec::new());
+
+    if t.device != profile.id {
+        c.warning(
+            IssueCode::DeviceMismatch,
+            None,
+            format!(
+                "Expected device `{}`, template targets `{}`",
+                profile.id, t.device
+            ),
+        );
+    }
+
+    let width = profile.tape_width(t.tape.width_mm);
+    if width.is_none() {
+        c.error(
+            IssueCode::UnsupportedTapeWidth,
+            None,
+            format!(
+                "Unsupported tape width {} mm for {}",
+                t.tape.width_mm, profile.name
+            ),
+        );
+    }
+
+    check_fields(&mut c, t);
+    check_length(&mut c, t, profile);
+
+    let printable_h = profile.printable_height_mm(t.tape.width_mm);
+    let content_len = t.fixed_content_length_mm();
+    let field_names: BTreeSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
+    let mut seen_ids = BTreeSet::new();
+    for e in &t.elements {
+        if !seen_ids.insert(e.id.as_str()) {
+            c.error(
+                IssueCode::DuplicateElementId,
+                Some(&e.id),
+                format!("Duplicate element id `{}`", e.id),
+            );
+        }
+        check_geometry(&mut c, e, printable_h, content_len);
+        check_properties(&mut c, e);
+        check_placeholders(&mut c, e, &field_names);
+    }
+
+    if let Some(min) = width.map(|w| w.min_margin_mm) {
+        for (edge, mm) in [
+            ("leading", t.margins.leading_mm),
+            ("trailing", t.margins.trailing_mm),
+        ] {
+            if mm + EPS_MM < min {
+                c.warning(
+                    IssueCode::MarginBelowMinimum,
+                    None,
+                    format!("Expected {edge} margin at least {min} mm, got {mm} mm"),
+                );
+            }
+        }
+    }
+
+    if let Some(loaded) = loaded {
+        let target = t.requirements.describe_target(&t.tape);
+        for m in t.requirements.mismatches(&t.tape, loaded) {
+            c.error(
+                IssueCode::TapeMismatch,
+                None,
+                format!("{m}: switch to {target} tape"),
+            );
+        }
+    }
+
+    if t.half_cut {
+        let media = loaded.map_or(&t.tape.media, |l| &l.media);
+        if !profile.supports_half_cut {
+            c.warning(
+                IssueCode::HalfCutUnsupported,
+                None,
+                format!("Cannot half cut on {}: disable half cut", profile.name),
+            );
+        } else if !media.supports_half_cut() {
+            c.warning(
+                IssueCode::HalfCutUnsupported,
+                None,
+                format!("Cannot half cut {media} media: disable half cut"),
+            );
+        }
+    }
+
+    c.0
+}
+
+fn check_fields(c: &mut Collector, t: &Template) {
+    let mut seen = BTreeSet::new();
+    for f in &t.fields {
+        if !is_valid_field_name(&f.name) {
+            c.error(
+                IssueCode::InvalidFieldName,
+                None,
+                format!("Invalid field name `{}`", f.name),
+            );
+        }
+        if !seen.insert(f.name.as_str()) {
+            c.error(
+                IssueCode::DuplicateFieldName,
+                None,
+                format!("Duplicate field name `{}`", f.name),
+            );
+        }
+        if f.required && f.default.is_none() {
+            c.warning(
+                IssueCode::RequiredFieldWithoutDefault,
+                None,
+                format!(
+                    "Missing default for required field `{}`: preview needs data",
+                    f.name
+                ),
+            );
+        }
+    }
+}
+
+fn check_length(c: &mut Collector, t: &Template, profile: &DeviceProfile) {
+    let len = t.label_length_mm();
+    let (min, max) = (profile.min_length_mm, profile.max_length_mm);
+    if !(len + EPS_MM >= min && len <= max + EPS_MM) {
+        c.error(
+            IssueCode::LengthOutOfRange,
+            None,
+            format!("Expected label length {min} to {max} mm, got {len} mm"),
+        );
+    }
+    let LabelLength::Auto { min_mm } = t.length else {
+        return;
+    };
+    if !(min_mm.is_finite() && min_mm >= 0.0) {
+        c.error(
+            IssueCode::InvalidProperty,
+            None,
+            format!("Invalid minimum length {min_mm} mm, expected non-negative"),
+        );
+    }
+}
+
+fn check_geometry(
+    c: &mut Collector,
+    e: &Element,
+    printable_h: Option<f64>,
+    content_len: Option<f64>,
+) {
+    let f = &e.frame;
+    let id = Some(e.id.as_str());
+    let finite = [f.x, f.y, f.w, f.h].iter().all(|v| v.is_finite());
+    if !finite || f.w <= 0.0 || f.h <= 0.0 {
+        c.error(
+            IssueCode::InvalidSize,
+            id,
+            format!(
+                "Invalid size of `{}`: {} x {} mm, expected positive",
+                e.id, f.w, f.h
+            ),
+        );
+        return;
+    }
+    let mut outside = Vec::new();
+    if f.x < -EPS_MM {
+        outside.push(format!("left edge at {} mm", f.x));
+    }
+    if f.y < -EPS_MM {
+        outside.push(format!("top edge at {} mm", f.y));
+    }
+    if let Some(h) = printable_h
+        && f.bottom() > h + EPS_MM
+    {
+        outside.push(format!(
+            "bottom edge at {} mm, printable height {h} mm",
+            f.bottom()
+        ));
+    }
+    if let Some(len) = content_len
+        && f.right() > len + EPS_MM
+    {
+        outside.push(format!(
+            "right edge at {} mm, content length {len} mm",
+            f.right()
+        ));
+    }
+    if !outside.is_empty() {
+        c.error(
+            IssueCode::OutsidePrintableArea,
+            id,
+            format!("Outside printable area: `{}` {}", e.id, outside.join(", ")),
+        );
+    }
+}
+
+fn check_properties(c: &mut Collector, e: &Element) {
+    let mut bad = |what: &str, value: f64, expected: &str| {
+        c.error(
+            IssueCode::InvalidProperty,
+            Some(&e.id),
+            format!("Invalid {what} {value} in `{}`, expected {expected}", e.id),
+        );
+    };
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let non_negative = |v: f64| v.is_finite() && v >= 0.0;
+    match &e.kind {
+        ElementKind::Text(t) => {
+            match t.size {
+                FontSize::Points { pt } if !positive(pt) => bad("font size", pt, "positive"),
+                FontSize::FitFrame { max_pt } if !positive(max_pt) => {
+                    bad("maximum font size", max_pt, "positive");
+                }
+                _ => {}
+            }
+            if !positive(t.line_spacing) {
+                bad("line spacing", t.line_spacing, "positive");
+            }
+            if !(1..=1000).contains(&t.font.weight) {
+                bad("font weight", f64::from(t.font.weight), "1 to 1000");
+            }
+        }
+        ElementKind::Rect(r) => {
+            if !non_negative(r.stroke_mm) {
+                bad("stroke width", r.stroke_mm, "non-negative");
+            }
+            if !non_negative(r.corner_radius_mm) {
+                bad("corner radius", r.corner_radius_mm, "non-negative");
+            }
+        }
+        ElementKind::Line(l) => {
+            if !positive(l.stroke_mm) {
+                bad("stroke width", l.stroke_mm, "positive");
+            }
+        }
+        ElementKind::Barcode(_) | ElementKind::Qr(_) | ElementKind::Image(_) => {}
+    }
+}
+
+fn check_placeholders(c: &mut Collector, e: &Element, fields: &BTreeSet<&str>) {
+    for (prop, source) in e.kind.template_strings() {
+        match placeholders(source) {
+            Ok(names) => {
+                for name in names.iter().filter(|n| !fields.contains(n.as_str())) {
+                    c.error(
+                        IssueCode::UnknownPlaceholder,
+                        Some(&e.id),
+                        format!("Unknown field `{name}` in `{}` {prop}", e.id),
+                    );
+                }
+            }
+            Err(reason) => c.error(
+                IssueCode::InvalidPlaceholderSyntax,
+                Some(&e.id),
+                format!("Invalid placeholder syntax in `{}` {prop}: {reason}", e.id),
+            ),
+        }
+    }
+}

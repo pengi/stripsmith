@@ -1,14 +1,48 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Label template model of stripsmith: tapes, device profiles, templates,
+//! edit commands with undo, placeholder binding, validation and the 1-bit
+//! raster shared by renderer and printer driver. No I/O, no rendering.
+//!
+//! Units: millimetres (`f64`) throughout. x runs along the tape from the end
+//! of the leading margin, y across the tape from the top of the printable
+//! area. Dots appear only in [`DeviceProfile`] helpers and [`Bitmap`].
+
+pub mod binding;
+pub mod bitmap;
+pub mod command;
+pub mod document;
+pub mod element;
+pub mod error;
+pub mod profile;
+pub mod tape;
+pub mod template;
+pub mod validate;
+
+pub use binding::{
+    BoundTemplate, bind, element_placeholders, placeholders, resolve_values, template_placeholders,
+};
+pub use bitmap::Bitmap;
+pub use command::{Command, ZPosition, convert_to_tape};
+pub use document::Document;
+pub use element::{
+    AlignH, AlignV, BarcodeProps, Dither, Element, ElementKind, FontRef, FontSize, Frame, ImageFit,
+    ImageProps, LineDirection, LineProps, QrEcc, QrProps, RectProps, Rotation, Symbology,
+    TextProps,
+};
+pub use error::ModelError;
+pub use profile::{
+    DeviceProfile, PT_P750W_ID, TapeWidth, device_profile, device_profiles, dots_to_mm, mm_to_dots,
+    pt_p750w,
+};
+pub use tape::{Color, MediaKind, Requirements, TapeMismatch, TapeSpec, widths_match};
+pub use template::{Field, LabelLength, Margins, Template, is_valid_field_name};
+pub use validate::{Issue, IssueCode, Severity, has_errors, validate};
+
+/// Returns the JSON Schema of [`Template`].
+pub fn template_schema() -> schemars::Schema {
+    schemars::schema_for!(Template)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
+/// Returns the JSON Schema of [`Command`].
+pub fn command_schema() -> schemars::Schema {
+    schemars::schema_for!(Command)
 }
