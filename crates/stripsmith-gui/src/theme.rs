@@ -1,0 +1,341 @@
+//! Design tokens, their application to egui styles, and the icon button
+//! widget shared by toolbars and the tool palette.
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontFamily, FontId, Margin, Response, Sense, Shadow, Stroke,
+    TextStyle, Theme, ThemePreference, Ui, Vec2, Visuals, Widget, WidgetInfo,
+};
+
+/// Corner radius of buttons, fields and frames, in points.
+pub const RADIUS: u8 = 6;
+/// Edge length of toolbar and palette icon buttons, in points.
+pub const ICON_BUTTON: f32 = 30.0;
+/// Glyph size of icons inside icon buttons, in points.
+pub const ICON_SIZE: f32 = 18.0;
+/// Height of the top toolbar, in points.
+pub const TOOLBAR_HEIGHT: f32 = 44.0;
+/// Height of the status bar, in points.
+pub const STATUS_HEIGHT: f32 = 26.0;
+/// Inner margin of side panels, in points.
+pub const PANEL_MARGIN: i8 = 12;
+
+/// Colour tokens of one theme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub accent: Color32,
+    /// Accent at low opacity: selected button background.
+    pub accent_weak: Color32,
+    /// Text and icons on accent fills.
+    pub on_accent: Color32,
+    /// Toolbars, palette, inspector, status bar.
+    pub panel: Color32,
+    /// Fields and popups.
+    pub surface: Color32,
+    /// Background behind the tape.
+    pub canvas: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub text_weak: Color32,
+    pub hover: Color32,
+    pub pressed: Color32,
+    pub error_fill: Color32,
+    pub error_text: Color32,
+    pub warn: Color32,
+    /// Thin outlines of unselected element frames on the canvas.
+    pub frame_outline: Color32,
+    /// Printable-area and margin guides on the canvas.
+    pub guide: Color32,
+}
+
+/// Returns the palette of `theme`.
+pub fn palette(theme: Theme) -> Palette {
+    match theme {
+        Theme::Light => Palette {
+            accent: Color32::from_rgb(37, 99, 235),
+            accent_weak: Color32::from_rgba_unmultiplied(37, 99, 235, 36),
+            on_accent: Color32::WHITE,
+            panel: Color32::from_rgb(247, 247, 248),
+            surface: Color32::WHITE,
+            canvas: Color32::from_rgb(230, 231, 235),
+            border: Color32::from_rgb(220, 221, 226),
+            text: Color32::from_rgb(29, 29, 32),
+            text_weak: Color32::from_rgb(104, 106, 115),
+            hover: Color32::from_rgb(234, 235, 239),
+            pressed: Color32::from_rgb(222, 224, 230),
+            error_fill: Color32::from_rgb(253, 236, 236),
+            error_text: Color32::from_rgb(176, 32, 32),
+            warn: Color32::from_rgb(180, 110, 0),
+            frame_outline: Color32::from_rgba_unmultiplied(70, 90, 130, 110),
+            guide: Color32::from_rgba_unmultiplied(37, 99, 235, 120),
+        },
+        Theme::Dark => Palette {
+            accent: Color32::from_rgb(96, 145, 255),
+            accent_weak: Color32::from_rgba_unmultiplied(96, 145, 255, 46),
+            on_accent: Color32::from_rgb(12, 18, 32),
+            panel: Color32::from_rgb(35, 35, 39),
+            surface: Color32::from_rgb(27, 27, 30),
+            canvas: Color32::from_rgb(20, 20, 23),
+            border: Color32::from_rgb(52, 52, 58),
+            text: Color32::from_rgb(230, 230, 234),
+            text_weak: Color32::from_rgb(154, 154, 163),
+            hover: Color32::from_rgb(48, 48, 54),
+            pressed: Color32::from_rgb(58, 58, 66),
+            error_fill: Color32::from_rgb(64, 28, 30),
+            error_text: Color32::from_rgb(255, 150, 150),
+            warn: Color32::from_rgb(240, 180, 70),
+            frame_outline: Color32::from_rgba_unmultiplied(170, 185, 215, 110),
+            guide: Color32::from_rgba_unmultiplied(96, 145, 255, 140),
+        },
+    }
+}
+
+/// Returns the palette of the theme `ui` currently shows.
+pub fn current(ui: &Ui) -> Palette {
+    palette(ui.ctx().theme())
+}
+
+/// Installs the icon font and the styles of both themes, and selects
+/// `preference`.
+pub fn install(ctx: &egui::Context, preference: ThemePreference) {
+    ctx.set_fonts(fonts());
+    for theme in [Theme::Light, Theme::Dark] {
+        ctx.style_mut_of(theme, |style| apply(style, theme));
+    }
+    ctx.set_theme(preference);
+}
+
+/// Returns egui's default fonts with the Phosphor icon font as the second
+/// proportional font, so icons mix into ordinary labels without shadowing
+/// text glyphs.
+fn fonts() -> egui::FontDefinitions {
+    // egui-phosphor 0.14 builds against an older egui; only its font bytes
+    // and glyph constants are used, so the egui versions need not match.
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "phosphor".to_owned(),
+        egui::FontData::from_static(egui_phosphor::Variant::Regular.font_bytes()).into(),
+    );
+    if let Some(keys) = fonts.families.get_mut(&FontFamily::Proportional) {
+        let at = keys.len().min(1);
+        keys.insert(at, "phosphor".to_owned());
+    }
+    fonts
+}
+
+fn apply(style: &mut egui::Style, theme: Theme) {
+    let p = palette(theme);
+    style.text_styles = [
+        (
+            TextStyle::Small,
+            FontId::new(11.0, FontFamily::Proportional),
+        ),
+        (TextStyle::Body, FontId::new(13.5, FontFamily::Proportional)),
+        (
+            TextStyle::Button,
+            FontId::new(13.5, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Heading,
+            FontId::new(15.5, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(12.5, FontFamily::Monospace),
+        ),
+    ]
+    .into();
+
+    let s = &mut style.spacing;
+    s.item_spacing = Vec2::new(8.0, 6.0);
+    s.button_padding = Vec2::new(8.0, 4.0);
+    s.interact_size = Vec2::new(40.0, 24.0);
+    s.combo_height = 300.0;
+    s.window_margin = Margin::same(14);
+    s.menu_margin = Margin::same(6);
+
+    let mut v = match theme {
+        Theme::Light => Visuals::light(),
+        Theme::Dark => Visuals::dark(),
+    };
+    let radius = CornerRadius::same(RADIUS);
+    v.panel_fill = p.panel;
+    v.window_fill = p.surface;
+    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_corner_radius = CornerRadius::same(RADIUS + 4);
+    v.menu_corner_radius = radius;
+    v.window_shadow = Shadow {
+        offset: [0, 6],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if theme == Theme::Dark { 120 } else { 40 }),
+    };
+    v.popup_shadow = Shadow {
+        offset: [0, 3],
+        blur: 12,
+        spread: 0,
+        color: Color32::from_black_alpha(if theme == Theme::Dark { 100 } else { 30 }),
+    };
+    v.extreme_bg_color = p.surface;
+    v.text_edit_bg_color = Some(p.surface);
+    v.faint_bg_color = p.hover;
+    v.hyperlink_color = p.accent;
+    v.error_fg_color = p.error_text;
+    v.warn_fg_color = p.warn;
+    v.selection.bg_fill = p.accent_weak.gamma_multiply(2.5);
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v.override_text_color = None;
+
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.panel;
+    w.noninteractive.weak_bg_fill = p.panel;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    w.noninteractive.corner_radius = radius;
+
+    w.inactive.bg_fill = p.surface;
+    w.inactive.weak_bg_fill = p.surface;
+    // Fields and checkboxes need a firmer outline than panel separators.
+    w.inactive.bg_stroke = Stroke::new(1.0, p.border.lerp_to_gamma(p.text_weak, 0.4));
+    w.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    w.inactive.corner_radius = radius;
+
+    w.hovered.bg_fill = p.hover;
+    w.hovered.weak_bg_fill = p.hover;
+    w.hovered.bg_stroke = Stroke::new(1.0, p.border.lerp_to_gamma(p.text_weak, 0.4));
+    w.hovered.fg_stroke = Stroke::new(1.5, p.text);
+    w.hovered.corner_radius = radius;
+    w.hovered.expansion = 0.0;
+
+    w.active.bg_fill = p.pressed;
+    w.active.weak_bg_fill = p.pressed;
+    w.active.bg_stroke = Stroke::new(1.0, p.accent);
+    w.active.fg_stroke = Stroke::new(1.5, p.text);
+    w.active.corner_radius = radius;
+    w.active.expansion = 0.0;
+
+    w.open.bg_fill = p.surface;
+    w.open.weak_bg_fill = p.hover;
+    w.open.bg_stroke = Stroke::new(1.0, p.accent);
+    w.open.fg_stroke = Stroke::new(1.0, p.text);
+    w.open.corner_radius = radius;
+
+    style.visuals = v;
+}
+
+/// Returns the icon and tooltip of the theme toggle for `preference`.
+pub fn preference_icon(preference: ThemePreference) -> (&'static str, &'static str) {
+    use egui_phosphor::regular as icon;
+    match preference {
+        ThemePreference::System => (icon::CIRCLE_HALF, "Theme: follow system"),
+        ThemePreference::Light => (icon::SUN, "Theme: light"),
+        ThemePreference::Dark => (icon::MOON, "Theme: dark"),
+    }
+}
+
+/// Returns the preference after `preference` in the toggle cycle
+/// system, light, dark.
+pub fn next_preference(preference: ThemePreference) -> ThemePreference {
+    match preference {
+        ThemePreference::System => ThemePreference::Light,
+        ThemePreference::Light => ThemePreference::Dark,
+        ThemePreference::Dark => ThemePreference::System,
+    }
+}
+
+/// Square icon button with tooltip, hover, pressed and selected states.
+///
+/// The tooltip doubles as the accessibility label, so tests and screen
+/// readers find the button by it.
+#[must_use = "add it with `ui.add`"]
+pub struct IconButton<'a> {
+    icon: &'a str,
+    tooltip: &'a str,
+    selected: bool,
+}
+
+impl<'a> IconButton<'a> {
+    pub fn new(icon: &'a str, tooltip: &'a str) -> Self {
+        Self {
+            icon,
+            tooltip,
+            selected: false,
+        }
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+}
+
+impl Widget for IconButton<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(ICON_BUTTON), Sense::click());
+        let enabled = ui.is_enabled();
+        response.widget_info(|| {
+            WidgetInfo::selected(egui::Role::Button, enabled, self.selected, self.tooltip)
+        });
+        if ui.is_rect_visible(rect) {
+            let p = current(ui);
+            let fill = if self.selected {
+                p.accent_weak
+            } else if response.is_pointer_button_down_on() {
+                p.pressed
+            } else if response.hovered() && enabled {
+                p.hover
+            } else {
+                Color32::TRANSPARENT
+            };
+            let color = if !enabled {
+                p.text_weak.gamma_multiply(0.45)
+            } else if self.selected {
+                p.accent
+            } else {
+                p.text
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(RADIUS), fill);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                self.icon,
+                FontId::proportional(ICON_SIZE),
+                color,
+            );
+        }
+        response
+            .on_hover_text(self.tooltip)
+            .on_disabled_hover_text(self.tooltip)
+    }
+}
+
+/// Paints a thin vertical separator between toolbar groups.
+pub fn toolbar_separator(ui: &mut Ui) {
+    let p = current(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, ICON_BUTTON), Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [
+            egui::pos2(x, rect.top() + 6.0),
+            egui::pos2(x, rect.bottom() - 6.0),
+        ],
+        Stroke::new(1.0, p.border),
+    );
+}
+
+/// Shows a small upper-case section heading.
+/// Returns the heading's id for labelling the widget below it.
+pub fn section_heading(ui: &mut Ui, text: &str) -> egui::Id {
+    let p = current(ui);
+    ui.add_space(4.0);
+    let id = ui
+        .label(
+            egui::RichText::new(text.to_uppercase())
+                .size(11.0)
+                .strong()
+                .color(p.text_weak),
+        )
+        .id;
+    ui.add_space(2.0);
+    id
+}

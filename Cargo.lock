@@ -4282,6 +4282,7 @@ dependencies = [
  "egui-phosphor",
  "egui_kittest",
  "rfd",
+ "serde_json",
  "stripsmith-app",
  "stripsmith-model",
  "stripsmith-render",
