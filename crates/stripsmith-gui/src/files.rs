@@ -12,10 +12,13 @@ use crate::theme;
 pub const UNTITLED: &str = "Untitled";
 
 /// Action that replaces or closes the open document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     New,
+    /// Asks for a file to open.
     Open,
+    /// Opens a known file (recent files list).
+    OpenPath(PathBuf),
     Quit,
 }
 
@@ -34,6 +37,8 @@ pub struct FileState {
     pub new_dialog: Option<NewDialog>,
     /// Lets the next close request through.
     pub allow_close: bool,
+    /// Recently opened or saved files, most recent first.
+    pub recent: Vec<PathBuf>,
 }
 
 impl FileState {
@@ -74,6 +79,11 @@ fn perform(ctx: &egui::Context, editor: &mut Editor, files: &mut FileState, acti
             }
             if let Some(path) = dialog.pick_file() {
                 open_path(editor, &path);
+            }
+        }
+        Action::OpenPath(path) => {
+            if !open_path(editor, &path) {
+                files.recent.retain(|p| *p != path);
             }
         }
         Action::Quit => {
@@ -187,11 +197,11 @@ pub fn create(editor: &mut Editor, dialog: &NewDialog) {
     editor.switch_to(id);
 }
 
-fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
+pub(crate) fn dialog_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(20))
 }
 
-fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = theme::current(ui);
     ui.add(
         egui::Button::new(RichText::new(text).color(p.on_accent).strong())
@@ -200,13 +210,13 @@ fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     )
 }
 
-fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(text).min_size(egui::vec2(88.0, 28.0)))
 }
 
 /// Shows the modal dialogs.
 pub fn show_dialogs(ctx: &egui::Context, editor: &mut Editor, files: &mut FileState) {
-    if let Some(action) = files.prompt {
+    if let Some(action) = files.prompt.clone() {
         let name = editor.display_name();
         let mut choice = None;
         let modal = Modal::new(Id::unique("unsaved-prompt"))

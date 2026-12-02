@@ -1,0 +1,424 @@
+//! Editing tests on egui_kittest: element creation from the palette,
+//! inspector edits, snapping, rubber band, arrange actions, clipboard and
+//! field renames.
+
+mod common;
+
+use common::*;
+use eframe::egui::{self, Modifiers, ThemePreference, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::tools::Tool;
+use stripsmith_model::{
+    Command, ElementKind, Frame, LabelLength, LineDirection, RectProps, Rotation, Symbology,
+};
+
+fn element_ids(h: &Harness<'_, StripsmithApp>) -> Vec<String> {
+    h.state()
+        .editor
+        .template()
+        .elements
+        .iter()
+        .map(|e| e.id.clone())
+        .collect()
+}
+
+#[test]
+fn palette_creates_each_kind() {
+    let mut h = harness(ThemePreference::Light);
+    let png = crates_dir().join("stripsmith-render/tests/golden/sample_12mm.png");
+    h.state_mut().editor.image_picker = Box::new(move || Some(png.clone()));
+    let cases = [
+        (Tool::Text, "Text tool", "text-2"),
+        (Tool::Barcode, "Barcode tool", "barcode-1"),
+        (Tool::Qr, "QR code tool", "qr-2"),
+        (Tool::Image, "Image tool", "image-1"),
+        (Tool::Rect, "Rectangle tool", "rect-2"),
+        (Tool::Line, "Line tool", "line-1"),
+    ];
+    for (tool, label, id) in cases {
+        let steps = undo_len(&h);
+        h.get_by_label(label).click();
+        h.run();
+        assert_eq!(h.state().editor.tool, tool);
+        // Away from element edges and centres, so nothing snaps.
+        let from = screen_of(&h, 13.33, 1.27);
+        let to = screen_of(&h, 27.71, 7.13);
+        drag(&mut h, from, to - from);
+        let e = h.state().editor.template().element(id).cloned();
+        let e = e.unwrap_or_else(|| panic!("{label} created {id}: {:?}", element_ids(&h)));
+        assert_eq!(h.state().editor.tool, Tool::Select, "{label}");
+        assert_eq!(h.state().editor.selection, [id], "{label}");
+        assert_eq!(undo_len(&h), steps + 1, "{label}: one undo step");
+        assert!(
+            (e.frame.x - 13.3).abs() < 0.11 && (e.frame.right() - 27.7).abs() < 0.11,
+            "{label}: {:?}",
+            e.frame
+        );
+        match (&e.kind, tool) {
+            (ElementKind::Text(_), Tool::Text)
+            | (ElementKind::Barcode(_), Tool::Barcode)
+            | (ElementKind::Qr(_), Tool::Qr)
+            | (ElementKind::Rect(_), Tool::Rect) => {}
+            (ElementKind::Image(i), Tool::Image) => {
+                assert_eq!(i.asset, "assets/sample_12mm.png");
+                let doc = h.state().editor.workspace.document(&h.state().editor.doc);
+                assert!(doc.unwrap().resources.assets.contains_key(&i.asset));
+            }
+            (ElementKind::Line(l), Tool::Line) => {
+                // 14.4 mm along, 5.9 mm across: shallow enough for a
+                // horizontal line.
+                assert_eq!(l.direction, LineDirection::Horizontal);
+            }
+            (kind, _) => panic!("{label} created {}", kind.type_name()),
+        }
+    }
+    assert!(
+        h.state().editor.errors.is_empty(),
+        "{:?}",
+        h.state().editor.errors
+    );
+    // The image tool's asset add is not an undo step: one undo removes the
+    // line, five more the rest, back to the saved state apart from assets.
+    for _ in 0..6 {
+        h.state_mut().editor.undo();
+    }
+    assert_eq!(element_ids(&h), ["rect-1", "qr-1", "text-1"]);
+}
+
+#[test]
+fn click_with_tool_creates_default_size() {
+    let mut h = harness(ThemePreference::Light);
+    h.get_by_label("QR code tool").click();
+    h.run();
+    let at = screen_of(&h, 30.33, 0.53);
+    click(&mut h, at, Modifiers::NONE);
+    let f = frame_of(&h, "qr-2");
+    assert_eq!((f.x, f.y), (30.3, 0.0));
+    assert!(f.w > 5.0 && f.w == f.h, "{f:?}");
+    assert_eq!(h.state().editor.tool, Tool::Select);
+}
+
+/// Returns the accesskit node of the combo box labelled `label`.
+fn combo<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .unwrap_or_else(|| panic!("combo box {label}"))
+}
+
+#[test]
+fn symbology_edit_is_one_undo_step() {
+    let mut h = harness(ThemePreference::Light);
+    h.get_by_label("Barcode tool").click();
+    h.run();
+    let from = screen_of(&h, 13.33, 1.27);
+    let to = screen_of(&h, 40.0, 8.0);
+    drag(&mut h, from, to - from);
+    let steps = undo_len(&h);
+    combo(&h, "Symbology").click();
+    h.run();
+    h.get_by_label("Code 39").click();
+    h.run();
+    let kind = |h: &Harness<'_, StripsmithApp>| match &h
+        .state()
+        .editor
+        .template()
+        .element("barcode-1")
+        .unwrap()
+        .kind
+    {
+        ElementKind::Barcode(b) => b.symbology,
+        k => panic!("{}", k.type_name()),
+    };
+    assert_eq!(kind(&h), Symbology::Code39);
+    assert_eq!(undo_len(&h), steps + 1);
+    h.get_by_label("Undo (Ctrl+Z)").click();
+    h.run();
+    assert_eq!(kind(&h), Symbology::Code128);
+}
+
+#[test]
+fn snapping_aligns_left_edges_and_alt_disables() {
+    for (modifiers, expect) in [(Modifiers::NONE, 9.5), (Modifiers::ALT, 9.6)] {
+        let mut h = harness(ThemePreference::Light);
+        let start = center_of(&h, "text-1");
+        // qr-1 ends at 9.5 mm; move text-1's left edge from 11 to 9.62.
+        let mapping = h.state().editor.canvas.mapping.unwrap();
+        let dx = (9.62 - 11.0) * mapping.points_per_mm() as f32;
+        drag_with(&mut h, start, vec2(dx, 0.0), modifiers);
+        let f = frame_of(&h, "text-1");
+        assert!((f.x - expect).abs() < 1e-9, "{modifiers:?}: {f:?}");
+        assert_eq!(f.w, 37.0);
+    }
+}
+
+#[test]
+fn snap_guides_show_during_drag() {
+    let mut h = harness(ThemePreference::Light);
+    let start = center_of(&h, "text-1");
+    let mapping = h.state().editor.canvas.mapping.unwrap();
+    let dx = (9.62 - 11.0) * mapping.points_per_mm() as f32;
+    h.hover_at(start);
+    h.run();
+    h.drag_at(start);
+    h.run();
+    for i in 1..=4 {
+        h.hover_at(start + vec2(dx * i as f32 / 4.0, 0.0));
+        h.run();
+    }
+    let guides = h.state().editor.canvas.guides().cloned().unwrap();
+    assert!(guides.xs.contains(&9.5), "{guides:?}");
+    h.drop_at(start + vec2(dx, 0.0));
+    h.run();
+    assert!(h.state().editor.canvas.guides().is_none());
+}
+
+/// Returns a new 12 mm document with two rectangles side by side.
+fn two_rects() -> Harness<'static, StripsmithApp> {
+    let mut h = harness_with(None, ThemePreference::Light);
+    let rect = |x: f64| Command::AddElement {
+        kind: ElementKind::Rect(RectProps::default()),
+        frame: Frame::new(x, 2.0, 8.0, 5.0),
+        name: None,
+        id: None,
+        index: None,
+    };
+    let editor = &mut h.state_mut().editor;
+    assert!(editor.apply(vec![
+        Command::SetLength {
+            length: LabelLength::Fixed { mm: 60.0 },
+        },
+        rect(5.0),
+        rect(20.0),
+        rect(40.0),
+    ]));
+    editor.view.fit_pending = true;
+    h.run();
+    h
+}
+
+#[test]
+fn rubber_band_selects_touched_elements() {
+    let mut h = two_rects();
+    let from = screen_of(&h, 2.0, -1.0);
+    let to = screen_of(&h, 23.0, 4.0);
+    drag(&mut h, from, to - from);
+    assert_eq!(h.state().editor.selection, ["rect-1", "rect-2"]);
+    // Shift adds to the selection.
+    let from = screen_of(&h, 38.0, 8.0);
+    let to = screen_of(&h, 41.0, 6.0);
+    drag_with(&mut h, from, to - from, Modifiers::SHIFT);
+    assert_eq!(h.state().editor.selection, ["rect-1", "rect-2", "rect-3"]);
+    assert_eq!(undo_len(&h), 1, "selection is no undo step");
+}
+
+#[test]
+fn rotate_keys_and_toolbar() {
+    let mut h = harness(ThemePreference::Light);
+    let pos = center_of(&h, "text-1");
+    click(&mut h, pos, Modifiers::NONE);
+    let before = frame_of(&h, "text-1");
+    h.key_press(egui::Key::R);
+    h.run();
+    let f = frame_of(&h, "text-1");
+    assert_eq!((f.w, f.h, f.rotation), (before.h, before.w, Rotation::R90));
+    h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
+    h.run();
+    assert_eq!(frame_of(&h, "text-1"), before);
+    h.get_all_by_label("Rotate left (Shift+R)")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    assert_eq!(frame_of(&h, "text-1").rotation, Rotation::R270);
+    assert_eq!(undo_len(&h), 3);
+}
+
+#[test]
+fn z_order_actions() {
+    let mut h = harness(ThemePreference::Light);
+    h.state_mut().editor.selection = vec!["rect-1".to_owned()];
+    h.run();
+    // Toolbar first, inspector second.
+    h.get_all_by_label("Bring to front (Ctrl+Shift+])")
+        .next()
+        .unwrap()
+        .click();
+    h.run();
+    assert_eq!(element_ids(&h), ["qr-1", "text-1", "rect-1"]);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::OpenBracket);
+    h.run();
+    assert_eq!(element_ids(&h), ["qr-1", "rect-1", "text-1"]);
+    h.key_press_modifiers(
+        Modifiers::COMMAND | Modifiers::SHIFT,
+        egui::Key::OpenBracket,
+    );
+    h.run();
+    assert_eq!(element_ids(&h), ["rect-1", "qr-1", "text-1"]);
+    assert_eq!(undo_len(&h), 3, "one step per action");
+}
+
+#[test]
+fn duplicate_offsets_and_selects() {
+    let mut h = harness(ThemePreference::Light);
+    let pos = center_of(&h, "qr-1");
+    click(&mut h, pos, Modifiers::NONE);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::D);
+    h.run();
+    assert_eq!(element_ids(&h), ["rect-1", "qr-1", "qr-2", "text-1"]);
+    assert_eq!(h.state().editor.selection, ["qr-2"]);
+    let f = frame_of(&h, "qr-2");
+    assert_eq!((f.x, f.y), (1.5, 1.4));
+    assert_eq!(undo_len(&h), 1);
+}
+
+#[test]
+fn copy_paste_and_select_all() {
+    let mut h = harness(ThemePreference::Light);
+    let pos = center_of(&h, "text-1");
+    click(&mut h, pos, Modifiers::NONE);
+    h.event(egui::Event::Copy);
+    h.run();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+    let text = copied
+        .or_else(|| h.state().editor.clipboard.text.clone())
+        .expect("copied text");
+    assert!(text.contains("stripsmith/elements"), "{text}");
+    h.event(egui::Event::Paste(text.clone()));
+    h.run();
+    assert_eq!(h.state().editor.selection, ["text-2"]);
+    let (a, b) = (frame_of(&h, "text-1"), frame_of(&h, "text-2"));
+    assert!((b.x - a.x - 1.0).abs() < 1e-9 && (b.y - a.y - 1.0).abs() < 1e-9);
+    h.event(egui::Event::Paste(text));
+    h.run();
+    assert!((frame_of(&h, "text-3").x - (a.x + 2.0)).abs() < 1e-9);
+    // Text that is not clipboard JSON adds nothing.
+    h.event(egui::Event::Paste("hello".to_owned()));
+    h.run();
+    assert_eq!(element_ids(&h).len(), 5);
+
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    assert_eq!(h.state().editor.selection.len(), 5);
+}
+
+#[test]
+fn field_rename_updates_placeholders_in_one_step() {
+    let mut h = harness(ThemePreference::Light);
+    // Template section: the second "Name" text field is the field's name.
+    let field_name = |h: &Harness<'static, StripsmithApp>| {
+        h.get_all_by_role_and_label(egui::accesskit::Role::TextInput, "Name")
+            .nth(1)
+            .expect("field name input")
+            .accesskit_node()
+            .id()
+    };
+    let id = field_name(&h);
+    h.get_by(|n| n.id() == id).focus();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by(|n| n.id() == id).type_text("person");
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(h.state().editor.inspector.rename.is_some(), "prompt open");
+    h.get_by_label("Update placeholders").click();
+    h.run();
+
+    let t = h.state().editor.template().clone();
+    assert_eq!(t.fields[0].name, "person");
+    let strings: Vec<String> = t
+        .elements
+        .iter()
+        .flat_map(|e| e.kind.template_strings())
+        .map(|(_, s)| s.to_owned())
+        .collect();
+    assert_eq!(strings, ["{{ person }}", "{{ person }}"]);
+    assert_eq!(undo_len(&h), 1);
+    assert_eq!(h.state().editor.preview.error, None);
+
+    h.state_mut().editor.undo();
+    h.run();
+    let t = h.state().editor.template();
+    assert_eq!(t.fields[0].name, "name");
+    assert_eq!(
+        t.element("text-1").unwrap().kind.template_strings()[0].1,
+        "{{ name }}"
+    );
+}
+
+#[test]
+fn field_add_and_remove() {
+    let mut h = harness(ThemePreference::Light);
+    h.get_by_label_contains("Add field").click();
+    h.run();
+    let t = h.state().editor.template();
+    assert_eq!(t.fields[1].name, "field_1");
+    assert!(!t.fields[1].required);
+    h.get_by_label("Remove field `field_1`").scroll_to_me();
+    h.run();
+    h.get_by_label("Remove field `field_1`").click();
+    h.run();
+    assert_eq!(h.state().editor.template().fields.len(), 1);
+}
+
+fn snapshot_selected(theme: ThemePreference, id: &str, name: &str) {
+    let mut h = harness(theme);
+    h.state_mut().editor.selection = vec![id.to_owned()];
+    h.remove_cursor();
+    h.run();
+    h.snapshot(name);
+}
+
+#[test]
+fn snapshot_qr_inspector_light() {
+    snapshot_selected(ThemePreference::Light, "qr-1", "inspector_qr_light");
+}
+
+#[test]
+fn snapshot_qr_inspector_dark() {
+    snapshot_selected(ThemePreference::Dark, "qr-1", "inspector_qr_dark");
+}
+
+#[test]
+fn snapshot_rect_inspector_dark() {
+    snapshot_selected(ThemePreference::Dark, "rect-1", "inspector_rect_dark");
+}
+
+#[test]
+fn heat_shrink_media_switches_to_tube_widths() {
+    let mut h = harness(ThemePreference::Light);
+    combo(&h, "Media").click();
+    h.run();
+    h.get_by_label("heat-shrink 2:1").click();
+    h.run();
+    let editor = &h.state().editor;
+    let tape = &editor.template().tape;
+    let profile = editor.profile().unwrap();
+    assert_eq!(tape.media, stripsmith_model::MediaKind::HeatShrink);
+    assert!(
+        profile.tape_for(tape).is_some(),
+        "tube width {} mm",
+        tape.width_mm
+    );
+    assert!(editor.canvas.mapping.is_some(), "canvas laid out");
+    assert!(editor.errors.is_empty(), "{:?}", editor.errors);
+    assert_eq!(undo_len(&h), 1);
+    // The width list now offers tube sizes only.
+    combo(&h, "Width").click();
+    h.run();
+    let tubes = profile.widths(stripsmith_model::TapeFamily::HeatShrink2To1);
+    for w in &tubes {
+        h.get_by_label(&format!("{} mm", w.width_mm));
+    }
+}

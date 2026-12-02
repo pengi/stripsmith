@@ -1,0 +1,117 @@
+//! Helpers shared by the editor tests.
+
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Modifiers, PointerButton, Pos2, ThemePreference, Vec2, vec2};
+use egui_kittest::Harness;
+use stripsmith_app::WorkspaceOptions;
+use stripsmith_gui::{AppOptions, StripsmithApp};
+use stripsmith_model::Frame;
+
+pub fn crates_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// Returns the app with `path` open (`None`: a new document), fonts from
+/// the render fixtures only, so output does not depend on installed fonts.
+pub fn harness_with(
+    path: Option<PathBuf>,
+    theme: ThemePreference,
+) -> Harness<'static, StripsmithApp> {
+    let options = AppOptions {
+        path,
+        workspace: WorkspaceOptions {
+            system_fonts: false,
+            font_dirs: vec![crates_dir().join("stripsmith-render/tests/fixtures/fonts")],
+        },
+        theme: Some(theme),
+        prefs: Default::default(),
+    };
+    // The harness sets its own theme after building the app.
+    let harness_theme = match theme {
+        ThemePreference::Light => egui::Theme::Light,
+        _ => egui::Theme::Dark,
+    };
+    let mut h = Harness::builder()
+        .with_size(vec2(1280.0, 800.0))
+        // Inspector grids that appear with a new selection take a few
+        // frames to settle their column widths.
+        .with_max_steps(12)
+        .with_theme(harness_theme)
+        .build_eframe(move |cc| StripsmithApp::new(&cc.egui_ctx, options));
+    h.run();
+    h
+}
+
+/// Returns the app with the sample bundle open.
+pub fn harness(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
+    harness_with(
+        Some(crates_dir().join("stripsmith-bundle/tests/fixtures/sample.strip")),
+        theme,
+    )
+}
+
+pub fn frame_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Frame {
+    h.state().editor.template().element(id).unwrap().frame
+}
+
+/// Returns the screen centre of an element's frame.
+pub fn center_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Pos2 {
+    let mapping = h.state().editor.canvas.mapping.expect("canvas laid out");
+    mapping.frame_rect(&frame_of(h, id)).center()
+}
+
+/// Returns the screen position of a template point in mm.
+pub fn screen_of(h: &Harness<'_, StripsmithApp>, x: f64, y: f64) -> Pos2 {
+    h.state()
+        .editor
+        .canvas
+        .mapping
+        .expect("canvas laid out")
+        .to_screen(x, y)
+}
+
+pub fn undo_len(h: &Harness<'_, StripsmithApp>) -> usize {
+    let e = &h.state().editor;
+    e.workspace.document(&e.doc).unwrap().document.undo.len()
+}
+
+pub fn click(h: &mut Harness<'_, StripsmithApp>, pos: Pos2, modifiers: Modifiers) {
+    h.hover_at(pos);
+    h.run();
+    for pressed in [true, false] {
+        h.event_modifiers(
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            },
+            modifiers,
+        );
+    }
+    h.run();
+}
+
+/// Drags from `from` by `by` in eight steps, holding `modifiers`.
+pub fn drag_with(h: &mut Harness<'_, StripsmithApp>, from: Pos2, by: Vec2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    for i in 1..=8 {
+        h.hover_at(from + by * (i as f32 / 8.0));
+        h.run();
+    }
+    h.drop_at(from + by);
+    h.run();
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+pub fn drag(h: &mut Harness<'_, StripsmithApp>, from: Pos2, by: Vec2) {
+    drag_with(h, from, by, Modifiers::NONE);
+}

@@ -10,12 +10,14 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use serde_json::{Map, Value, json};
 use stripsmith_model::{
-    AlignH, Color, Command, DeviceProfile, Element, ElementKind, FontSize, Frame, LabelLength,
-    Margins, MediaKind, Rotation, TapeSpec, Template,
+    Color, Command, DeviceProfile, Element, ElementKind, Frame, LabelLength, Margins, MediaKind,
+    Rotation, TapeSpec, Template,
 };
 
+use crate::actions::{self, EditAction};
+use crate::fields::{self, RenamePrompt};
+use crate::properties;
 use crate::state::{Editor, round_mm};
 use crate::theme;
 
@@ -83,6 +85,8 @@ struct Pending {
 #[derive(Debug, Clone)]
 pub struct InspectorState {
     pending: Vec<Pending>,
+    /// Field rename waiting for the placeholder question.
+    pub rename: Option<RenamePrompt>,
     /// Width changes scale the layout (`convert_to_tape`) instead of only
     /// setting the tape (`set_tape`).
     pub scale_on_width_change: bool,
@@ -92,6 +96,7 @@ impl Default for InspectorState {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
+            rename: None,
             scale_on_width_change: true,
         }
     }
@@ -150,16 +155,37 @@ impl InspectorState {
 }
 
 /// Collects commands during one inspector pass.
-struct Form<'a> {
+pub(crate) struct Form<'a> {
     state: &'a mut InspectorState,
     /// Commands of discrete edits (combo boxes, checkboxes), applied after
     /// the pass, each as its own undo step.
-    immediate: Vec<Command>,
+    pub immediate: Vec<Command>,
+    /// Field names of the template, for placeholder hints.
+    pub fields: Vec<String>,
+    /// Font families for the family menu.
+    pub families: Vec<String>,
+    /// Element whose image asset the user asked to replace.
+    pub replace_image: Option<String>,
+    /// Edit action chosen from the inspector's buttons.
+    pub action: Option<EditAction>,
 }
 
 impl Form<'_> {
+    /// Returns the widget id of an inspector field key.
+    pub fn key_id(key: impl Hash + std::fmt::Debug) -> Id {
+        Id::unique(("inspector", key))
+    }
+
+    /// Returns the buffered text of a field still being edited.
+    pub fn current_text(&self, id: Id) -> Option<String> {
+        match self.state.buffered(id) {
+            Some(Buffered::Text(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn number(
+    pub fn number(
         &mut self,
         ui: &mut Ui,
         key: impl Hash + std::fmt::Debug,
@@ -169,7 +195,7 @@ impl Form<'_> {
         suffix: &str,
         make: impl FnOnce(f64) -> Command,
     ) -> egui::Response {
-        let id = Id::unique(("inspector", key));
+        let id = Self::key_id(key);
         let mut v = match self.state.buffered(id) {
             Some(Buffered::Num(v)) => *v,
             _ => model,
@@ -189,7 +215,7 @@ impl Form<'_> {
         r
     }
 
-    fn text(
+    pub fn text(
         &mut self,
         ui: &mut Ui,
         key: impl Hash + std::fmt::Debug,
@@ -197,7 +223,7 @@ impl Form<'_> {
         multiline: bool,
         make: impl FnOnce(String) -> Command,
     ) -> egui::Response {
-        let id = Id::unique(("inspector", key));
+        let id = Self::key_id(key);
         let mut s = match self.state.buffered(id) {
             Some(Buffered::Text(s)) => s.clone(),
             _ => model.to_owned(),
@@ -207,7 +233,7 @@ impl Form<'_> {
         } else {
             TextEdit::singleline(&mut s)
         };
-        let r = ui.add(edit.desired_width(f32::INFINITY));
+        let r = ui.add(edit.id(id).desired_width(f32::INFINITY));
         if r.changed() {
             self.state.store(id, Buffered::Text(s.clone()), make(s));
         }
@@ -221,19 +247,30 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let template = editor.template().clone();
     let profile = editor.profile();
     let selection = editor.selection.clone();
+    let families = match selection.as_slice() {
+        [id] if matches!(
+            template.element(id).map(|e| &e.kind),
+            Some(ElementKind::Text(_))
+        ) =>
+        {
+            editor.font_families().to_vec()
+        }
+        _ => Vec::new(),
+    };
     let mut form = Form {
         state: &mut editor.inspector,
         immediate: Vec::new(),
+        fields: template.fields.iter().map(|f| f.name.clone()).collect(),
+        families,
+        replace_image: None,
+        action: None,
     };
-    let mut delete = false;
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match selection.as_slice() {
             [] => template_section(ui, &mut form, &template, profile.as_ref()),
             [id] => match template.element(id) {
-                Some(e) => {
-                    delete = element_section(ui, &mut form, e);
-                }
+                Some(e) => element_section(ui, &mut form, e),
                 None => {
                     ui.label("No element selected");
                 }
@@ -242,17 +279,47 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
                 theme::section_heading(ui, "Selection");
                 ui.label(format!("{} elements selected", ids.len()));
                 ui.add_space(6.0);
-                delete = ui.button(format!("{}  Delete", icon::TRASH)).clicked();
+                arrange_section(ui, &mut form);
             }
         });
-    let immediate = form.immediate;
+    let Form {
+        immediate,
+        replace_image,
+        action,
+        ..
+    } = form;
     let finished = editor.inspector.take_finished();
-    for cmd in finished.into_iter().chain(immediate) {
+    for cmd in finished {
+        if let Some(prompt) = fields::rename_prompt(&cmd, &template) {
+            editor.inspector.rename = Some(prompt);
+        } else {
+            editor.apply(vec![cmd]);
+        }
+    }
+    for cmd in immediate {
         editor.apply(vec![cmd]);
     }
-    if delete {
-        editor.delete_selection();
+    if let Some(id) = replace_image {
+        properties::replace_image(editor, &id);
     }
+    if let Some(action) = action {
+        actions::perform(ui.ctx(), editor, action);
+    }
+}
+
+/// Shows rotate, z-order, duplicate and delete for the selection.
+fn arrange_section(ui: &mut Ui, form: &mut Form<'_>) {
+    theme::section_heading(ui, "Arrange");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if let Some(a) = actions::arrange_buttons(ui, true) {
+            form.action = Some(a);
+        }
+        let tip = EditAction::Delete.tooltip();
+        if ui.add(theme::IconButton::new(icon::TRASH, &tip)).clicked() {
+            form.action = Some(EditAction::Delete);
+        }
+    });
 }
 
 fn kind_icon(kind: &ElementKind) -> &'static str {
@@ -279,20 +346,19 @@ fn kind_name(kind: &ElementKind) -> &'static str {
 
 /// Shows a row label and returns its id, which labels the row's widget
 /// for screen readers.
-fn row_label(ui: &mut Ui, text: &str) -> Id {
+pub(crate) fn row_label(ui: &mut Ui, text: &str) -> Id {
     let p = theme::current(ui);
     ui.label(RichText::new(text).color(p.text_weak)).id
 }
 
-fn grid(id: &str) -> Grid {
+pub(crate) fn grid(id: &str) -> Grid {
     Grid::new(id)
         .num_columns(2)
         .spacing([10.0, 8.0])
         .min_col_width(72.0)
 }
 
-/// Returns whether the user asked to delete the element.
-fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) -> bool {
+fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
     let p = theme::current(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new(kind_icon(&e.kind)).size(18.0).color(p.accent));
@@ -367,99 +433,21 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) -> bool {
         ui.end_row();
     });
 
-    if let ElementKind::Text(t) = &e.kind {
-        let update = |props: Map<String, Value>| Command::UpdateElement {
-            id: id.clone(),
-            properties: props,
-        };
-        let one = |k: &str, v: Value| {
-            let mut m = Map::new();
-            m.insert(k.to_owned(), v);
-            m
-        };
-        let label = theme::section_heading(ui, "Text");
-        form.text(ui, ("content", &id), &t.content, true, |s| {
-            update(one("content", Value::String(s)))
-        })
-        .labelled_by(label);
-        ui.add_space(4.0);
-        grid("text-grid").show(ui, |ui| {
-            let label = row_label(ui, "Size");
-            let fit = matches!(t.size, FontSize::FitFrame { .. });
-            let mut fit_sel = fit;
-            egui::ComboBox::from_id_salt(("size-mode", &id))
-                .selected_text(if fit { "Fit frame" } else { "Fixed" })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut fit_sel, true, "Fit frame");
-                    ui.selectable_value(&mut fit_sel, false, "Fixed");
-                })
-                .response
-                .labelled_by(label);
-            if fit_sel != fit {
-                let size = match t.size {
-                    FontSize::FitFrame { max_pt } => json!({"mode": "points", "pt": max_pt}),
-                    FontSize::Points { pt } => json!({"mode": "fit_frame", "max_pt": pt}),
-                };
-                form.immediate.push(update(one("size", size)));
-            }
-            ui.end_row();
-            let (label, pt) = match t.size {
-                FontSize::FitFrame { max_pt } => ("Max size", max_pt),
-                FontSize::Points { pt } => ("Font size", pt),
-            };
-            let label = row_label(ui, label);
-            form.number(ui, ("pt", &id), pt, 1.0..=400.0, 0.2, " pt", |v| {
-                let size = match t.size {
-                    FontSize::FitFrame { .. } => json!({"mode": "fit_frame", "max_pt": v}),
-                    FontSize::Points { .. } => json!({"mode": "points", "pt": v}),
-                };
-                update(one("size", size))
-            })
-            .labelled_by(label);
-            ui.end_row();
-            row_label(ui, "Align");
-            ui.horizontal(|ui| {
-                for (a, ic, name, tip) in [
-                    (AlignH::Left, icon::TEXT_ALIGN_LEFT, "left", "Align left"),
-                    (
-                        AlignH::Center,
-                        icon::TEXT_ALIGN_CENTER,
-                        "center",
-                        "Align centre",
-                    ),
-                    (
-                        AlignH::Right,
-                        icon::TEXT_ALIGN_RIGHT,
-                        "right",
-                        "Align right",
-                    ),
-                ] {
-                    if ui
-                        .add(theme::IconButton::new(ic, tip).selected(t.align_h == a))
-                        .clicked()
-                        && t.align_h != a
-                    {
-                        form.immediate
-                            .push(update(one("align_h", Value::String(name.to_owned()))));
-                    }
-                }
-            });
-            ui.end_row();
-        });
-    } else {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(format!(
-                "Properties of {} elements are not editable yet.",
-                e.kind.type_name()
-            ))
-            .color(p.text_weak),
-        );
-    }
+    properties::show(ui, form, e);
+    ui.add_space(6.0);
+    arrange_section(ui, form);
+}
 
-    ui.add_space(12.0);
-    ui.button(format!("{}  Delete element", icon::TRASH))
-        .clicked()
+/// Returns the nominal widths of the media's family on the device.
+fn family_widths(profile: Option<&DeviceProfile>, media: &MediaKind) -> Vec<f64> {
+    profile
+        .map(|p| {
+            p.widths(media.family())
+                .into_iter()
+                .map(|w| w.width_mm)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn rotation_text(r: Rotation) -> &'static str {
@@ -550,11 +538,13 @@ fn template_section(
     grid("tape-grid").show(ui, |ui| {
         let label = row_label(ui, "Width");
         let mut width = t.tape.width_mm;
+        // Heat-shrink media list tube sizes, other media tape widths.
+        let widths = family_widths(profile, &t.tape.media);
         egui::ComboBox::from_id_salt("tape-width")
             .selected_text(format!("{} mm", t.tape.width_mm))
             .show_ui(ui, |ui| {
-                for w in profile.map(|p| p.tape_widths.as_slice()).unwrap_or(&[]) {
-                    ui.selectable_value(&mut width, w.width_mm, format!("{} mm", w.width_mm));
+                for w in &widths {
+                    ui.selectable_value(&mut width, *w, format!("{w} mm"));
                 }
             })
             .response
@@ -590,10 +580,30 @@ fn template_section(
             .response
             .labelled_by(label);
         if media != t.tape.media {
-            form.immediate.push(set_tape(TapeSpec {
+            // A change between tape and tube families keeps the closest
+            // width the new family offers.
+            let widths = family_widths(profile, &media);
+            let width = widths
+                .iter()
+                .copied()
+                .min_by(|a, b| {
+                    (a - t.tape.width_mm)
+                        .abs()
+                        .total_cmp(&(b - t.tape.width_mm).abs())
+                })
+                .unwrap_or(t.tape.width_mm);
+            let tape = TapeSpec {
                 media,
+                width_mm: width,
                 ..t.tape.clone()
-            }));
+            };
+            form.immediate.push(
+                if width != t.tape.width_mm && form.state.scale_on_width_change {
+                    Command::ConvertToTape { tape }
+                } else {
+                    set_tape(tape)
+                },
+            );
         }
         ui.end_row();
 
@@ -708,15 +718,5 @@ fn template_section(
         form.immediate.push(Command::SetHalfCut { enabled: half });
     }
 
-    if !t.fields.is_empty() {
-        theme::section_heading(ui, "Fields");
-        for f in &t.fields {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{{{{ {} }}}}", f.name)).monospace());
-                if let Some(d) = &f.default {
-                    ui.label(RichText::new(d).color(p.text_weak));
-                }
-            });
-        }
-    }
+    fields::section(ui, form, t);
 }

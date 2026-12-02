@@ -45,6 +45,9 @@ pub struct Palette {
     pub frame_outline: Color32,
     /// Printable-area and margin guides on the canvas.
     pub guide: Color32,
+    /// Snap guide lines during drags; distinct from the accent so guides
+    /// read apart from selection outlines.
+    pub snap: Color32,
 }
 
 /// Returns the palette of `theme`.
@@ -67,6 +70,7 @@ pub fn palette(theme: Theme) -> Palette {
             warn: Color32::from_rgb(180, 110, 0),
             frame_outline: Color32::from_rgba_unmultiplied(70, 90, 130, 110),
             guide: Color32::from_rgba_unmultiplied(37, 99, 235, 120),
+            snap: Color32::from_rgb(219, 39, 119),
         },
         Theme::Dark => Palette {
             accent: Color32::from_rgb(96, 145, 255),
@@ -85,6 +89,7 @@ pub fn palette(theme: Theme) -> Palette {
             warn: Color32::from_rgb(240, 180, 70),
             frame_outline: Color32::from_rgba_unmultiplied(170, 185, 215, 110),
             guide: Color32::from_rgba_unmultiplied(96, 145, 255, 140),
+            snap: Color32::from_rgb(244, 114, 182),
         },
     }
 }

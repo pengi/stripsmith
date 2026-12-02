@@ -35,9 +35,9 @@ pub struct LabelLayout {
 
 impl LabelLayout {
     /// Returns the layout of `template`'s preview, or `None` when the
-    /// profile has no pin table entry for the tape width.
+    /// profile has no pin table entry for the tape's family and width.
     pub fn new(template: &Template, profile: &DeviceProfile) -> Option<Self> {
-        let tw = profile.tape_width(template.tape.width_mm)?;
+        let tw = profile.tape_for(&template.tape)?;
         let pins = f64::from(tw.pin_count);
         let tape_dots = template.tape.width_mm * f64::from(profile.dpi_y) / MM_PER_INCH;
         let height = tape_dots.round().max(pins.ceil());
@@ -179,7 +179,7 @@ impl Mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{Color, TapeSpec, pt_p750w};
+    use stripsmith_model::{Color, MediaKind, TapeSpec, pt_p750w};
 
     #[test]
     fn layout_matches_preview_image() {
@@ -205,6 +205,34 @@ mod tests {
             let l = LabelLayout::new(&t, &profile).unwrap();
             assert_eq!(l.width_px as u32, img.width(), "{width}");
             assert_eq!(l.height_px as u32, img.height(), "{width}");
+        }
+        // Tubes use their own pin ranges.
+        for tube in &profile.tube_widths {
+            let media = match tube.family {
+                stripsmith_model::TapeFamily::HeatShrink3To1 => MediaKind::HeatShrink3To1,
+                _ => MediaKind::HeatShrink,
+            };
+            let mut t = Template::new("t", TapeSpec::laminated(12.0, Color::White, Color::Black));
+            t.tape.media = media;
+            t.tape.width_mm = tube.geometry.width_mm;
+            t.length = stripsmith_model::LabelLength::Fixed { mm: 40.0 };
+            let label = renderer
+                .render(
+                    &t,
+                    &Default::default(),
+                    &profile,
+                    &stripsmith_render::MemoryResources::default(),
+                )
+                .unwrap();
+            let img = label.preview(&stripsmith_render::PreviewOptions {
+                scale: 1.0,
+                ..Default::default()
+            });
+            let l = LabelLayout::new(&t, &profile).unwrap();
+            let name = format!("{:?} {}", tube.family, tube.geometry.width_mm);
+            assert_eq!(l.width_px as u32, img.width(), "{name}");
+            assert_eq!(l.height_px as u32, img.height(), "{name}");
+            assert_eq!(l.pins as u32, tube.geometry.pin_count, "{name}");
         }
     }
 

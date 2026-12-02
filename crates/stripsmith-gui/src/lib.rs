@@ -3,17 +3,30 @@
 //! Modules: [`app`] (panels, shortcuts, window), [`state`] (editor state
 //! over the shared `Workspace`), [`theme`] (design tokens, icon buttons),
 //! [`toolbar`] (toolbar, palette, status bar), [`canvas`] (preview,
-//! overlays, pointer interaction), [`mapping`] (mm ↔ screen),
-//! [`inspector`] (property forms) and [`files`] (dialogs, open/save).
+//! overlays), [`interact`] (pointer and keyboard on the canvas),
+//! [`tools`] (element creation), [`snap`] (snapping), [`actions`] (edit
+//! actions), [`clipboard`] (copy and paste), [`live`] (live re-render),
+//! [`mapping`] (mm ↔ screen), [`inspector`] and [`properties`] (property
+//! forms), [`fields`] (fields editor), [`files`] (dialogs, open/save) and
+//! [`prefs`] (persisted preferences).
 
+pub mod actions;
 pub mod app;
 pub mod canvas;
+pub mod clipboard;
+pub mod fields;
 pub mod files;
 pub mod inspector;
+pub mod interact;
+pub mod live;
 pub mod mapping;
+pub mod prefs;
+pub mod properties;
+pub mod snap;
 pub mod state;
 pub mod theme;
 pub mod toolbar;
+pub mod tools;
 
 pub use app::{AppOptions, StripsmithApp};
 
@@ -59,7 +72,16 @@ pub fn run(options: AppOptions) -> Result<(), String> {
     eframe::run_native(
         "stripsmith",
         native,
-        Box::new(move |cc| Ok(Box::new(StripsmithApp::new(&cc.egui_ctx, options)))),
+        Box::new(move |cc| {
+            let mut options = options;
+            if let Some(prefs) = cc
+                .storage
+                .and_then(|s| eframe::get_value::<prefs::Prefs>(s, prefs::KEY))
+            {
+                options.prefs = prefs;
+            }
+            Ok(Box::new(StripsmithApp::new(&cc.egui_ctx, options)))
+        }),
     )
     .map_err(|e| format!("[gui error]: {e}"))
 }

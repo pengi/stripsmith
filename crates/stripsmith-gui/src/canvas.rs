@@ -1,29 +1,27 @@
-//! Centre canvas: label preview texture, guides, selection overlays, and
-//! pointer and keyboard interaction (select, move, resize, zoom, pan).
+//! Centre canvas: label preview texture, guides, selection overlays, zoom
+//! and pan. Pointer and keyboard handling live in [`crate::interact`].
+
+use std::time::Instant;
 
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, CursorIcon, Key, PointerButton, Pos2, Rect, Sense,
-    Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use stripsmith_app::DocId;
-use stripsmith_model::{Frame, validate};
+use stripsmith_model::validate;
 use stripsmith_render::PreviewOptions;
 
+use crate::interact::{self, Drag, DragKind, Handle};
 use crate::mapping::{LabelLayout, Mapping};
-use crate::state::{Editor, MAX_ZOOM, MIN_ZOOM, round_mm};
+use crate::state::{Editor, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 
-/// Smallest frame edge a resize drag produces, mm.
-const MIN_FRAME_MM: f64 = 0.5;
 /// Edge length of a drawn resize handle, points.
 const HANDLE_SIZE: f32 = 8.0;
-/// Pointer distance at which a handle reacts, points.
-const HANDLE_HIT: f32 = 7.0;
-/// Pointer distance outside a frame that still hits it, points; thin
-/// lines would otherwise be hard to pick.
-const FRAME_HIT: f32 = 3.0;
 /// Free space around the label after "fit", points.
 const FIT_PADDING: f32 = 48.0;
+/// Overhang of snap guides beyond the label, points.
+const GUIDE_OVERHANG: f32 = 12.0;
 
 /// Rendered preview of the document's current revision.
 #[derive(Default)]
@@ -34,93 +32,14 @@ pub struct PreviewCache {
     pub issue_count: usize,
     /// Render failure of the revision, unchanged library message.
     pub error: Option<String>,
-}
-
-/// Which frame edges a resize handle moves: -1 the left/top edge, 1 the
-/// right/bottom edge, 0 neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Handle {
-    pub hx: i8,
-    pub hy: i8,
-}
-
-impl Handle {
-    const ALL: [Handle; 8] = [
-        Handle { hx: -1, hy: -1 },
-        Handle { hx: 0, hy: -1 },
-        Handle { hx: 1, hy: -1 },
-        Handle { hx: 1, hy: 0 },
-        Handle { hx: 1, hy: 1 },
-        Handle { hx: 0, hy: 1 },
-        Handle { hx: -1, hy: 1 },
-        Handle { hx: -1, hy: 0 },
-    ];
-
-    fn pos(self, r: Rect) -> Pos2 {
-        let f = |h: i8| (f32::from(h) + 1.0) / 2.0;
-        pos2(
-            egui::lerp(r.min.x..=r.max.x, f(self.hx)),
-            egui::lerp(r.min.y..=r.max.y, f(self.hy)),
-        )
-    }
-
-    fn cursor(self) -> CursorIcon {
-        match (self.hx, self.hy) {
-            (0, _) => CursorIcon::ResizeVertical,
-            (_, 0) => CursorIcon::ResizeHorizontal,
-            (a, b) if a == b => CursorIcon::ResizeNwSe,
-            _ => CursorIcon::ResizeNeSw,
-        }
-    }
-
-    /// Returns `frame` with the handle's edges moved by a delta in mm.
-    fn resize(self, frame: &Frame, dx: f64, dy: f64) -> Frame {
-        let mut f = *frame;
-        match self.hx {
-            -1 => {
-                let x = round_mm((frame.x + dx).min(frame.right() - MIN_FRAME_MM));
-                f.w = round_mm(frame.right() - x);
-                f.x = x;
-            }
-            1 => f.w = round_mm((frame.w + dx).max(MIN_FRAME_MM)),
-            _ => {}
-        }
-        match self.hy {
-            -1 => {
-                let y = round_mm((frame.y + dy).min(frame.bottom() - MIN_FRAME_MM));
-                f.h = round_mm(frame.bottom() - y);
-                f.y = y;
-            }
-            1 => f.h = round_mm((frame.h + dy).max(MIN_FRAME_MM)),
-            _ => {}
-        }
-        f
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum DragKind {
-    Move,
-    Resize(Handle),
-    Pan,
-}
-
-/// Pointer drag in progress. Frames change in the model only on release,
-/// as one undo step.
-#[derive(Debug, Clone, PartialEq)]
-struct Drag {
-    kind: DragKind,
-    start: Pos2,
-    /// Frames at drag start.
-    original: Vec<(String, Frame)>,
-    /// Frames the drag would produce now.
-    current: Vec<(String, Frame)>,
+    /// Time of the last render and preview conversion, ms.
+    pub render_ms: Option<f32>,
 }
 
 /// Interaction state of the canvas between frames.
 #[derive(Debug, Default)]
 pub struct CanvasState {
-    drag: Option<Drag>,
+    pub(crate) drag: Option<Drag>,
     /// Placement of the label in the last frame; tests and the toolbar's
     /// fit button read it.
     pub mapping: Option<Mapping>,
@@ -129,9 +48,14 @@ pub struct CanvasState {
 }
 
 impl CanvasState {
-    /// Returns whether a move or resize drag is in progress.
+    /// Returns whether a drag other than panning is in progress.
     pub fn is_dragging(&self) -> bool {
         self.drag.as_ref().is_some_and(|d| d.kind != DragKind::Pan)
+    }
+
+    /// Returns the snap guides of the drag in progress, mm.
+    pub fn guides(&self) -> Option<&crate::snap::Guides> {
+        self.drag.as_ref().map(|d| &d.guides)
     }
 }
 
@@ -161,6 +85,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
         .map(|d| d.missing_assets().len())
         .unwrap_or(0);
 
+    let started = Instant::now();
     match editor.workspace.render_labels(&editor.doc, &[]) {
         Ok(labels) => {
             let Some(label) = labels.into_iter().next() else {
@@ -172,6 +97,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
                 show_printable_area: false,
                 show_margins: false,
             });
+            cache.render_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
             let size = [img.width() as usize, img.height() as usize];
             let max_side = ctx.input(|i| i.max_texture_side);
             if size[0] > max_side || size[1] > max_side {
@@ -194,6 +120,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
         Err(e) => {
             cache.error = Some(e.to_string());
             cache.texture = None;
+            cache.render_ms = None;
         }
     }
     cache.issue_count = issues;
@@ -226,8 +153,8 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             format!(
-                "[canvas error]: Unsupported tape width {} mm for device `{}`",
-                template.tape.width_mm, template.device
+                "[canvas error]: Unsupported tape {} mm {} for device `{}`",
+                template.tape.width_mm, template.tape.media, template.device
             ),
             egui::FontId::proportional(14.0),
             p.error_text,
@@ -239,13 +166,14 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         editor.view.zoom = fit_zoom(&layout, rect);
         editor.view.pan = Vec2::ZERO;
         editor.view.fit_pending = false;
+        editor.view.fitted = true;
     }
     zoom_and_scroll(ui, &response, rect, &layout, editor);
     let mapping = Mapping::centered(layout, rect.center(), editor.view.pan, editor.view.zoom);
     editor.canvas.mapping = Some(mapping);
 
-    interact(ui, &response, &mapping, editor);
-    keyboard(ui, editor);
+    interact::pointer(ui, &response, &mapping, editor);
+    interact::keyboard(ui, editor);
 
     paint_label(&painter, &mapping, editor, &p);
     paint_overlays(&painter, &mapping, editor, &p);
@@ -272,6 +200,7 @@ fn zoom_and_scroll(
     if zoom_delta != 1.0 {
         let old = layout.points_per_px(view.zoom);
         view.zoom = (view.zoom * zoom_delta).clamp(MIN_ZOOM, MAX_ZOOM);
+        view.fitted = false;
         let new = layout.points_per_px(view.zoom);
         // Keeps the label point under the pointer in place.
         if let Some(ptr) = pointer {
@@ -283,218 +212,18 @@ fn zoom_and_scroll(
     }
 }
 
-/// Returns the topmost element under `pos`.
-fn element_at(mapping: &Mapping, editor: &Editor, pos: Pos2) -> Option<String> {
-    editor
-        .template()
-        .elements
-        .iter()
-        .rev()
-        .find(|e| mapping.frame_rect(&e.frame).expand(FRAME_HIT).contains(pos))
-        .map(|e| e.id.clone())
+fn dashed_rect(rect: Rect, stroke: Stroke, dash: f32) -> Vec<Shape> {
+    let pts = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+        rect.left_top(),
+    ];
+    Shape::dashed_line(&pts, stroke, dash, dash)
 }
 
-/// Returns the resize handle under `pos`; handles exist with exactly one
-/// selected element.
-fn handle_at(mapping: &Mapping, editor: &Editor, pos: Pos2) -> Option<(String, Handle)> {
-    let [id] = editor.selection.as_slice() else {
-        return None;
-    };
-    let e = editor.template().element(id)?;
-    let r = mapping.frame_rect(&e.frame);
-    Handle::ALL
-        .into_iter()
-        .find(|h| h.pos(r).distance(pos) <= HANDLE_HIT)
-        .map(|h| (id.clone(), h))
-}
-
-fn interact(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &mut Editor) {
-    let (shift, space, escape, press_origin) = ui.input(|i| {
-        (
-            i.modifiers.shift,
-            i.key_down(Key::Space),
-            i.key_pressed(Key::Escape),
-            i.pointer.press_origin(),
-        )
-    });
-    let space = space && !ui.ctx().egui_wants_keyboard_input();
-
-    if response.drag_started_by(PointerButton::Middle)
-        || (response.drag_started_by(PointerButton::Primary) && space)
-    {
-        editor.canvas.drag = Some(Drag {
-            kind: DragKind::Pan,
-            start: press_origin.unwrap_or_default(),
-            original: Vec::new(),
-            current: Vec::new(),
-        });
-    } else if response.drag_started_by(PointerButton::Primary) {
-        let origin = press_origin
-            .or_else(|| response.interact_pointer_pos())
-            .unwrap_or_default();
-        editor.canvas.drag = start_drag(mapping, editor, origin, shift);
-    }
-
-    if let Some(drag) = &mut editor.canvas.drag {
-        if escape {
-            editor.canvas.drag = None;
-        } else if response.dragged() {
-            if drag.kind == DragKind::Pan {
-                editor.view.pan += response.drag_delta();
-            } else if let Some(pos) = response.interact_pointer_pos() {
-                let d = pos - drag.start;
-                // Pointer deltas snap to 0.1 mm, the inspector's display step.
-                let tenth = |v: f64| (v * 10.0).round() / 10.0;
-                let (dx, dy) = (tenth(mapping.to_mm_len(d.x)), tenth(mapping.to_mm_len(d.y)));
-                drag.current = drag
-                    .original
-                    .iter()
-                    .map(|(id, f)| {
-                        let nf = match drag.kind {
-                            DragKind::Resize(h) => h.resize(f, dx, dy),
-                            _ => Frame {
-                                x: round_mm(f.x + dx),
-                                y: round_mm(f.y + dy),
-                                ..*f
-                            },
-                        };
-                        (id.clone(), nf)
-                    })
-                    .collect();
-            }
-        }
-    }
-
-    if response.drag_stopped()
-        && let Some(drag) = editor.canvas.drag.take()
-    {
-        let commands = drag
-            .current
-            .iter()
-            .zip(&drag.original)
-            .filter(|((_, now), (_, before))| now != before)
-            .map(|((id, frame), _)| stripsmith_model::Command::SetFrame {
-                id: id.clone(),
-                frame: *frame,
-            })
-            .collect();
-        editor.apply(commands);
-    }
-
-    if response.clicked_by(PointerButton::Primary)
-        && let Some(pos) = response.interact_pointer_pos()
-    {
-        match element_at(mapping, editor, pos) {
-            Some(id) => editor.select(&id, shift),
-            None if !shift => editor.selection.clear(),
-            None => {}
-        }
-    }
-
-    // Cursor feedback.
-    if let Some(pos) = response.hover_pos() {
-        let icon = match &editor.canvas.drag {
-            Some(Drag {
-                kind: DragKind::Pan,
-                ..
-            }) => Some(CursorIcon::Grabbing),
-            Some(Drag {
-                kind: DragKind::Resize(h),
-                ..
-            }) => Some(h.cursor()),
-            Some(_) => Some(CursorIcon::Move),
-            None if space => Some(CursorIcon::Grab),
-            None => handle_at(mapping, editor, pos)
-                .map(|(_, h)| h.cursor())
-                .or_else(|| {
-                    element_at(mapping, editor, pos)
-                        .filter(|id| editor.is_selected(id))
-                        .map(|_| CursorIcon::Move)
-                }),
-        };
-        if let Some(icon) = icon {
-            ui.ctx().set_cursor_icon(icon);
-        }
-    }
-}
-
-fn start_drag(mapping: &Mapping, editor: &mut Editor, origin: Pos2, shift: bool) -> Option<Drag> {
-    let frames = |editor: &Editor, ids: &[String]| -> Vec<(String, Frame)> {
-        let t = editor.template();
-        ids.iter()
-            .filter_map(|id| t.element(id).map(|e| (id.clone(), e.frame)))
-            .collect()
-    };
-    if let Some((id, handle)) = handle_at(mapping, editor, origin) {
-        let original = frames(editor, &[id]);
-        return Some(Drag {
-            kind: DragKind::Resize(handle),
-            start: origin,
-            current: original.clone(),
-            original,
-        });
-    }
-    match element_at(mapping, editor, origin) {
-        Some(id) => {
-            if !editor.is_selected(&id) {
-                editor.select(&id, shift);
-            }
-            let ids = editor.selection.clone();
-            let original = frames(editor, &ids);
-            Some(Drag {
-                kind: DragKind::Move,
-                start: origin,
-                current: original.clone(),
-                original,
-            })
-        }
-        None => {
-            if !shift {
-                editor.selection.clear();
-            }
-            None
-        }
-    }
-}
-
-fn keyboard(ui: &Ui, editor: &mut Editor) {
-    if ui.ctx().egui_wants_keyboard_input() || editor.canvas.is_dragging() {
-        return;
-    }
-    let (shift, mut dx, mut dy, delete, escape) = ui.input(|i| {
-        let step = |k: Key| {
-            i.events
-                .iter()
-                .filter(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if *key == k))
-                .count() as f64
-        };
-        (
-            i.modifiers.shift,
-            step(Key::ArrowRight) - step(Key::ArrowLeft),
-            step(Key::ArrowDown) - step(Key::ArrowUp),
-            i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-            i.key_pressed(Key::Escape),
-        )
-    });
-    if editor.selection.is_empty() {
-        return;
-    }
-    let unit = if shift { 1.0 } else { 0.1 };
-    dx *= unit;
-    dy *= unit;
-    if dx != 0.0 || dy != 0.0 {
-        editor.nudge(dx, dy);
-    }
-    if delete {
-        editor.delete_selection();
-    }
-    if escape {
-        editor.selection.clear();
-    }
-}
-
-fn paint_label(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &theme::Palette) {
-    let img = mapping.image_rect();
+fn paint_shadow(painter: &egui::Painter, img: Rect) {
     // Soft drop shadow lifts the tape off the canvas.
     for (grow, alpha) in [(6.0, 10), (3.0, 18), (1.0, 30)] {
         painter.rect_filled(
@@ -503,14 +232,28 @@ fn paint_label(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &
             Color32::from_black_alpha(alpha),
         );
     }
+}
+
+fn full_uv() -> Rect {
+    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0))
+}
+
+fn paint_label(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &theme::Palette) {
+    // A live draft render replaces the preview while a drag runs; its
+    // length may differ from the document's (automatic length).
+    if editor.canvas.is_dragging()
+        && let Some((tex, layout)) = &editor.live.texture
+    {
+        let img = Rect::from_min_size(mapping.origin, layout.size() * mapping.scale);
+        paint_shadow(painter, img);
+        painter.image(tex.id(), img, full_uv(), Color32::WHITE);
+        return;
+    }
+    let img = mapping.image_rect();
+    paint_shadow(painter, img);
     match &editor.preview.texture {
         Some(tex) => {
-            painter.image(
-                tex.id(),
-                img,
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            painter.image(tex.id(), img, full_uv(), Color32::WHITE);
         }
         None => {
             painter.rect_filled(img, CornerRadius::ZERO, p.surface);
@@ -527,15 +270,8 @@ fn paint_label(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &
     }
 }
 
-fn dashed_rect(rect: Rect, stroke: Stroke, dash: f32) -> Vec<Shape> {
-    let pts = [
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom(),
-        rect.left_bottom(),
-        rect.left_top(),
-    ];
-    Shape::dashed_line(&pts, stroke, dash, dash)
+fn frame_stroke(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
+    painter.rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Middle);
 }
 
 fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &theme::Palette) {
@@ -558,53 +294,82 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
         .drag
         .as_ref()
         .filter(|d| d.kind != DragKind::Pan);
+    let moving: Vec<&str> = drag
+        .map(|d| d.original.iter().map(|(id, _)| id.as_str()).collect())
+        .unwrap_or_default();
     let thin = Stroke::new(1.0, p.frame_outline);
     for e in &template.elements {
-        if editor.is_selected(&e.id) {
-            continue;
+        if !editor.is_selected(&e.id) && !moving.contains(&e.id.as_str()) {
+            frame_stroke(painter, mapping.frame_rect(&e.frame), thin);
         }
-        painter.rect_stroke(
-            mapping.frame_rect(&e.frame),
-            CornerRadius::ZERO,
-            thin,
-            StrokeKind::Middle,
-        );
     }
 
     let accent = Stroke::new(1.5, p.accent);
-    if let Some(drag) = drag {
-        // Content of the dragged elements follows the pointer, cut from the
-        // current preview texture; the model changes on release.
-        if let Some(tex) = &editor.preview.texture {
-            for ((_, now), (_, before)) in drag.current.iter().zip(&drag.original) {
-                painter.image(
-                    tex.id(),
-                    mapping.frame_rect(now),
-                    mapping.frame_uv(before),
-                    Color32::from_white_alpha(170),
-                );
+    match drag {
+        Some(d) if matches!(d.kind, DragKind::Move | DragKind::Resize(_)) => {
+            paint_moving(painter, mapping, editor, d, accent);
+        }
+        Some(d) if d.kind == DragKind::Marquee => {
+            paint_selection(painter, mapping, editor, accent, false);
+            let r = d.marquee_rect();
+            painter.rect_filled(r, CornerRadius::ZERO, p.accent_weak);
+            frame_stroke(painter, r, Stroke::new(1.0, p.accent));
+        }
+        Some(d) => {
+            if let Some((frame, _)) = &d.create {
+                let r = mapping.frame_rect(frame);
+                painter.rect_filled(r, CornerRadius::ZERO, p.accent_weak);
+                painter.extend(dashed_rect(r, accent, 4.0));
             }
         }
-        for (_, frame) in &drag.current {
-            painter.rect_stroke(
-                mapping.frame_rect(frame),
-                CornerRadius::ZERO,
-                accent,
-                StrokeKind::Middle,
+        None => paint_selection(painter, mapping, editor, accent, true),
+    }
+    if let Some(d) = drag {
+        paint_guides(painter, mapping, d, p);
+    }
+}
+
+/// Paints dragged frames; without a live render their content follows
+/// the pointer, cut from the current preview texture.
+fn paint_moving(
+    painter: &egui::Painter,
+    mapping: &Mapping,
+    editor: &Editor,
+    drag: &Drag,
+    accent: Stroke,
+) {
+    if editor.live.texture.is_none()
+        && let Some(tex) = &editor.preview.texture
+    {
+        for ((_, now), (_, before)) in drag.current.iter().zip(&drag.original) {
+            painter.image(
+                tex.id(),
+                mapping.frame_rect(now),
+                mapping.frame_uv(before),
+                Color32::from_white_alpha(170),
             );
         }
-        return;
     }
+    for (_, frame) in &drag.current {
+        frame_stroke(painter, mapping.frame_rect(frame), accent);
+    }
+}
 
+fn paint_selection(
+    painter: &egui::Painter,
+    mapping: &Mapping,
+    editor: &Editor,
+    accent: Stroke,
+    handles: bool,
+) {
+    let template = editor.template();
     for id in &editor.selection {
         if let Some(e) = template.element(id) {
-            painter.rect_stroke(
-                mapping.frame_rect(&e.frame),
-                CornerRadius::ZERO,
-                accent,
-                StrokeKind::Middle,
-            );
+            frame_stroke(painter, mapping.frame_rect(&e.frame), accent);
         }
+    }
+    if !handles {
+        return;
     }
     if let [id] = editor.selection.as_slice()
         && let Some(e) = template.element(id)
@@ -617,26 +382,22 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
             painter.rect_stroke(
                 hr,
                 CornerRadius::same(2),
-                Stroke::new(1.2, p.accent),
+                Stroke::new(1.2, accent.color),
                 StrokeKind::Inside,
             );
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resize_keeps_opposite_edge() {
-        let f = Frame::new(10.0, 2.0, 20.0, 5.0);
-        let left = Handle { hx: -1, hy: 0 }.resize(&f, 4.0, 1.0);
-        assert_eq!((left.x, left.w, left.y, left.h), (14.0, 16.0, 2.0, 5.0));
-        let br = Handle { hx: 1, hy: 1 }.resize(&f, -30.0, 1.0);
-        assert_eq!((br.w, br.h), (MIN_FRAME_MM, 6.0));
-        let top = Handle { hx: 0, hy: -1 }.resize(&f, 0.0, 10.0);
-        assert_eq!(top.bottom(), f.bottom());
-        assert_eq!(top.h, MIN_FRAME_MM);
+fn paint_guides(painter: &egui::Painter, mapping: &Mapping, drag: &Drag, p: &theme::Palette) {
+    let img = mapping.image_rect().expand(GUIDE_OVERHANG);
+    let stroke = Stroke::new(1.0, p.snap);
+    for &x in &drag.guides.xs {
+        let sx = mapping.to_screen(x, 0.0).x;
+        painter.line_segment([pos2(sx, img.top()), pos2(sx, img.bottom())], stroke);
+    }
+    for &y in &drag.guides.ys {
+        let sy = mapping.to_screen(0.0, y).y;
+        painter.line_segment([pos2(img.left(), sy), pos2(img.right(), sy)], stroke);
     }
 }

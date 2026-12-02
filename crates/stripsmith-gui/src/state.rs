@@ -2,11 +2,17 @@
 //! error messages. Every template change goes through [`Editor::apply`],
 //! so it lands in the document's undo history.
 
+use std::path::PathBuf;
+
 use stripsmith_app::{DocId, DocumentInfo, Workspace};
 use stripsmith_model::{Command, DeviceProfile, Template};
 
 use crate::canvas::{CanvasState, PreviewCache};
+use crate::clipboard::Clipboard;
 use crate::inspector::InspectorState;
+use crate::live::LiveRender;
+use crate::prefs::ZoomMode;
+use crate::tools::{self, Tool};
 
 /// Default tape width of new documents, mm.
 pub const DEFAULT_TAPE_WIDTH_MM: f64 = 12.0;
@@ -33,19 +39,40 @@ pub struct View {
     pub pan: eframe::egui::Vec2,
     /// Fits the label to the canvas on the next frame.
     pub fit_pending: bool,
+    /// The zoom came from "fit" and no zoom change followed.
+    pub fitted: bool,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self {
-            zoom: 4.0,
-            pan: eframe::egui::Vec2::ZERO,
-            fit_pending: true,
-        }
+        Self::for_mode(ZoomMode::Fit)
     }
 }
 
 impl View {
+    /// Returns the initial view of a document under `mode`.
+    pub fn for_mode(mode: ZoomMode) -> Self {
+        let (zoom, fit) = match mode {
+            ZoomMode::Fit => (4.0, true),
+            ZoomMode::Fixed { zoom } => (zoom.clamp(MIN_ZOOM, MAX_ZOOM), false),
+        };
+        Self {
+            zoom,
+            pan: eframe::egui::Vec2::ZERO,
+            fit_pending: fit,
+            fitted: fit,
+        }
+    }
+
+    /// Returns the zoom mode to remember for the next session.
+    pub fn mode(&self) -> ZoomMode {
+        if self.fitted || self.fit_pending {
+            ZoomMode::Fit
+        } else {
+            ZoomMode::Fixed { zoom: self.zoom }
+        }
+    }
+
     /// Steps the zoom to the next larger (`up`) or smaller preset.
     pub fn step(&mut self, up: bool) {
         let z = self.zoom;
@@ -56,9 +83,13 @@ impl View {
         };
         if let Some(n) = next {
             self.zoom = n;
+            self.fitted = false;
         }
     }
 }
+
+/// Asks for an image file; tests replace the native dialog.
+pub type ImagePicker = Box<dyn FnMut() -> Option<PathBuf>>;
 
 /// State of the editor window apart from dialogs.
 pub struct Editor {
@@ -73,6 +104,15 @@ pub struct Editor {
     pub preview: PreviewCache,
     pub canvas: CanvasState,
     pub inspector: InspectorState,
+    /// Active palette tool.
+    pub tool: Tool,
+    pub image_picker: ImagePicker,
+    pub clipboard: Clipboard,
+    pub live: LiveRender,
+    /// Zoom mode of newly opened documents.
+    pub zoom_mode: ZoomMode,
+    /// Font family names of the open document, listed once per document.
+    font_families: Option<(DocId, Vec<String>)>,
 }
 
 impl Editor {
@@ -87,7 +127,35 @@ impl Editor {
             preview: PreviewCache::default(),
             canvas: CanvasState::default(),
             inspector: InspectorState::default(),
+            tool: Tool::Select,
+            image_picker: Box::new(tools::pick_image_dialog),
+            clipboard: Clipboard::default(),
+            live: LiveRender::default(),
+            zoom_mode: ZoomMode::Fit,
+            font_families: None,
         }
+    }
+
+    /// Returns the font families available to the document: generic
+    /// families first, then installed, workspace and embedded families.
+    pub fn font_families(&mut self) -> &[String] {
+        let stale = self
+            .font_families
+            .as_ref()
+            .is_none_or(|(doc, _)| *doc != self.doc);
+        if stale {
+            let mut names: Vec<String> = ["sans-serif", "serif", "monospace"]
+                .map(str::to_owned)
+                .into();
+            if let Ok(families) = self.workspace.fonts(None, Some(&self.doc)) {
+                names.extend(families.into_iter().map(|f| f.family));
+            }
+            self.font_families = Some((self.doc.clone(), names));
+        }
+        self.font_families
+            .as_ref()
+            .map(|(_, names)| names.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn template(&self) -> &Template {
@@ -132,17 +200,24 @@ impl Editor {
     /// Applies commands as one undo step; failures go to the error banner.
     /// Returns whether the commands applied.
     pub fn apply(&mut self, commands: Vec<Command>) -> bool {
+        self.apply_ids(commands).is_some()
+    }
+
+    /// Applies commands as one undo step like [`Editor::apply`]; returns
+    /// the ids of elements the commands added, `None` on failure or
+    /// without commands.
+    pub fn apply_ids(&mut self, commands: Vec<Command>) -> Option<Vec<String>> {
         if commands.is_empty() {
-            return false;
+            return None;
         }
         match self.workspace.apply(&self.doc, commands) {
-            Ok(_) => {
+            Ok(outcome) => {
                 self.prune_selection();
-                true
+                Some(outcome.new_element_ids)
             }
             Err(e) => {
                 self.report(e);
-                false
+                None
             }
         }
     }
@@ -184,9 +259,11 @@ impl Editor {
             let _ = self.workspace.close(&old);
         }
         self.selection.clear();
-        self.view = View::default();
+        self.view = View::for_mode(self.zoom_mode);
         self.canvas = CanvasState::default();
         self.inspector = InspectorState::default();
+        self.tool = Tool::Select;
+        self.live.discard(&mut self.workspace);
     }
 
     /// Drops selected ids whose elements no longer exist (after undo,

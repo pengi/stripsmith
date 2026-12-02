@@ -11,8 +11,9 @@ use egui_phosphor::regular as icon;
 use stripsmith_app::{Workspace, WorkspaceOptions};
 
 use crate::files::{self, Action, FileState, UNTITLED};
-use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor};
-use crate::{canvas, inspector, theme, toolbar};
+use crate::prefs::{self, Prefs};
+use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View};
+use crate::{canvas, fields, inspector, theme, toolbar};
 
 /// Start-up options.
 #[derive(Debug, Clone, Default)]
@@ -20,7 +21,10 @@ pub struct AppOptions {
     /// Template to open instead of an empty document.
     pub path: Option<PathBuf>,
     pub workspace: WorkspaceOptions,
+    /// Overrides the theme of `prefs`.
     pub theme: Option<ThemePreference>,
+    /// Preferences of the last session.
+    pub prefs: Prefs,
 }
 
 /// The label editor application.
@@ -29,12 +33,14 @@ pub struct StripsmithApp {
     pub files: FileState,
     pub theme: ThemePreference,
     title: String,
+    /// Document path seen last frame; a change feeds the recent list.
+    last_path: Option<PathBuf>,
 }
 
 impl StripsmithApp {
     /// Builds the app, installs the theme and opens `options.path`.
     pub fn new(ctx: &egui::Context, options: AppOptions) -> Self {
-        let theme = options.theme.unwrap_or(ThemePreference::System);
+        let theme = options.theme.unwrap_or(options.prefs.theme.into());
         theme::install(ctx, theme);
         let mut errors = Vec::new();
         let mut workspace = match Workspace::new(options.workspace.clone()) {
@@ -51,19 +57,46 @@ impl StripsmithApp {
         let doc = workspace.new_document(DEFAULT_TAPE_WIDTH_MM, UNTITLED);
         let mut editor = Editor::new(workspace, doc);
         editor.errors = errors;
+        editor.zoom_mode = options.prefs.zoom;
+        editor.view = View::for_mode(editor.zoom_mode);
         if let Some(path) = &options.path {
             files::open_path(&mut editor, path);
         }
         Self {
             editor,
-            files: FileState::default(),
+            files: FileState {
+                recent: options.prefs.recent,
+                ..FileState::default()
+            },
             theme,
             title: String::new(),
+            last_path: None,
+        }
+    }
+
+    /// Returns the preferences to keep for the next session.
+    pub fn prefs(&self) -> Prefs {
+        Prefs {
+            theme: self.theme.into(),
+            zoom: self.editor.view.mode(),
+            recent: self.files.recent.clone(),
+        }
+    }
+
+    /// Adds the document's file to the recent list when it changed (open,
+    /// save as).
+    fn track_recent(&mut self) {
+        let path = self.editor.info().path;
+        if path != self.last_path {
+            if let Some(p) = &path {
+                prefs::push_recent(&mut self.files.recent, p);
+            }
+            self.last_path = path;
         }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.files.modal_open() {
+        if self.files.modal_open() || self.editor.inspector.rename.is_some() {
             return;
         }
         let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
@@ -189,7 +222,7 @@ impl eframe::App for StripsmithApp {
             .exact_size(theme::ICON_BUTTON + 18.0)
             .resizable(false)
             .frame(bar)
-            .show(ui, toolbar::palette);
+            .show(ui, |ui| toolbar::palette(ui, &mut self.editor));
         Panel::right("inspector")
             .default_size(inspector::WIDTH)
             .size_range(240.0..=440.0)
@@ -201,7 +234,14 @@ impl eframe::App for StripsmithApp {
         });
 
         files::show_dialogs(&ctx, &mut self.editor, &mut self.files);
+        fields::show_rename_prompt(&ctx, &mut self.editor);
+        self.track_recent();
+        self.editor.zoom_mode = self.editor.view.mode();
         self.update_title(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, prefs::KEY, &self.prefs());
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {

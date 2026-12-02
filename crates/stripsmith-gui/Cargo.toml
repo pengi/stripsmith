@@ -16,9 +16,10 @@ path = "src/lib.rs"
 stripsmith-app = { path = "../stripsmith-app" }
 stripsmith-model = { path = "../stripsmith-model" }
 stripsmith-render = { path = "../stripsmith-render" }
-eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wgpu", "links", "wayland", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wgpu", "links", "persistence", "wayland", "x11"] }
 egui-phosphor = { version = "0.14.0", default-features = false, features = ["regular"] }
 rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
