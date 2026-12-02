@@ -1,0 +1,17 @@
+{
+  "name": "Issues",
+  "tape": { "width_mm": 12.0, "media": "laminated", "tape_color": "black", "text_color": "white" },
+  "length": { "mode": "auto", "min_mm": 0.0 },
+  "margins": { "leading_mm": 2.0, "trailing_mm": 2.0 },
+  "fields": [ { "name": "code", "default": "40063813339X" } ],
+  "elements": [
+    { "id": "barcode-1", "frame": { "x": 0, "y": 0, "w": 30, "h": 9.8 },
+      "kind": { "type": "barcode", "symbology": "ean13", "data": "{{ code }}", "show_text": true } },
+    { "id": "image-1", "frame": { "x": 31, "y": 0, "w": 9.8, "h": 9.8 },
+      "kind": { "type": "image", "asset": "assets/missing.png" } },
+    { "id": "barcode-2", "frame": { "x": 42, "y": 0, "w": 10, "h": 9.8 },
+      "kind": { "type": "barcode", "symbology": "code128", "data": "TOO-LONG-FOR-FRAME", "show_text": false } },
+    { "id": "text-1", "frame": { "x": 53, "y": 0, "w": 20, "h": 9.8 },
+      "kind": { "type": "text", "content": "Fallback", "font": { "family": "No Such Font", "weight": 400, "italic": false }, "size": { "mode": "fit_frame", "max_pt": 72 } } }
+  ]
+}

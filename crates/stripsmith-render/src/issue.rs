@@ -1,0 +1,132 @@
+//! Render errors and non-fatal render issues.
+
+use std::fmt;
+
+use stripsmith_model::{ModelError, Severity};
+use thiserror::Error;
+
+/// Failure that prevents rendering a label at all.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum RenderError {
+    /// Placeholder binding failed.
+    #[error(transparent)]
+    Bind(#[from] ModelError),
+    #[error("[render error]: Unsupported tape width {width_mm} mm for device `{device}`")]
+    UnsupportedTapeWidth { width_mm: f64, device: String },
+    #[error("[render error]: Invalid label length {length_mm} mm, expected positive length")]
+    InvalidLength { length_mm: f64 },
+    #[error("[render error]: Invalid label length {length_mm} mm, expected at most {max_mm} mm")]
+    LengthTooLong { length_mm: f64, max_mm: f64 },
+    #[error("[render error]: Cannot encode PNG: {0}")]
+    Png(String),
+}
+
+/// Stable identifier of a render issue; serialized in snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RenderIssueCode {
+    /// Text does not fit its frame and is clipped.
+    TextOverflow,
+    /// Requested font family is not installed or embedded.
+    UnknownFontFamily,
+    /// Family exists, but not with the requested weight or style.
+    FontFaceSubstituted,
+    /// Some glyphs came from another family.
+    FontFallback,
+    /// Some characters have no glyph in any font.
+    MissingGlyphs,
+    /// No font is available at all.
+    NoFonts,
+    /// Barcode or QR data cannot be encoded.
+    InvalidBarcodeData,
+    /// Barcode or QR code needs more dots than the frame has.
+    BarcodeTooSmall,
+    /// QR code modules are one dot wide; such codes scan poorly.
+    BarcodeLowResolution,
+    /// Image asset is not in the resources.
+    MissingAsset,
+    /// Image asset cannot be decoded.
+    InvalidImage,
+    /// Element frame is too large to rasterise.
+    ElementTooLarge,
+    /// Label is shorter than the device produces.
+    LabelTooShort,
+}
+
+impl RenderIssueCode {
+    /// Returns the snake_case code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RenderIssueCode::TextOverflow => "text_overflow",
+            RenderIssueCode::UnknownFontFamily => "unknown_font_family",
+            RenderIssueCode::FontFaceSubstituted => "font_face_substituted",
+            RenderIssueCode::FontFallback => "font_fallback",
+            RenderIssueCode::MissingGlyphs => "missing_glyphs",
+            RenderIssueCode::NoFonts => "no_fonts",
+            RenderIssueCode::InvalidBarcodeData => "invalid_barcode_data",
+            RenderIssueCode::BarcodeTooSmall => "barcode_too_small",
+            RenderIssueCode::BarcodeLowResolution => "barcode_low_resolution",
+            RenderIssueCode::MissingAsset => "missing_asset",
+            RenderIssueCode::InvalidImage => "invalid_image",
+            RenderIssueCode::ElementTooLarge => "element_too_large",
+            RenderIssueCode::LabelTooShort => "label_too_short",
+        }
+    }
+
+    /// Returns the severity: errors mean the printed label lacks content.
+    pub fn severity(self) -> Severity {
+        match self {
+            RenderIssueCode::InvalidBarcodeData
+            | RenderIssueCode::BarcodeTooSmall
+            | RenderIssueCode::MissingAsset
+            | RenderIssueCode::InvalidImage
+            | RenderIssueCode::ElementTooLarge
+            | RenderIssueCode::NoFonts => Severity::Error,
+            RenderIssueCode::TextOverflow
+            | RenderIssueCode::UnknownFontFamily
+            | RenderIssueCode::FontFaceSubstituted
+            | RenderIssueCode::FontFallback
+            | RenderIssueCode::MissingGlyphs
+            | RenderIssueCode::BarcodeLowResolution
+            | RenderIssueCode::LabelTooShort => Severity::Warning,
+        }
+    }
+}
+
+impl fmt::Display for RenderIssueCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Problem found while rendering; the label still renders.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderIssue {
+    pub severity: Severity,
+    pub code: RenderIssueCode,
+    /// Element the issue concerns, if any.
+    pub element_id: Option<String>,
+    /// Terse headline without the bracketed prefix.
+    pub message: String,
+}
+
+impl RenderIssue {
+    /// Returns an issue with the code's default severity.
+    pub fn new(code: RenderIssueCode, element_id: Option<&str>, message: String) -> Self {
+        Self {
+            severity: code.severity(),
+            code,
+            element_id: element_id.map(str::to_owned),
+            message,
+        }
+    }
+}
+
+impl fmt::Display for RenderIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.severity {
+            Severity::Error => "render error",
+            Severity::Warning => "render warning",
+        };
+        write!(f, "[{kind}]: {}", self.message)
+    }
+}

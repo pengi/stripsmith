@@ -1,0 +1,165 @@
+//! Colour preview of a rendered label as it comes out of the printer.
+
+use image::{ImageFormat, Rgba, RgbaImage};
+use stripsmith_model::Color;
+
+use crate::RenderedLabel;
+use crate::issue::RenderError;
+use crate::raster::row_to_pin;
+
+/// Preview settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewOptions {
+    /// Preview pixels per printer dot across the tape.
+    pub scale: f32,
+    /// Outlines the printable area of the head.
+    pub show_printable_area: bool,
+    /// Marks the leading and trailing margins.
+    pub show_margins: bool,
+}
+
+impl Default for PreviewOptions {
+    fn default() -> Self {
+        Self {
+            scale: 4.0,
+            show_printable_area: false,
+            show_margins: false,
+        }
+    }
+}
+
+const PRINTABLE_OUTLINE: [u8; 4] = [0, 140, 255, 170];
+const MARGIN_MARK: [u8; 4] = [230, 0, 120, 190];
+const CLEAR_LIGHT: [u8; 3] = [246, 246, 246];
+const CLEAR_DARK: [u8; 3] = [222, 222, 222];
+
+/// Returns the approximate sRGB colour of a tape or ink colour; `None` for
+/// transparent (clear) tape.
+pub fn color_rgb(color: &Color) -> Option<[u8; 3]> {
+    Some(match color {
+        Color::Clear | Color::MatteClear => return None,
+        Color::White => [255, 255, 255],
+        Color::MatteWhite => [244, 244, 238],
+        Color::Black => [24, 24, 24],
+        Color::Red => [200, 32, 40],
+        Color::Blue => [24, 72, 170],
+        Color::Yellow => [255, 218, 40],
+        Color::Green => [36, 140, 64],
+        Color::Gold => [200, 160, 64],
+        Color::SatinGold => [206, 172, 96],
+        Color::Silver => [192, 192, 198],
+        Color::MatteSilver => [180, 180, 186],
+        Color::SatinSilver => [202, 202, 208],
+        Color::Orange => [240, 130, 30],
+        Color::Pink => [242, 156, 186],
+        Color::Purple => [118, 60, 150],
+        Color::Brown => [120, 80, 44],
+        Color::Grey => [128, 128, 128],
+        Color::Navy => [22, 32, 90],
+        Color::LightBlue => [150, 200, 240],
+        Color::LimeGreen => [150, 210, 60],
+        Color::FluorescentOrange => [255, 120, 40],
+        Color::FluorescentYellow => [238, 255, 60],
+        Color::FluorescentGreen => [90, 255, 100],
+        Color::FluorescentPink => [255, 90, 170],
+        Color::Other(_) => [160, 160, 160],
+    })
+}
+
+fn blend(img: &mut RgbaImage, x: u32, y: u32, c: [u8; 4]) {
+    if x >= img.width() || y >= img.height() {
+        return;
+    }
+    let p = img.get_pixel_mut(x, y);
+    let a = u32::from(c[3]);
+    for i in 0..3 {
+        p.0[i] = ((u32::from(c[i]) * a + u32::from(p.0[i]) * (255 - a)) / 255) as u8;
+    }
+}
+
+/// Renders the label on its tape: full physical tape width, tape colour as
+/// background, dots in the ink colour. The printable area sits centred
+/// across the tape.
+pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
+    let scale = if opts.scale.is_finite() && opts.scale > 0.0 {
+        f64::from(opts.scale)
+    } else {
+        1.0
+    };
+    let g = &label.geometry;
+    let pins = g.tape_width.pin_count as usize;
+    let tape_dots = g.tape.width_mm * f64::from(g.dpi_y) / 25.4;
+    let height = ((tape_dots * scale).round() as u32).max((pins as f64 * scale).ceil() as u32);
+    let top = ((f64::from(height) / scale - pins as f64) / 2.0 * scale).round();
+    // Lines along the tape keep their physical length if dpi_x != dpi_y.
+    let sx = scale * f64::from(g.dpi_y) / f64::from(g.dpi_x);
+    let width = ((label.length_dots as f64 * sx).round() as u32).max(1);
+
+    let ink = color_rgb(&g.tape.text_color).unwrap_or([24, 24, 24]);
+    let tape = color_rgb(&g.tape.tape_color);
+    let cell = (2.0 * scale).round().max(4.0) as u32;
+    let mut img = RgbaImage::from_fn(width, height, |x, y| {
+        let c = tape.unwrap_or(if ((x / cell) + (y / cell)).is_multiple_of(2) {
+            CLEAR_LIGHT
+        } else {
+            CLEAR_DARK
+        });
+        Rgba([c[0], c[1], c[2], 255])
+    });
+
+    for py in 0..height {
+        let rel = f64::from(py) - top;
+        if rel < 0.0 {
+            continue;
+        }
+        let row = (rel / scale) as usize;
+        if row >= pins {
+            continue;
+        }
+        let pin = row_to_pin(&g.tape_width, row);
+        for px in 0..width {
+            let line = (f64::from(px) / sx) as usize;
+            if label.bitmap.get(line, pin) {
+                img.put_pixel(px, py, Rgba([ink[0], ink[1], ink[2], 255]));
+            }
+        }
+    }
+
+    let thick = (scale / 4.0).round().max(1.0) as u32;
+    if opts.show_printable_area {
+        let y0 = top as u32;
+        let y1 = (top + pins as f64 * scale).round() as u32;
+        for t in 0..thick {
+            for x in 0..width {
+                blend(&mut img, x, y0 + t, PRINTABLE_OUTLINE);
+                blend(&mut img, x, y1.saturating_sub(1 + t), PRINTABLE_OUTLINE);
+            }
+            for y in y0 + thick..y1.saturating_sub(thick) {
+                blend(&mut img, t, y, PRINTABLE_OUTLINE);
+                blend(&mut img, width.saturating_sub(1 + t), y, PRINTABLE_OUTLINE);
+            }
+        }
+    }
+    if opts.show_margins {
+        let to_px = |mm: f64| (mm * f64::from(g.dpi_x) / 25.4 * sx).round() as u32;
+        let dash = (3.0 * scale).round().max(2.0) as u32;
+        let lead = to_px(g.leading_mm);
+        let trail = width.saturating_sub(to_px(g.trailing_mm));
+        for x in [lead, trail.saturating_sub(thick)] {
+            for y in (0..height).filter(|y| (y / dash).is_multiple_of(2)) {
+                for t in 0..thick {
+                    blend(&mut img, x + t, y, MARGIN_MARK);
+                }
+            }
+        }
+    }
+    img
+}
+
+/// Encodes an image as PNG.
+pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, RenderError> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, ImageFormat::Png)
+        .map_err(|e| RenderError::Png(e.to_string()))?;
+    Ok(out.into_inner())
+}
