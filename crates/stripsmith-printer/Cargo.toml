@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+thiserror = "2.0.21"
 
 [lints]
 workspace = true
