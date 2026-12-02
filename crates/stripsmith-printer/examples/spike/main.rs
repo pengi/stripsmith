@@ -3,10 +3,8 @@
 //! Throwaway tool for phase 0a; see `USAGE`.
 
 mod args;
-mod ipp;
 mod label;
 mod net;
-mod snmp;
 
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
@@ -24,6 +22,7 @@ use stripsmith_printer::brother::media::{
 };
 use stripsmith_printer::brother::status::{ERROR1_BITS, ERROR2_BITS, Status, StatusType};
 use stripsmith_printer::brother::{self, annotate, page, raster};
+use stripsmith_printer::probe::{ipp, snmp};
 
 use args::Args;
 
@@ -87,6 +86,9 @@ pub enum SpikeError {
 
     #[error("[printer error]: {0}")]
     Printer(String),
+
+    #[error(transparent)]
+    Lib(#[from] stripsmith_printer::Error),
 }
 
 impl SpikeError {
@@ -341,11 +343,11 @@ fn cmd_snmp(mut a: Args) -> Result<(), SpikeError> {
     let ent_limit: usize = a.parse("enterprise-limit")?.unwrap_or(300);
     a.finish()?;
 
-    let sys_descr = snmp::parse_oid("1.3.6.1.2.1.1.1.0");
+    let sys_descr = snmp::parse_oid("1.3.6.1.2.1.1.1.0")?;
     let mut client = None;
     for version in [snmp::Version::V2c, snmp::Version::V1] {
-        let mut c = snmp::Client::new(&host, &community, version)?;
-        match c.get(&sys_descr) {
+        let mut c = snmp::Client::new(&host, &community, version, Duration::from_secs(3))?;
+        match c.get(std::slice::from_ref(&sys_descr)) {
             Ok(r) => {
                 println!("SNMP {version:?} reply: error-status {}", r.error_status);
                 client = Some(c);
@@ -381,8 +383,8 @@ fn cmd_snmp(mut a: Args) -> Result<(), SpikeError> {
     println!("\n== scalars");
     let mut enterprise = None;
     for (name, oid) in scalars {
-        let o = snmp::parse_oid(oid);
-        match c.get(&o) {
+        let o = snmp::parse_oid(oid)?;
+        match c.get(&[o]) {
             Ok(r) => {
                 for (got, v) in &r.varbinds {
                     println!("{name} {} = {v}", snmp::oid_str(got));
@@ -418,7 +420,7 @@ fn cmd_snmp(mut a: Args) -> Result<(), SpikeError> {
         ("prtAlertTable", "1.3.6.1.2.1.43.18.1.1"),
     ];
     for (name, oid) in walks {
-        walk_print(&mut c, name, &snmp::parse_oid(oid), limit);
+        walk_print(&mut c, name, &snmp::parse_oid(oid)?, limit);
     }
     match enterprise {
         Some(prefix) => walk_print(
@@ -466,21 +468,19 @@ fn cmd_ipp(mut a: Args) -> Result<(), SpikeError> {
     ];
     let mut any_ok = false;
     for path in ["/ipp/print", "/ipp"] {
-        let uri = format!("ipp://{host}:{}{path}", ipp::IPP_PORT);
-        println!("\n== Get-Printer-Attributes {uri}");
-        let body = ipp::encode_request(&uri, &["all", "media-col-ready", "media-ready"]);
-        let (status_line, payload) = match ipp::post(&host, path, &body) {
+        let client = ipp::IppClient {
+            path: path.to_owned(),
+            ..ipp::IppClient::new(&host)
+        };
+        println!("\n== Get-Printer-Attributes {}", client.printer_uri());
+        let payload = match client.fetch_raw(&["all", "media-col-ready", "media-ready"]) {
             Ok(r) => r,
             Err(e) => {
                 println!("{e}");
                 continue;
             }
         };
-        println!("HTTP: {status_line}, {} body bytes", payload.len());
-        if payload.len() < 8 {
-            println!("body: {}", hex(&payload));
-            continue;
-        }
+        println!("HTTP 200, {} body bytes", payload.len());
         let resp = match ipp::decode_response(&payload) {
             Ok(r) => r,
             Err(e) => {
@@ -498,7 +498,7 @@ fn cmd_ipp(mut a: Args) -> Result<(), SpikeError> {
             resp.attributes.len()
         );
         for attr in &resp.attributes {
-            let v = attr.values.join(", ");
+            let v = join_values(&attr.values);
             let v = if v.len() > 300 {
                 format!("{}...", &v[..v.floor_char_boundary(300)])
             } else {
@@ -510,7 +510,7 @@ fn cmd_ipp(mut a: Args) -> Result<(), SpikeError> {
         for name in wanted {
             match resp.attributes.iter().find(|a| a.name == name) {
                 Some(attr) => {
-                    let mut v = attr.values.join(", ");
+                    let mut v = join_values(&attr.values);
                     if name == "printer-state" {
                         // RFC 8011 section 5.4.11: 3 idle, 4 processing, 5 stopped.
                         let label = match v.as_str() {
@@ -528,7 +528,7 @@ fn cmd_ipp(mut a: Args) -> Result<(), SpikeError> {
         }
     }
     if any_ok {
-        let w = ipp::media_ready_width(&host)?;
+        let w = media_ready_width(&host)?;
         println!("\nloaded tape width code (as used by print --host): {w} mm");
         Ok(())
     } else {
@@ -536,6 +536,28 @@ fn cmd_ipp(mut a: Args) -> Result<(), SpikeError> {
             "Missing IPP response from {host}:631"
         )))
     }
+}
+
+fn join_values(values: &[ipp::IppValue]) -> String {
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Returns the loaded tape width as a status width code (3.5 mm as 4) from
+/// the library's IPP probe.
+fn media_ready_width(host: &str) -> Result<u8, SpikeError> {
+    let st = ipp::IppClient::new(host).probe()?;
+    let mm = st.loaded_width_mm.ok_or_else(|| {
+        SpikeError::Printer(format!(
+            "Missing IPP loaded media width ({})",
+            st.media_name.as_deref().unwrap_or("no media-ready")
+        ))
+    })?;
+    // 3.5 mm tape reports width code 4 in the raster status (p. 27).
+    Ok(mm.round() as u8)
 }
 
 // ---------------------------------------------------------------- jobs
@@ -808,7 +830,7 @@ fn open_session(target: &Target, o: &JobOpts) -> Result<Session, SpikeError> {
             // command list marks it unsupported on the PT-P750W), so the
             // loaded tape is checked over IPP before any print data is sent.
             let ipp_width = if o.ipp_check {
-                let w = ipp::media_ready_width(host)?;
+                let w = media_ready_width(host)?;
                 println!("IPP media-ready: {w} mm");
                 Some(w)
             } else {

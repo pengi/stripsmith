@@ -7,6 +7,7 @@
 pub mod annotate;
 pub mod commands;
 pub mod error;
+pub mod job;
 pub mod media;
 pub mod packbits;
 pub mod page;

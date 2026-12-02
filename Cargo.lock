@@ -1241,6 +1241,7 @@ dependencies = [
 name = "stripsmith-printer"
 version = "0.1.0"
 dependencies = [
+ "stripsmith-model",
  "thiserror",
 ]
 
