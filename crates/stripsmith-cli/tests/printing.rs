@@ -289,8 +289,13 @@ fn finish_defer_then_start_reports_chain_and_auto_clears_it() {
     assert_eq!(st["chain_open"], false);
     let dump = e.dump_bytes();
     let js = jobs(&dump);
-    assert_eq!(js.len(), 2);
-    assert_ne!(advanced_mode(js[1]) & CHAIN_OFF, 0, "auto does not chain");
+    // The first print, then auto's chained job and its finish job.
+    assert_eq!(js.len(), 3);
+    assert_eq!(advanced_mode(js[1]) & CHAIN_OFF, 0, "auto chains");
+    assert_ne!(advanced_mode(js[1]) & HALF_CUT, 0);
+    let finish = encode_finish(&pt_p750w(), &JobOptions::new(12.0)).unwrap();
+    assert_eq!(js[2], finish.bytes.as_slice());
+    assert!(stdout(&o).contains("then fed and cut"), "{}", stdout(&o));
 }
 
 #[test]
@@ -479,6 +484,24 @@ fn stopped_printer_refuses_start() {
     assert_eq!(code(&o), 2);
     assert!(stderr(&o).starts_with("[printer error]: Printer stopped: cover open"));
     assert!(e.state_json().is_null() || e.state_json()["session"].is_null());
+}
+
+#[test]
+fn tape_set_without_width_refuses_on_stopped_printer() {
+    let e = Env::new();
+    e.add_printer();
+    // A cover-open P750W reports a bogus 24 mm `media-ready`; nothing may be stored.
+    let o = e.run_with(
+        Some("state=stopped,width=24,reasons=cover-open"),
+        &["tape", "set"],
+    );
+    assert_eq!(code(&o), 2);
+    assert!(
+        stderr(&o).contains("[tape error]: Cannot read tape width: printer stopped"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(e.state_json().is_null() || e.state_json()["tape"].is_null());
 }
 
 #[test]

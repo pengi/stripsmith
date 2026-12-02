@@ -68,16 +68,32 @@ pub fn blank_ends(bitmap: &Bitmap) -> (usize, usize) {
     (leading, trailing)
 }
 
+/// Cutting between the labels of a job, as verified on the PT-P750W (9 mm
+/// laminated tape; plan.md "Verification run 1" and "Verification run 2").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CutMode {
+    /// One continuous strip: half cuts between the labels, auto cut off and
+    /// no `ESC i A`. Adds no padding. With `chain` on, the last label stays
+    /// in the printer until a `finish` job full-cuts after it. Laminated
+    /// tape only.
+    HalfCut,
+    /// Every label is its own piece: auto cut on, `ESC i A 1`, half cut off.
+    /// The printer pads each piece to at least about 24.5 mm, so short
+    /// labels waste tape.
+    #[default]
+    FullCut,
+    /// No cuts between the labels: auto cut and half cut off.
+    None,
+}
+
 /// Options of one print job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobOptions {
     /// Keeps the last label in the printer: no feed and no cut after it, so
     /// the next job continues on the same piece of tape.
     pub chain: bool,
-    /// Half-cuts between the labels of this job (laminated tape only).
-    pub half_cut: bool,
-    /// Cuts the tape automatically.
-    pub auto_cut: bool,
+    /// How the tape is cut between the labels of this job.
+    pub cut: CutMode,
     /// Prints at the high resolution along the tape (twice the lines).
     pub high_res: bool,
     /// Media the user confirmed; sent to the printer so it can refuse a
@@ -88,13 +104,12 @@ pub struct JobOptions {
 }
 
 impl JobOptions {
-    /// Returns options for `tape_width_mm` with auto cut on and everything
-    /// else off.
+    /// Returns options for `tape_width_mm` with [`CutMode::FullCut`] and
+    /// everything else off.
     pub fn new(tape_width_mm: f64) -> Self {
         Self {
             chain: false,
-            half_cut: false,
-            auto_cut: true,
+            cut: CutMode::FullCut,
             high_res: false,
             media: None,
             tape_width_mm,

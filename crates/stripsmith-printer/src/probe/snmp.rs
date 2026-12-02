@@ -545,7 +545,8 @@ pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
         loaded_width_mm: media_name.as_deref().and_then(width_from_media_name),
         media_name,
         source: ProbeSource::Snmp,
-    })
+    }
+    .without_width_if_blocked())
 }
 
 /// Reads printer state and loaded media with one SNMP v2c GET.

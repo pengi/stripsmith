@@ -24,7 +24,7 @@ use super::media::{
 };
 use super::page::{self, PageSettings};
 use crate::error::{Error, Mm, Result};
-use crate::job::{JobOptions, Label, blank_ends};
+use crate::job::{CutMode, JobOptions, Label, blank_ends};
 
 /// Raster lines of the finish page: the manual's minimum label length
 /// (p. 18, 31 dots). Verified in the plan's print experiments: a blank
@@ -104,7 +104,7 @@ fn setup<'p>(
             code
         }
     };
-    if opts.half_cut {
+    if opts.cut == CutMode::HalfCut {
         let media_ok = opts.media.as_ref().is_none_or(MediaKind::supports_half_cut);
         if !profile.supports_half_cut || !media_ok {
             let what = opts
@@ -152,15 +152,15 @@ fn page_settings(
         width_mm: s.width_code,
         starting_page: index == 0,
         various: VariousMode {
-            auto_cut: opts.auto_cut,
+            auto_cut: opts.cut == CutMode::FullCut,
             mirror: false,
         },
-        // "Cut each 1 label" with half cut on, as in the driver sample of
-        // a two-label job on p. 11 (ESC i A 01, ESC i K 0C). The command
-        // only applies with auto cut (p. 34).
-        cut_every: opts.auto_cut.then_some(1),
+        // `ESC i A` with auto cut on makes every label its own piece; with
+        // half cut, auto cut stays off and the command is omitted, or the
+        // labels get separated and padded (plan.md "Verification run 2").
+        cut_every: (opts.cut == CutMode::FullCut).then_some(1),
         advanced: AdvancedMode {
-            half_cut: opts.half_cut,
+            half_cut: opts.cut == CutMode::HalfCut,
             no_chain_printing: !opts.chain,
             special_tape: false,
             high_resolution: opts.high_res,
@@ -333,8 +333,7 @@ pub fn encode_job(
 pub fn encode_finish(profile: &DeviceProfile, opts: &JobOptions) -> Result<EncodedJob> {
     let opts = JobOptions {
         chain: false,
-        half_cut: false,
-        auto_cut: true,
+        cut: CutMode::FullCut,
         high_res: false,
         ..opts.clone()
     };
@@ -504,7 +503,7 @@ mod tests {
         );
         assert!(err(&[Label::new(&b, 300)], JobOptions::new(9.0)).contains("300 dpi"));
         let o = JobOptions {
-            half_cut: true,
+            cut: CutMode::HalfCut,
             media: Some(MediaKind::NonLaminated),
             ..JobOptions::new(9.0)
         };
@@ -526,7 +525,7 @@ mod tests {
         let l = Label::new(&b, 180);
         let opts = JobOptions {
             chain: true,
-            half_cut: true,
+            cut: CutMode::HalfCut,
             media: Some(MediaKind::Laminated),
             ..JobOptions::new(9.0)
         };
@@ -550,7 +549,7 @@ mod tests {
             &p,
             &JobOptions {
                 chain: true,
-                half_cut: true,
+                cut: CutMode::HalfCut,
                 high_res: true,
                 ..JobOptions::new(9.0)
             },

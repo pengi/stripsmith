@@ -56,6 +56,17 @@ impl ProbeResult {
         }
     }
 
+    /// Clears `loaded_width_mm` when the printer is stopped or reports a
+    /// blocking reason. With the cover open the PT-P750W reports a bogus
+    /// `media-ready` of 24 mm over IPP although 9 mm tape is loaded; SNMP
+    /// reports no tape. `media_name` stays for display.
+    pub(crate) fn without_width_if_blocked(mut self) -> Self {
+        if self.state == PrinterState::Stopped || !self.blocking_reasons().is_empty() {
+            self.loaded_width_mm = None;
+        }
+        self
+    }
+
     /// Returns the reasons that prevent printing.
     pub fn blocking_reasons(&self) -> Vec<String> {
         self.reasons

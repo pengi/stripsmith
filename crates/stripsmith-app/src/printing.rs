@@ -12,7 +12,8 @@ use stripsmith_model::{
 };
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{
-    BrotherPt, Error as PrinterError, JobOptions, Label, Printer, PrinterState, ProbeResult,
+    BrotherPt, CutMode, Error as PrinterError, JobOptions, Label, Printer, PrinterState,
+    ProbeResult,
 };
 use stripsmith_render::{RenderedLabel, Renderer, Resources};
 
@@ -193,7 +194,18 @@ pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOut
     let mut state = store.load()?;
     let mut driver = open(&target)?;
     let mut warnings = Vec::new();
-    let detected = probe_ready(&mut driver, &mut warnings)?.and_then(|s| s.loaded_width_mm);
+    let detected = match probe_ready(&mut driver, &mut warnings) {
+        Ok(status) => status.and_then(|s| s.loaded_width_mm),
+        // The width of a stopped printer is unknown; storing a fallback
+        // would confirm a tape nobody read.
+        Err(AppError::Printer(PrinterError::Stopped { reasons })) if req.width_mm.is_none() => {
+            return Err(AppError::TapeRead(format!(
+                "Cannot read tape width: printer stopped ({})",
+                describe_reasons(&reasons)
+            )));
+        }
+        Err(e) => return Err(e),
+    };
     let base = req.template_tape.as_ref();
     let width_mm = match (req.width_mm, detected) {
         (Some(w), Some(d)) if !widths_match(w, d) => {
@@ -399,6 +411,9 @@ pub enum Completion {
 /// Job sent by [`print`].
 #[derive(Debug, Clone, Serialize)]
 pub struct PrintedJob {
+    /// Whether a `finish` job followed (`auto`): the last label is fed and
+    /// cut.
+    pub finished: bool,
     pub labels: usize,
     pub tape_width_mm: f64,
     pub completion: Completion,
@@ -568,19 +583,34 @@ pub fn print<'a>(
             )
         })
         .collect();
+    let half_cut = p.template.half_cut && p.loaded.media.supports_half_cut() && !opts.no_half_cut;
+    // `auto` chains too: a non-chained job's final feed wastes as much tape
+    // as the finish piece (plan.md "Verification run 2").
     let job = JobOptions {
-        chain: !opts.auto,
-        half_cut: p.template.half_cut && p.loaded.media.supports_half_cut() && !opts.no_half_cut,
-        auto_cut: true,
+        chain: true,
+        cut: if half_cut {
+            CutMode::HalfCut
+        } else {
+            CutMode::FullCut
+        },
         high_res: false,
         media: p.media.clone(),
         tape_width_mm: p.template.tape.width_mm,
     };
     let report = driver.print(&labels, &job)?;
     warnings.extend(report.warnings.iter().map(|w| Warning::new("printer", w)));
-    push_warnings(&mut notes, warnings);
-
+    let mut completion = report.completion;
     if opts.auto {
+        // Tracked before the finish job so a failure leaves the label
+        // recorded as in the printer for a later `finish`.
+        state.chain_open = true;
+        state.chain_tape_width_mm = Some(p.template.tape.width_mm);
+        store.save(&state)?;
+        let fin = driver.finish(&job)?;
+        warnings.extend(fin.warnings.iter().map(|w| Warning::new("printer", w)));
+        if fin.completion != stripsmith_printer::Completion::Confirmed {
+            completion = fin.completion;
+        }
         state.chain_open = false;
         state.chain_tape_width_mm = None;
     } else {
@@ -591,13 +621,15 @@ pub fn print<'a>(
             s.jobs += 1;
         }
     }
+    push_warnings(&mut notes, warnings);
     store.save(&state)?;
     Ok(PrintOutcome {
         notes,
         job: Some(PrintedJob {
+            finished: opts.auto,
             labels: report.pages,
             tape_width_mm: p.template.tape.width_mm,
-            completion: match report.completion {
+            completion: match completion {
                 stripsmith_printer::Completion::Confirmed => Completion::Confirmed,
                 stripsmith_printer::Completion::Unconfirmed => Completion::Unconfirmed,
             },

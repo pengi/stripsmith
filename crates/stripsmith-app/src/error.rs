@@ -24,6 +24,9 @@ pub enum AppError {
     /// Loaded tape does not satisfy the template; nothing was sent.
     #[error("[tape mismatch]: {0}")]
     Tape(String),
+    /// Loaded tape cannot be read, e.g. while the printer is stopped.
+    #[error("[tape error]: {0}")]
+    TapeRead(String),
     #[error("[discover error]: {0}")]
     Discover(String),
     /// Unknown document ids and invalid workspace requests.

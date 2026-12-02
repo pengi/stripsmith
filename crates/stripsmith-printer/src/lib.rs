@@ -22,7 +22,7 @@ pub mod uri;
 
 pub use driver::{BrotherPt, CompletionPolicy, Printer};
 pub use error::{Error, Result};
-pub use job::{Completion, JobOptions, JobReport, Label};
+pub use job::{Completion, CutMode, JobOptions, JobReport, Label};
 pub use probe::{FakeProbe, NetworkProbe, PrinterState, Probe, ProbeResult, ProbeSource};
 pub use transport::{
     Connector, FileConnector, FileTransport, MemoryTransport, TcpConnector, TcpOptions,

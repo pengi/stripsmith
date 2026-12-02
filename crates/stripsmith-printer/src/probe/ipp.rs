@@ -458,7 +458,8 @@ pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
         loaded_width_mm,
         media_name,
         source: ProbeSource::Ipp,
-    })
+    }
+    .without_width_if_blocked())
 }
 
 /// IPP client for one printer.
@@ -710,11 +711,42 @@ mod tests {
         let st = status_from_response(&resp).unwrap();
         assert_eq!(st.state, PrinterState::Stopped);
         assert_eq!(st.reasons, ["cover-open", "media-low-warning"]);
-        assert_eq!(st.loaded_width_mm, Some(12.0));
+        // Stopped: the width is not trusted.
+        assert_eq!(st.loaded_width_mm, None);
         assert_eq!(st.media_name.as_deref(), Some("roll_current_12x0mm"));
         assert_eq!(
             resp.first("media-col-ready").unwrap().to_string(),
             "{media-size={x-dimension=1200}}"
+        );
+    }
+
+    #[test]
+    fn cover_open_hides_bogus_width() {
+        let mut a = Vec::new();
+        push_attr(&mut a, TAG_ENUM, "printer-state", &5i32.to_be_bytes());
+        push_attr(&mut a, TAG_KEYWORD, "printer-state-reasons", b"cover-open");
+        push_attr(&mut a, TAG_KEYWORD, "media-ready", b"roll_current_24x0mm");
+        let resp = decode_response(&response(&a)).unwrap();
+        let st = status_from_response(&resp).unwrap();
+        assert_eq!(st.loaded_width_mm, None);
+        assert_eq!(st.media_name.as_deref(), Some("roll_current_24x0mm"));
+
+        // Blocking reason with the state still idle.
+        let mut a = Vec::new();
+        push_attr(&mut a, TAG_ENUM, "printer-state", &3i32.to_be_bytes());
+        push_attr(&mut a, TAG_KEYWORD, "printer-state-reasons", b"cover-open");
+        push_attr(&mut a, TAG_KEYWORD, "media-ready", b"roll_current_24x0mm");
+        let resp = decode_response(&response(&a)).unwrap();
+        assert_eq!(status_from_response(&resp).unwrap().loaded_width_mm, None);
+
+        // Ready printer keeps its width.
+        let mut a = Vec::new();
+        push_attr(&mut a, TAG_ENUM, "printer-state", &3i32.to_be_bytes());
+        push_attr(&mut a, TAG_KEYWORD, "media-ready", b"roll_current_9x0mm");
+        let resp = decode_response(&response(&a)).unwrap();
+        assert_eq!(
+            status_from_response(&resp).unwrap().loaded_width_mm,
+            Some(9.0)
         );
     }
 

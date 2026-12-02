@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use stripsmith_model::{Bitmap, MediaKind, pt_p750w};
 use stripsmith_printer::brother::annotate::annotate;
-use stripsmith_printer::{BrotherPt, JobOptions, Label, MemoryTransport, Printer};
+use stripsmith_printer::{BrotherPt, CutMode, JobOptions, Label, MemoryTransport, Printer};
 
 /// Builds a 12 mm label (printable pins 29..99) of `len_mm` with margins:
 /// a frame around the content area, a diagonal, and `number` bars.
@@ -90,7 +90,11 @@ fn run(labels: &[Bitmap], margins: (f64, f64), opts: &JobOptions) -> Vec<u8> {
 fn opts(chain: bool, half_cut: bool) -> JobOptions {
     JobOptions {
         chain,
-        half_cut,
+        cut: if half_cut {
+            CutMode::HalfCut
+        } else {
+            CutMode::FullCut
+        },
         media: Some(MediaKind::Laminated),
         ..JobOptions::new(12.0)
     }

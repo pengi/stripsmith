@@ -253,10 +253,15 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool) -> Result<bool, AppError> 
         return Ok(false);
     };
     println!(
-        "printed {} label{} on {} mm tape (completion {})",
+        "printed {} label{} on {} mm tape{} (completion {})",
         job.labels,
         if job.labels == 1 { "" } else { "s" },
         Mm(job.tape_width_mm),
+        if job.finished {
+            ", then fed and cut"
+        } else {
+            ""
+        },
         match job.completion {
             stripsmith_app::Completion::Confirmed => "confirmed",
             stripsmith_app::Completion::Unconfirmed => "unconfirmed",
