@@ -14,9 +14,15 @@ use crate::cli::{Cli, Cmd, NewArgs, PreviewArgs, SchemaKind, ValidateArgs};
 use crate::data::{parse_sets, read_rows, select_rows};
 use crate::error::CliError;
 use crate::load::{load_template, profile_for, read_font_dirs, renderer};
+use crate::printing::{self, Ctx};
 
 /// Runs the command. Returns `Ok(false)` when validation found errors.
 pub fn run(cli: Cli) -> Result<bool, CliError> {
+    let ctx = Ctx {
+        printer: cli.printer.as_deref(),
+        no_system_fonts: cli.no_system_fonts,
+        font_dirs: &cli.font_dir,
+    };
     match cli.command {
         Cmd::Preview(a) => preview(&a, cli.no_system_fonts, &cli.font_dir).map(|()| true),
         Cmd::Validate(a) => validate_cmd(&a, cli.no_system_fonts, &cli.font_dir),
@@ -34,6 +40,13 @@ pub fn run(cli: Cli) -> Result<bool, CliError> {
             fonts(search.as_deref(), cli.no_system_fonts, &cli.font_dir).map(|()| true)
         }
         Cmd::New(a) => new(&a).map(|()| true),
+        Cmd::Printers(c) => printing::printers(c).map(|()| true),
+        Cmd::Status => printing::status(&ctx).map(|()| true),
+        Cmd::Tape(c) => printing::tape(&ctx, c).map(|()| true),
+        Cmd::Start => printing::start(&ctx).map(|()| true),
+        Cmd::Print(a) => printing::print(&ctx, &a, false),
+        Cmd::Finish { defer } => printing::finish(&ctx, defer).map(|()| true),
+        Cmd::Auto(a) => printing::print(&ctx, &a, true),
     }
 }
 

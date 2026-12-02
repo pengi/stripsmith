@@ -17,6 +17,10 @@ pub struct Cli {
     /// Adds the `.ttf`, `.otf` and `.ttc` files of a directory (repeatable).
     #[arg(long, global = true, value_name = "DIR")]
     pub font_dir: Vec<PathBuf>,
+    /// Printer: a name from the configuration, or a URI (`tcp://host`).
+    /// Defaults to `default_printer` of the configuration.
+    #[arg(long, global = true, value_name = "NAME|URI")]
+    pub printer: Option<String>,
     #[command(subcommand)]
     pub command: Cmd,
 }
@@ -40,6 +44,90 @@ pub enum Cmd {
     },
     /// Writes an empty template bundle.
     New(NewArgs),
+    /// Manages configured printers.
+    #[command(subcommand)]
+    Printers(PrintersCmd),
+    /// Shows printer state, loaded tape and session.
+    Status,
+    /// Shows or sets the confirmed loaded tape.
+    #[command(subcommand)]
+    Tape(TapeCmd),
+    /// Starts a print session.
+    Start,
+    /// Prints labels in the active session.
+    Print(PrintArgs),
+    /// Ends the session and cuts the last label.
+    Finish {
+        /// Leaves the last label in the printer; the next job pushes it out.
+        #[arg(long)]
+        defer: bool,
+    },
+    /// Prints labels in one job outside a session, then feeds and cuts.
+    Auto(PrintArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PrintersCmd {
+    /// Lists configured printers.
+    List,
+    /// Adds a printer.
+    Add {
+        name: String,
+        /// `tcp://host[:port]` or `file:///path`.
+        uri: String,
+        /// Device profile id; defaults to the PT-P750W.
+        #[arg(long, value_name = "ID")]
+        device: Option<String>,
+        /// Makes this the default printer.
+        #[arg(long)]
+        default: bool,
+    },
+    /// Removes a printer.
+    Remove { name: String },
+    /// Browses mDNS for printers.
+    Discover {
+        /// Seconds to listen.
+        #[arg(long, default_value_t = 3.0, value_name = "SECS")]
+        timeout: f64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TapeCmd {
+    /// Shows the confirmed tape.
+    Show,
+    /// Stores the loaded tape. Width comes from the printer probe unless given.
+    Set {
+        #[arg(long, value_name = "MM")]
+        width: Option<f64>,
+        /// Media (default `laminated`).
+        #[arg(long, value_name = "KIND")]
+        media: Option<String>,
+        /// Tape colour (default `white`).
+        #[arg(long, value_name = "C")]
+        tape_color: Option<String>,
+        /// Text colour (default `black`).
+        #[arg(long, value_name = "C")]
+        text_color: Option<String>,
+        /// Takes media and colours from the target tape of this template.
+        #[arg(long, value_name = "TEMPLATE")]
+        from_template: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PrintArgs {
+    #[command(flatten)]
+    pub input: Input,
+    /// Overrides a field value (repeatable).
+    #[arg(short, long = "set", value_name = "FIELD=VALUE")]
+    pub set: Vec<String>,
+    /// Prints only this 1-based data row.
+    #[arg(long, value_name = "N")]
+    pub row: Option<usize>,
+    /// Disables half cuts between labels.
+    #[arg(long)]
+    pub no_half_cut: bool,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -48,7 +136,7 @@ pub enum SchemaKind {
     Command,
 }
 
-/// Template and data selection shared by `preview` and `validate`.
+/// Template and data selection shared by `preview`, `validate`, `print` and `auto`.
 #[derive(Debug, Args)]
 pub struct Input {
     /// `.strip` file, bundle directory or bare `.json` template.

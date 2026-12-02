@@ -1,12 +1,19 @@
-//! `stripsmith` command line: preview, validate, schema, fonts, new.
+//! `stripsmith` command line: preview, validate, schema, fonts, new, printer
+//! configuration and the print commands (start, print, finish, auto).
 //!
-//! Exit codes: 0 success, 1 validation errors, 2 usage or I/O errors.
+//! Exit codes: 0 success, 1 validation errors or tape refusals, 2 usage, I/O,
+//! configuration, session and printer errors.
 
 mod cli;
+mod config;
 mod data;
+mod discover;
 mod error;
 mod load;
+mod printing;
 mod run;
+mod state;
+mod target;
 
 use std::process::ExitCode;
 
@@ -27,7 +34,7 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::from(1),
         Err(e) => {
             eprintln!("{e}");
-            ExitCode::from(2)
+            ExitCode::from(e.exit_code())
         }
     }
 }

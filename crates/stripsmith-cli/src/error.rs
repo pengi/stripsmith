@@ -17,6 +17,17 @@ pub enum CliError {
     },
     #[error("[data error]: {0}")]
     Data(String),
+    #[error("[config error]: {0}")]
+    Config(String),
+    #[error("[session error]: {0}")]
+    Session(String),
+    /// Loaded tape does not satisfy the template; nothing was sent.
+    #[error("[tape mismatch]: {0}")]
+    Tape(String),
+    #[error("[discover error]: {0}")]
+    Discover(String),
+    #[error(transparent)]
+    Printer(#[from] stripsmith_printer::Error),
     #[error(transparent)]
     Bundle(#[from] BundleError),
     #[error(transparent)]
@@ -26,6 +37,14 @@ pub enum CliError {
 }
 
 impl CliError {
+    /// Returns the process exit code: 1 for refusals, 2 for everything else.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Tape(_) | Self::Printer(stripsmith_printer::Error::TapeMismatch { .. }) => 1,
+            _ => 2,
+        }
+    }
+
     pub fn usage(msg: impl Into<String>) -> Self {
         Self::Usage(msg.into())
     }

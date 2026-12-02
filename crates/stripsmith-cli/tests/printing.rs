@@ -1,0 +1,522 @@
+//! Printer configuration, sessions and print commands against `file://`
+//! printers; tape checks use the `STRIPSMITH_FAKE_PROBE` test hook.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use stripsmith_model::pt_p750w;
+use stripsmith_printer::JobOptions;
+use stripsmith_printer::brother::job::encode_finish;
+use tempfile::TempDir;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn sample() -> PathBuf {
+    root().join("stripsmith-bundle/tests/fixtures/sample.strip")
+}
+
+struct Env {
+    dir: TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        Self {
+            dir: TempDir::new().unwrap(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.path("state")
+    }
+
+    fn dump(&self) -> PathBuf {
+        self.path("dump.bin")
+    }
+
+    fn uri(&self) -> String {
+        format!("file://{}", self.dump().display())
+    }
+
+    fn run_with(&self, probe: Option<&str>, args: &[&str]) -> Output {
+        let fonts = root().join("stripsmith-render/tests/fixtures/fonts");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_stripsmith"));
+        cmd.env("STRIPSMITH_CONFIG_DIR", self.path("config"))
+            .env("STRIPSMITH_STATE_DIR", self.state_dir())
+            .env_remove("STRIPSMITH_FAKE_PROBE")
+            .args(["--no-system-fonts", "--font-dir"])
+            .arg(fonts)
+            .args(args);
+        if let Some(p) = probe {
+            cmd.env("STRIPSMITH_FAKE_PROBE", p);
+        }
+        cmd.output().expect("run stripsmith")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with(None, args)
+    }
+
+    /// Adds printer `p750w` as the default, pointing at the dump file.
+    fn add_printer(&self) {
+        let uri = self.uri();
+        let o = self.run(&["printers", "add", "p750w", &uri]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    }
+
+    fn data(&self, rows: &[&str]) -> PathBuf {
+        let csv = self.path("names.csv");
+        std::fs::write(&csv, format!("name\n{}\n", rows.join("\n"))).unwrap();
+        csv
+    }
+
+    fn state_json(&self) -> serde_json::Value {
+        match std::fs::read(self.state_dir().join("printer-p750w.json")) {
+            Ok(raw) => serde_json::from_slice(&raw).unwrap(),
+            Err(_) => serde_json::Value::Null,
+        }
+    }
+
+    fn dump_bytes(&self) -> Vec<u8> {
+        std::fs::read(self.dump()).unwrap_or_default()
+    }
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().expect("exit code")
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+/// Splits a dump at each job start (100 NUL bytes, then `ESC @`).
+fn jobs(dump: &[u8]) -> Vec<&[u8]> {
+    let mut marker = vec![0u8; 100];
+    marker.extend([0x1b, b'@']);
+    let starts: Vec<usize> = (0..dump.len().saturating_sub(marker.len() - 1))
+        .filter(|&i| dump[i..].starts_with(&marker))
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &a)| &dump[a..starts.get(n + 1).copied().unwrap_or(dump.len())])
+        .collect()
+}
+
+/// Returns the first `ESC i K` argument of a job.
+fn advanced_mode(job: &[u8]) -> u8 {
+    let at = job
+        .windows(3)
+        .position(|w| w == [0x1b, b'i', b'K'])
+        .expect("ESC i K");
+    job[at + 3]
+}
+
+const CHAIN_OFF: u8 = 0x08;
+const HALF_CUT: u8 = 0x04;
+
+fn pages(job: &[u8]) -> usize {
+    // Each page ends with FF (0x0c) or Control-Z (0x1a) after its raster; count
+    // `ESC i z` print information commands instead, one per page.
+    job.windows(3).filter(|w| *w == [0x1b, b'i', b'z']).count()
+}
+
+#[test]
+fn printers_add_list_remove_default() {
+    let e = Env::new();
+    let o = e.run(&["printers", "add", "a", "tcp://a.local"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = e.run(&[
+        "printers",
+        "add",
+        "b",
+        "tcp://b.local",
+        "--device",
+        "brother-pt-p750w",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = e.run(&["printers", "list"]);
+    let out = stdout(&o);
+    assert!(out.contains("* a\ttcp://a.local"), "{out}");
+    assert!(out.contains("  b\ttcp://b.local"), "{out}");
+
+    let o = e.run(&["printers", "add", "c", "tcp://c.local", "--default"]);
+    assert_eq!(code(&o), 0);
+    assert!(stdout(&e.run(&["printers", "list"])).contains("* c\t"));
+
+    let cfg = std::fs::read_to_string(e.path("config/config.toml")).unwrap();
+    assert!(cfg.contains("default_printer = \"c\""), "{cfg}");
+    assert!(cfg.contains("[printers.a]"), "{cfg}");
+
+    let o = e.run(&["printers", "remove", "c"]);
+    assert_eq!(code(&o), 0);
+    let cfg = std::fs::read_to_string(e.path("config/config.toml")).unwrap();
+    assert!(!cfg.contains("default_printer"), "{cfg}");
+}
+
+#[test]
+fn config_errors() {
+    let e = Env::new();
+    let o = e.run(&["status"]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[config error]: Missing printer: add one with `stripsmith printers add` or pass `--printer`"
+    );
+    let o = e.run(&["--printer", "nope", "status"]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(stderr(&o).trim(), "[config error]: Unknown printer `nope`");
+    e.add_printer();
+    let o = e.run(&["printers", "add", "p750w", "tcp://x"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).starts_with("[config error]: Duplicate printer"));
+    let o = e.run(&["printers", "add", "bad/name", "tcp://x"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).starts_with("[config error]: Invalid printer name"));
+    let o = e.run(&["printers", "add", "x", "ftp://x"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).starts_with("[uri error]"), "{}", stderr(&o));
+    let o = e.run(&["printers", "add", "x", "tcp://x", "--device", "nope"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).starts_with("[config error]: Unknown device"));
+    let o = e.run(&["printers", "remove", "zzz"]);
+    assert_eq!(code(&o), 2);
+    std::fs::write(e.path("config/config.toml"), "default_printer = [").unwrap();
+    let o = e.run(&["printers", "list"]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        stderr(&o).starts_with("[config error]: Invalid"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn session_start_print_print_finish() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    let data = e.data(&["Ada", "Grace"]);
+
+    let o = e.run(&["start"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stderr(&o).contains("[tape warning]"), "no probe warning");
+
+    let o = e.run(&["print", s(&tpl), "--data", s(&data)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("printed 2 labels on 12 mm tape (completion unconfirmed)"));
+    let o = e.run(&["print", s(&tpl), "--data", s(&data), "--row", "2"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("printed 1 label on 12 mm tape"));
+
+    let st = e.state_json();
+    assert_eq!(st["chain_open"], true);
+    assert_eq!(st["chain_tape_width_mm"], 12.0);
+    assert_eq!(st["session"]["labels_printed"], 3);
+    assert_eq!(st["session"]["jobs"], 2);
+
+    let o = e.run(&["finish"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let st = e.state_json();
+    assert_eq!(st["chain_open"], false);
+    assert!(st["session"].is_null());
+
+    let dump = e.dump_bytes();
+    let js = jobs(&dump);
+    assert_eq!(js.len(), 3);
+    assert_eq!(pages(js[0]), 2);
+    assert_eq!(pages(js[1]), 1);
+    // Chain printing on = bit 3 clear; half cut on the laminated sample.
+    assert_eq!(advanced_mode(js[0]) & CHAIN_OFF, 0);
+    assert_ne!(advanced_mode(js[0]) & HALF_CUT, 0);
+    assert_eq!(advanced_mode(js[1]) & CHAIN_OFF, 0);
+    let finish = encode_finish(&pt_p750w(), &JobOptions::new(12.0)).unwrap();
+    assert_eq!(js[2], finish.bytes.as_slice());
+}
+
+#[test]
+fn no_half_cut_flag() {
+    let e = Env::new();
+    e.add_printer();
+    e.run(&["start"]);
+    let o = e.run(&["print", s(&sample()), "--no-half-cut"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let dump = e.dump_bytes();
+    assert_eq!(advanced_mode(jobs(&dump)[0]) & HALF_CUT, 0);
+}
+
+#[test]
+fn finish_defer_then_start_reports_chain_and_auto_clears_it() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    e.run(&["start"]);
+    assert_eq!(code(&e.run(&["print", s(&tpl)])), 0);
+    let o = e.run(&["finish", "--defer"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(jobs(&e.dump_bytes()).len(), 1, "defer sends nothing");
+    let st = e.state_json();
+    assert_eq!(st["chain_open"], true);
+    assert!(st["session"].is_null());
+
+    let o = e.run(&["start"]);
+    assert!(
+        stdout(&o).contains("first label pushes the previous label out and cuts it"),
+        "{}",
+        stdout(&o)
+    );
+    e.run(&["finish", "--defer"]);
+
+    let o = e.run(&["auto", s(&tpl)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let st = e.state_json();
+    assert_eq!(st["chain_open"], false);
+    let dump = e.dump_bytes();
+    let js = jobs(&dump);
+    assert_eq!(js.len(), 2);
+    assert_ne!(advanced_mode(js[1]) & CHAIN_OFF, 0, "auto does not chain");
+}
+
+#[test]
+fn finish_without_chain_sends_nothing() {
+    let e = Env::new();
+    e.add_printer();
+    e.run(&["start"]);
+    let o = e.run(&["finish"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(e.dump_bytes().is_empty());
+}
+
+#[test]
+fn start_twice_keeps_session() {
+    let e = Env::new();
+    e.add_printer();
+    e.run(&["start"]);
+    let first = e.state_json()["session"]["started_at"].clone();
+    let o = e.run(&["start"]);
+    assert_eq!(code(&o), 0);
+    assert!(stdout(&o).contains("session already active"));
+    assert_eq!(e.state_json()["session"]["started_at"], first);
+}
+
+#[test]
+fn session_errors() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    let o = e.run(&["print", s(&tpl)]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[session error]: Missing session for printer `p750w`: run `stripsmith start` or use `stripsmith auto`"
+    );
+    let o = e.run(&["finish"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).starts_with("[session error]: Missing session"));
+    e.run(&["start"]);
+    let o = e.run(&["auto", s(&tpl)]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[session error]: Session active for printer `p750w`: use `stripsmith print`"
+    );
+    assert!(e.dump_bytes().is_empty());
+}
+
+#[test]
+fn lock_contention() {
+    let e = Env::new();
+    e.add_printer();
+    std::fs::create_dir_all(e.state_dir()).unwrap();
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(e.state_dir().join("printer-p750w.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let o = e.run(&["start"]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[session error]: Cannot lock printer `p750w`: in use by another stripsmith process"
+    );
+    drop(lock);
+    assert_eq!(code(&e.run(&["start"])), 0);
+}
+
+#[test]
+fn width_mismatch_refuses_without_sending() {
+    let e = Env::new();
+    e.add_printer();
+    let probe = Some("state=idle,width=9");
+    assert_eq!(code(&e.run_with(probe, &["start"])), 0);
+    let o = e.run_with(probe, &["print", s(&sample())]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("Expected tape width 12 mm, loaded 9 mm"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(e.dump_bytes().is_empty());
+    let o = e.run_with(probe, &["tape", "set", "--width", "12"]);
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).starts_with("[tape mismatch]: Expected 12 mm tape, loaded 9 mm"));
+}
+
+#[test]
+fn unconfirmed_colours_refuse_until_tape_set() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    let probe = Some("state=idle,width=12");
+    assert_eq!(code(&e.run_with(probe, &["start"])), 0);
+    let o = e.run_with(probe, &["print", s(&tpl)]);
+    assert_eq!(code(&o), 1);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[tape mismatch]: Unconfirmed tape colours for 12 mm tape: run `stripsmith tape set`"
+    );
+    assert!(e.dump_bytes().is_empty());
+
+    // Wrong colours are an error from model validation.
+    let o = e.run_with(
+        probe,
+        &[
+            "tape",
+            "set",
+            "--tape-color",
+            "yellow",
+            "--text-color",
+            "black",
+        ],
+    );
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = e.run_with(probe, &["print", s(&tpl)]);
+    assert_eq!(code(&o), 1);
+    assert!(
+        stderr(&o).contains("Expected white tape, loaded yellow"),
+        "{}",
+        stderr(&o)
+    );
+
+    let o = e.run_with(probe, &["tape", "set", "--from-template", s(&tpl)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = e.run(&["tape", "show"]);
+    assert!(
+        stdout(&o).starts_with("12 mm laminated, black on white"),
+        "{}",
+        stdout(&o)
+    );
+    let o = e.run_with(probe, &["print", s(&tpl)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(jobs(&e.dump_bytes()).len(), 1);
+}
+
+#[test]
+fn tape_change_with_open_chain_warns() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    let p12 = Some("state=idle,width=12");
+    e.run_with(p12, &["tape", "set", "--from-template", s(&tpl)]);
+    e.run_with(p12, &["start"]);
+    assert_eq!(code(&e.run_with(p12, &["print", s(&tpl)])), 0);
+    assert_eq!(code(&e.run_with(p12, &["finish", "--defer"])), 0);
+
+    let o = e.run_with(Some("state=idle,width=9"), &["start"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(
+            "[tape warning]: Tape changed with label in printer: last label on 12 mm tape uncut"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(e.state_json()["chain_open"], false);
+}
+
+#[test]
+fn finish_after_tape_swap_sends_nothing() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    let p12 = Some("state=idle,width=12");
+    e.run_with(p12, &["tape", "set", "--from-template", s(&tpl)]);
+    e.run_with(p12, &["start"]);
+    e.run_with(p12, &["print", s(&tpl)]);
+    let o = e.run_with(Some("state=idle,width=9"), &["finish"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stderr(&o).contains("last label on 12 mm tape uncut"));
+    assert_eq!(jobs(&e.dump_bytes()).len(), 1);
+    assert!(e.state_json()["session"].is_null());
+}
+
+#[test]
+fn stopped_printer_refuses_start() {
+    let e = Env::new();
+    e.add_printer();
+    let o = e.run_with(
+        Some("state=stopped,width=12,reasons=cover-open"),
+        &["start"],
+    );
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).starts_with("[printer error]: Printer stopped: cover open"));
+    assert!(e.state_json().is_null() || e.state_json()["session"].is_null());
+}
+
+#[test]
+fn status_shows_local_state_when_unreachable() {
+    let e = Env::new();
+    e.add_printer();
+    e.run(&["start"]);
+    let o = e.run_with(Some("unreachable"), &["status"]);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).starts_with("[probe error]"), "{}", stderr(&o));
+    assert!(
+        stdout(&o).contains("session: active since"),
+        "{}",
+        stdout(&o)
+    );
+    let o = e.run_with(Some("state=idle,width=12"), &["status"]);
+    assert_eq!(code(&o), 0);
+    let out = stdout(&o);
+    assert!(
+        out.contains("state: idle") && out.contains("loaded width: 12 mm"),
+        "{out}"
+    );
+}
+
+#[test]
+fn printer_uri_option_uses_sanitized_state_name() {
+    let e = Env::new();
+    let uri = e.uri();
+    let o = e.run(&["--printer", &uri, "start"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let names: Vec<String> = std::fs::read_dir(e.state_dir())
+        .unwrap()
+        .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("printer-file___") && n.ends_with(".json")),
+        "{names:?}"
+    );
+}
