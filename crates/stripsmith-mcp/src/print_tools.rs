@@ -1,0 +1,221 @@
+//! Printer tools; registered only with `--allow-print`.
+
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::{schemars, tool, tool_router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use stripsmith_app::{
+    PrintOptions, Row, TapeSetRequest, finish, start, state_name, status, tape_set,
+};
+use stripsmith_model::{Color, MediaKind};
+
+use crate::StripsmithServer;
+use crate::util::{Res, error_result, json_content, reply};
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct PrinterParams {
+    /// Printer name from the configuration, or a URI such as
+    /// `ipp://host/ipp/print`. Defaults to the server's `--printer`, else
+    /// the configured default printer.
+    printer: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct TapeParams {
+    /// Printer name or URI; see `printer_status`.
+    printer: Option<String>,
+    /// Width of the loaded tape in mm. Defaults to the width the printer
+    /// reports.
+    width_mm: Option<f64>,
+    /// Media: `laminated` (default), `non_laminated`, `fabric`,
+    /// `heat_shrink`, `heat_shrink_3to1`, `flexible_id`, `satin`.
+    media: Option<MediaKind>,
+    /// Background colour of the loaded tape; default white.
+    tape_color: Option<Color>,
+    /// Ink colour of the loaded tape; default black.
+    text_color: Option<Color>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct PrintParams {
+    /// Document id.
+    doc: String,
+    /// Data rows, one label each, `[{field: value}]`. Without rows, one
+    /// label with field defaults.
+    rows: Option<Vec<Row>>,
+    /// Printer name or URI; see `printer_status`.
+    printer: Option<String>,
+    /// Full cuts between labels instead of half cuts.
+    full_cut: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct AutoParams {
+    /// Document id.
+    doc: String,
+    /// Data rows, one label each. Without rows, one label with defaults.
+    rows: Option<Vec<Row>>,
+    /// Printer name or URI; see `printer_status`.
+    printer: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct FinishParams {
+    /// Printer name or URI; see `printer_status`.
+    printer: Option<String>,
+    /// Keep the last label in the printer uncut so the next job pushes it
+    /// out, saving tape. Default false: feed and cut it now.
+    defer: Option<bool>,
+}
+
+/// Serialises a print outcome; a refused job (`job` null) is an error so
+/// the client does not report it as printed.
+fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
+    match outcome {
+        Err(e) => error_result(&e),
+        Ok(out) => {
+            let refused = out.job.is_none();
+            match json_content(&out) {
+                Ok(c) if refused => CallToolResult::error(vec![
+                    ContentBlock::text(
+                        "[print error]: Refused job, nothing printed: fix the issues below",
+                    ),
+                    c,
+                ]),
+                Ok(c) => CallToolResult::success(vec![c]),
+                Err(e) => error_result(&e),
+            }
+        }
+    }
+}
+
+#[tool_router(router = print_router, vis = "pub(crate)")]
+impl StripsmithServer {
+    #[tool(
+        description = "Probes the printer and returns its state, reasons, detected tape width, the tape confirmed with set_loaded_tape, and the session state. Contacts the printer.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    fn printer_status(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
+        reply((|| -> Res<Value> {
+            let report = status(self.printer(&p.printer))?;
+            let probe = match &report.probe {
+                Ok(Some(s)) => json!({
+                    "state": state_name(s.state),
+                    "reasons": s.reasons,
+                    "loaded_width_mm": s.loaded_width_mm,
+                    "media_name": s.media_name,
+                    "source": format!("{:?}", s.source).to_lowercase(),
+                }),
+                Ok(None) => Value::Null,
+                Err(e) => json!({ "error": e.to_string() }),
+            };
+            Ok(json!({
+                "printer": report.target.name,
+                "uri": report.target.uri.to_string(),
+                "device": report.target.device,
+                "probe": probe,
+                "state": report.state,
+            }))
+        })())
+    }
+
+    #[tool(
+        description = "Confirms which tape is loaded (width, media, colours); the printer reports only the width. Print jobs are refused when the confirmed tape does not satisfy the template. Refuses a width that differs from the detected one.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    fn set_loaded_tape(&self, Parameters(p): Parameters<TapeParams>) -> CallToolResult {
+        reply((|| -> Res<_> {
+            let req = TapeSetRequest {
+                width_mm: p.width_mm,
+                media: p.media,
+                tape_color: p.tape_color,
+                text_color: p.text_color,
+                template_tape: None,
+            };
+            Ok(tape_set(self.printer(&p.printer), req)?)
+        })())
+    }
+
+    #[tool(
+        description = "Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with finish_session. Returns the detected tape and warnings.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    fn start_session(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
+        reply((|| -> Res<_> { Ok(start(self.printer(&p.printer))?) })())
+    }
+
+    #[tool(
+        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. Refuses on error-severity issues or when the confirmed tape does not satisfy the template. Check render_preview and validate first.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    fn print_labels(&self, Parameters(p): Parameters<PrintParams>) -> CallToolResult {
+        print_result((|| -> Res<_> {
+            let opts = PrintOptions {
+                no_half_cut: p.full_cut.unwrap_or(false),
+                ..PrintOptions::default()
+            };
+            let rows = p.rows.unwrap_or_default();
+            Ok(self.lock().print(
+                &Self::doc_id(&p.doc),
+                self.printer(&p.printer),
+                &rows,
+                &opts,
+            )?)
+        })())
+    }
+
+    #[tool(
+        description = "Ends the print session. Feeds and cuts the last chained label unless `defer` is true, which leaves it in the printer for the next job.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    fn finish_session(&self, Parameters(p): Parameters<FinishParams>) -> CallToolResult {
+        reply((|| -> Res<_> {
+            Ok(finish(self.printer(&p.printer), p.defer.unwrap_or(false))?)
+        })())
+    }
+
+    #[tool(
+        description = "PRINTS physical labels and uses tape: a single job without a session, ending with feed and cut. Use for one-off labels; refused while a session is active. Same checks as print_labels.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    fn print_auto(&self, Parameters(p): Parameters<AutoParams>) -> CallToolResult {
+        print_result((|| -> Res<_> {
+            let opts = PrintOptions {
+                auto: true,
+                ..PrintOptions::default()
+            };
+            let rows = p.rows.unwrap_or_default();
+            Ok(self.lock().print(
+                &Self::doc_id(&p.doc),
+                self.printer(&p.printer),
+                &rows,
+                &opts,
+            )?)
+        })())
+    }
+}
