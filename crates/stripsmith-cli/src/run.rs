@@ -3,21 +3,19 @@
 use std::path::Path;
 
 use serde_json::Value;
-use stripsmith_bundle::Bundle;
-use stripsmith_model::{
-    Color, LabelLength, MediaKind, Severity, TapeSpec, Template, command_schema, template_schema,
-    validate,
+use stripsmith_app::{
+    AppError, Issue, check_template, has_errors, load_template, new_template, parse_sets,
+    profile_for, read_font_dirs, read_rows, renderer, row_tag, select_rows,
 };
+use stripsmith_bundle::Bundle;
+use stripsmith_model::{Color, MediaKind, TapeSpec, command_schema, template_schema};
 use stripsmith_render::{PreviewOptions, encode_png};
 
 use crate::cli::{Cli, Cmd, NewArgs, PreviewArgs, SchemaKind, ValidateArgs};
-use crate::data::{parse_sets, read_rows, select_rows};
-use crate::error::CliError;
-use crate::load::{load_template, profile_for, read_font_dirs, renderer};
 use crate::printing::{self, Ctx};
 
 /// Runs the command. Returns `Ok(false)` when validation found errors.
-pub fn run(cli: Cli) -> Result<bool, CliError> {
+pub fn run(cli: Cli) -> Result<bool, AppError> {
     let ctx = Ctx {
         printer: cli.printer.as_deref(),
         no_system_fonts: cli.no_system_fonts,
@@ -32,7 +30,7 @@ pub fn run(cli: Cli) -> Result<bool, CliError> {
                 SchemaKind::Command => command_schema(),
             };
             let text = serde_json::to_string_pretty(&schema)
-                .map_err(|e| CliError::Data(format!("Cannot serialize schema: {e}")))?;
+                .map_err(|e| AppError::Data(format!("Cannot serialize schema: {e}")))?;
             println!("{text}");
             Ok(true)
         }
@@ -54,9 +52,9 @@ fn preview(
     args: &PreviewArgs,
     no_system_fonts: bool,
     font_dirs: &[std::path::PathBuf],
-) -> Result<(), CliError> {
+) -> Result<(), AppError> {
     if args.scale == 0 {
-        return Err(CliError::usage("Invalid --scale 0, expected at least 1"));
+        return Err(AppError::usage("Invalid --scale 0, expected at least 1"));
     }
     let sets = parse_sets(&args.set)?;
     let rows = args.input.data.as_deref().map(read_rows).transpose()?;
@@ -67,7 +65,7 @@ fn preview(
         (None, _) => "preview-{n}.png".to_owned(),
     };
     if rows.len() > 1 && !output.contains("{n}") {
-        return Err(CliError::usage(format!(
+        return Err(AppError::usage(format!(
             "Missing `{{n}}` in output path for {} rows",
             rows.len()
         )));
@@ -83,40 +81,35 @@ fn preview(
     for (n, row) in &rows {
         let label = renderer.render(&loaded.template, row, &profile, &loaded.resources)?;
         for issue in &label.issues {
-            eprintln!("{}", with_row(issue, *n, rows.len()));
+            eprintln!(
+                "{}",
+                Issue::from_render(issue.clone(), row_tag(*n, rows.len()))
+            );
         }
         let png = encode_png(&label.preview(&opts))?;
         let path = output.replace("{n}", &n.to_string());
-        std::fs::write(&path, png).map_err(|e| CliError::io(Path::new(&path), e))?;
+        std::fs::write(&path, png).map_err(|e| AppError::io(Path::new(&path), e))?;
     }
     Ok(())
 }
 
-fn with_row(issue: &impl std::fmt::Display, n: usize, total: usize) -> String {
-    if total > 1 {
-        format!("{issue} (row {n})")
-    } else {
-        issue.to_string()
-    }
-}
-
-fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, value: &str) -> Result<T, CliError> {
+fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, value: &str) -> Result<T, AppError> {
     serde_json::from_value(Value::String(value.to_owned()))
-        .map_err(|_| CliError::usage(format!("Invalid --{flag} `{value}`")))
+        .map_err(|_| AppError::usage(format!("Invalid --{flag} `{value}`")))
 }
 
 fn validate_cmd(
     args: &ValidateArgs,
     no_system_fonts: bool,
     font_dirs: &[std::path::PathBuf],
-) -> Result<bool, CliError> {
+) -> Result<bool, AppError> {
     let rows = args.input.data.as_deref().map(read_rows).transpose()?;
     let rows = select_rows(rows, None, &[])?;
     let loaded = load_template(&args.input.template, font_dirs)?;
     let profile = profile_for(&loaded.template, args.input.device.as_deref())?;
     let tape = args
         .tape_width
-        .map(|width_mm| -> Result<TapeSpec, CliError> {
+        .map(|width_mm| -> Result<TapeSpec, AppError> {
             Ok(TapeSpec {
                 width_mm,
                 media: args
@@ -140,39 +133,27 @@ fn validate_cmd(
             })
         })
         .transpose()?;
-    let mut ok = true;
-    for issue in validate(&loaded.template, &profile, tape.as_ref()) {
-        ok &= issue.severity != Severity::Error;
+    let mut renderer = renderer(no_system_fonts);
+    let issues = check_template(
+        &mut renderer,
+        &loaded.template,
+        &profile,
+        &loaded.resources,
+        &loaded.missing_assets,
+        &rows,
+        tape.as_ref(),
+    );
+    for issue in &issues {
         eprintln!("{issue}");
     }
-    for path in &loaded.missing_assets {
-        ok = false;
-        eprintln!("[bundle error]: Missing asset `{path}`");
-    }
-    let mut renderer = renderer(no_system_fonts);
-    for (n, row) in &rows {
-        let label = renderer.render(&loaded.template, row, &profile, &loaded.resources);
-        match label {
-            Ok(label) => {
-                for issue in &label.issues {
-                    ok &= issue.severity != Severity::Error;
-                    eprintln!("{}", with_row(issue, *n, rows.len()));
-                }
-            }
-            Err(e) => {
-                ok = false;
-                eprintln!("{e} (row {n})");
-            }
-        }
-    }
-    Ok(ok)
+    Ok(!has_errors(&issues))
 }
 
 fn fonts(
     search: Option<&str>,
     no_system_fonts: bool,
     font_dirs: &[std::path::PathBuf],
-) -> Result<(), CliError> {
+) -> Result<(), AppError> {
     let resources = stripsmith_render::MemoryResources {
         fonts: read_font_dirs(font_dirs)?,
         ..Default::default()
@@ -218,19 +199,14 @@ fn embedding_name(e: stripsmith_render::Embedding) -> &'static str {
     }
 }
 
-fn new(args: &NewArgs) -> Result<(), CliError> {
+fn new(args: &NewArgs) -> Result<(), AppError> {
     let name = args.name.clone().unwrap_or_else(|| {
         args.path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Label".to_owned())
     });
-    let mut template = Template::new(
-        name,
-        TapeSpec::laminated(args.tape_width, Color::White, Color::Black),
-    );
-    // The default 4 mm length is below the device minimum.
-    template.length = LabelLength::Auto { min_mm: 20.0 };
+    let template = new_template(name, args.tape_width);
     let bundle = Bundle::new(template);
     if args
         .path

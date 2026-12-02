@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use stripsmith_model::{Color, MediaKind};
 
-use crate::error::CliError;
+use crate::error::AppError;
 
 /// Resolves the directory named by `env_var`, else the platform directory.
 fn dir(env_var: &str, pick: impl Fn(&directories::ProjectDirs) -> PathBuf) -> PathBuf {
@@ -36,17 +36,17 @@ pub fn state_dir() -> PathBuf {
 
 /// Writes `bytes` to a temporary file beside `path` and renames it over
 /// `path`, so a crash never leaves a half-written file.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| CliError::io(parent, e))?;
+        fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, bytes).map_err(|e| CliError::io(&tmp, e))?;
+    fs::write(&tmp, bytes).map_err(|e| AppError::io(&tmp, e))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        CliError::io(path, e)
+        AppError::io(path, e)
     })
 }
 
@@ -116,24 +116,24 @@ pub struct PrinterStore {
 
 impl PrinterStore {
     /// Locks the printer and returns its store.
-    pub fn lock(name: &str) -> Result<Self, CliError> {
+    pub fn lock(name: &str) -> Result<Self, AppError> {
         let dir = state_dir();
-        fs::create_dir_all(&dir).map_err(|e| CliError::io(&dir, e))?;
+        fs::create_dir_all(&dir).map_err(|e| AppError::io(&dir, e))?;
         let lock_path = dir.join(format!("printer-{name}.lock"));
         let file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&lock_path)
-            .map_err(|e| CliError::io(&lock_path, e))?;
+            .map_err(|e| AppError::io(&lock_path, e))?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                return Err(CliError::Session(format!(
+                return Err(AppError::Session(format!(
                     "Cannot lock printer `{name}`: in use by another stripsmith process"
                 )));
             }
-            Err(TryLockError::Error(e)) => return Err(CliError::io(&lock_path, e)),
+            Err(TryLockError::Error(e)) => return Err(AppError::io(&lock_path, e)),
         }
         Ok(Self {
             state_path: dir.join(format!("printer-{name}.json")),
@@ -150,22 +150,22 @@ impl PrinterStore {
     }
 
     /// Reads the state file; a missing file yields the empty state.
-    pub fn load(&self) -> Result<PrinterStateFile, CliError> {
+    pub fn load(&self) -> Result<PrinterStateFile, AppError> {
         match fs::read(&self.state_path) {
             Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
-                CliError::Session(format!(
+                AppError::Session(format!(
                     "Invalid state file `{}`: {e}",
                     self.state_path.display()
                 ))
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PrinterStateFile::default()),
-            Err(e) => Err(CliError::io(&self.state_path, e)),
+            Err(e) => Err(AppError::io(&self.state_path, e)),
         }
     }
 
-    pub fn save(&self, state: &PrinterStateFile) -> Result<(), CliError> {
+    pub fn save(&self, state: &PrinterStateFile) -> Result<(), AppError> {
         let mut raw = serde_json::to_vec_pretty(state)
-            .map_err(|e| CliError::Data(format!("Cannot serialize state: {e}")))?;
+            .map_err(|e| AppError::Data(format!("Cannot serialize state: {e}")))?;
         raw.push(b'\n');
         write_atomic(&self.state_path, &raw)
     }

@@ -5,15 +5,8 @@
 //! configuration, session and printer errors.
 
 mod cli;
-mod config;
-mod data;
-mod discover;
-mod error;
-mod load;
 mod printing;
 mod run;
-mod state;
-mod target;
 
 use std::process::ExitCode;
 
@@ -34,7 +27,7 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::from(1),
         Err(e) => {
             eprintln!("{e}");
-            ExitCode::from(e.exit_code())
+            ExitCode::from(if e.is_refusal() { 1 } else { 2 })
         }
     }
 }

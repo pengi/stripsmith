@@ -1,13 +1,13 @@
-//! CLI error type; messages follow `[error code]: Headline`.
+//! Error type of the application layer; messages follow `[error code]: Headline`.
 
 use stripsmith_bundle::BundleError;
 use stripsmith_model::ModelError;
 use stripsmith_render::RenderError;
 use thiserror::Error;
 
-/// Failure that ends a command with exit code 2.
+/// Failure of an application operation.
 #[derive(Debug, Error)]
-pub enum CliError {
+pub enum AppError {
     #[error("[usage error]: {0}")]
     Usage(String),
     #[error("[io error]: Cannot access `{path}`: {source}")]
@@ -26,6 +26,9 @@ pub enum CliError {
     Tape(String),
     #[error("[discover error]: {0}")]
     Discover(String),
+    /// Unknown document ids and invalid workspace requests.
+    #[error("[workspace error]: {0}")]
+    Workspace(String),
     #[error(transparent)]
     Printer(#[from] stripsmith_printer::Error),
     #[error(transparent)]
@@ -36,13 +39,17 @@ pub enum CliError {
     Render(#[from] RenderError),
 }
 
-impl CliError {
-    /// Returns the process exit code: 1 for refusals, 2 for everything else.
-    pub fn exit_code(&self) -> u8 {
-        match self {
-            Self::Tape(_) | Self::Printer(stripsmith_printer::Error::TapeMismatch { .. }) => 1,
-            _ => 2,
-        }
+/// Result type of the application layer.
+pub type Result<T, E = AppError> = std::result::Result<T, E>;
+
+impl AppError {
+    /// Returns whether the error is a refusal because of the loaded tape,
+    /// as opposed to a usage, I/O, configuration or printer failure.
+    pub fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Tape(_) | Self::Printer(stripsmith_printer::Error::TapeMismatch { .. })
+        )
     }
 
     pub fn usage(msg: impl Into<String>) -> Self {
@@ -54,5 +61,9 @@ impl CliError {
             path: path.display().to_string(),
             source,
         }
+    }
+
+    pub(crate) fn workspace(msg: impl Into<String>) -> Self {
+        Self::Workspace(msg.into())
     }
 }

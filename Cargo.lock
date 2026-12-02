@@ -1343,8 +1343,23 @@ name = "stripsmith"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde",
+ "serde_json",
+ "stripsmith-app",
+ "stripsmith-bundle",
+ "stripsmith-model",
+ "stripsmith-printer",
+ "stripsmith-render",
+ "tempfile",
+]
+
+[[package]]
+name = "stripsmith-app"
+version = "0.1.0"
+dependencies = [
  "csv",
  "directories",
+ "image",
  "mdns-sd",
  "serde",
  "serde_json",

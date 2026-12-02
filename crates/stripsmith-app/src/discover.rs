@@ -4,16 +4,30 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent};
+use serde::Serialize;
 
-use crate::error::CliError;
+use crate::error::AppError;
 
 const SERVICE_TYPES: [&str; 2] = ["_ipp._tcp.local.", "_pdl-datastream._tcp.local."];
 const RAW_PORT: u16 = 9100;
 
-/// Browses for `timeout` and prints one line per service: instance name,
-/// host, port, service type and the URI to configure.
-pub fn discover(timeout: Duration) -> Result<(), CliError> {
-    let err = |e: mdns_sd::Error| CliError::Discover(format!("Cannot browse mDNS: {e}"));
+/// Network printer found by mDNS.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct DiscoveredPrinter {
+    /// Service instance name.
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    /// Service type without `.local.`, e.g. `_ipp._tcp`.
+    pub service: String,
+    /// URI to configure for this printer.
+    pub uri: String,
+}
+
+/// Browses for `timeout` and returns the resolved services, sorted and
+/// deduplicated.
+pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredPrinter>, AppError> {
+    let err = |e: mdns_sd::Error| AppError::Discover(format!("Cannot browse mDNS: {e}"));
     let daemon = ServiceDaemon::new().map_err(err)?;
     let receivers = SERVICE_TYPES
         .iter()
@@ -40,18 +54,18 @@ pub fn discover(timeout: Duration) -> Result<(), CliError> {
                     } else {
                         format!("tcp://{host}")
                     };
-                    found.insert((name, host, port, ty.trim_end_matches(".local."), uri));
+                    found.insert(DiscoveredPrinter {
+                        name,
+                        host,
+                        port,
+                        service: ty.trim_end_matches(".local.").to_owned(),
+                        uri,
+                    });
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = daemon.shutdown();
-    for (name, host, port, ty, uri) in &found {
-        println!("{name}\t{host}\t{port}\t{ty}\t{uri}");
-    }
-    if found.is_empty() {
-        eprintln!("[discover warning]: Missing printers: none answered within the timeout");
-    }
-    Ok(())
+    Ok(found.into_iter().collect())
 }

@@ -2,12 +2,18 @@
 
 use std::path::Path;
 
+use std::collections::BTreeMap;
 use stripsmith_bundle::{Bundle, load_template_json};
-use stripsmith_model::{DeviceProfile, Template, device_profile};
+
+use stripsmith_model::{
+    Color, DeviceProfile, ElementKind, LabelLength, TapeSpec, Template, device_profile,
+};
 use stripsmith_render::{MemoryResources, Renderer, RendererOptions};
 
-use crate::error::CliError;
+use crate::error::AppError;
 
+/// Template read from disk with its resources.
+#[derive(Debug, Clone)]
 pub struct Loaded {
     pub template: Template,
     pub resources: MemoryResources,
@@ -15,7 +21,7 @@ pub struct Loaded {
 }
 
 /// Loads a `.json` template, a `.strip` ZIP or a bundle directory.
-pub fn load_template(path: &Path, font_dirs: &[std::path::PathBuf]) -> Result<Loaded, CliError> {
+pub fn load_template(path: &Path, font_dirs: &[std::path::PathBuf]) -> Result<Loaded, AppError> {
     let is_json = path.is_file()
         && path
             .extension()
@@ -45,10 +51,10 @@ pub fn load_template(path: &Path, font_dirs: &[std::path::PathBuf]) -> Result<Lo
 /// Reads font files of the directories into a map keyed by file name.
 pub fn read_font_dirs(
     dirs: &[std::path::PathBuf],
-) -> Result<std::collections::BTreeMap<String, Vec<u8>>, CliError> {
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, AppError> {
     let mut fonts = std::collections::BTreeMap::new();
     for dir in dirs {
-        let entries = std::fs::read_dir(dir).map_err(|e| CliError::io(dir, e))?;
+        let entries = std::fs::read_dir(dir).map_err(|e| AppError::io(dir, e))?;
         let mut paths: Vec<_> = entries
             .filter_map(Result::ok)
             .map(|e| e.path())
@@ -63,7 +69,7 @@ pub fn read_font_dirs(
             .collect();
         paths.sort();
         for p in paths {
-            let data = std::fs::read(&p).map_err(|e| CliError::io(&p, e))?;
+            let data = std::fs::read(&p).map_err(|e| AppError::io(&p, e))?;
             if let Some(name) = p.file_name() {
                 fonts.insert(name.to_string_lossy().into_owned(), data);
             }
@@ -73,13 +79,45 @@ pub fn read_font_dirs(
 }
 
 /// Returns the profile named by `--device`, else by the template.
-pub fn profile_for(template: &Template, device: Option<&str>) -> Result<DeviceProfile, CliError> {
+pub fn profile_for(template: &Template, device: Option<&str>) -> Result<DeviceProfile, AppError> {
     let id = device.unwrap_or(&template.device);
-    device_profile(id).ok_or_else(|| CliError::usage(format!("Unknown device `{id}`")))
+    device_profile(id).ok_or_else(|| AppError::usage(format!("Unknown device `{id}`")))
 }
 
+/// Returns a renderer; `no_system_fonts` skips installed fonts.
 pub fn renderer(no_system_fonts: bool) -> Renderer {
     Renderer::new(RendererOptions {
         system_fonts: !no_system_fonts,
     })
+}
+
+/// Returns an empty laminated black-on-white template of `tape_width_mm`.
+pub fn new_template(name: impl Into<String>, tape_width_mm: f64) -> Template {
+    let mut template = Template::new(
+        name,
+        TapeSpec::laminated(tape_width_mm, Color::White, Color::Black),
+    );
+    // The model's default 4 mm length is below the device minimum.
+    template.length = LabelLength::Auto { min_mm: 20.0 };
+    template
+}
+
+/// Returns image asset paths that the template references but `assets`
+/// lacks, sorted and deduplicated. References with placeholders resolve only
+/// at render time and are skipped.
+pub fn missing_assets(template: &Template, assets: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let mut missing: Vec<String> = template
+        .elements
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::Image(i) => Some(i.asset.as_str()),
+            _ => None,
+        })
+        .filter(|a| !a.contains("{{") && !a.contains("{%"))
+        .filter(|a| !assets.contains_key(a.strip_prefix("./").unwrap_or(a)))
+        .map(str::to_owned)
+        .collect();
+    missing.sort();
+    missing.dedup();
+    missing
 }

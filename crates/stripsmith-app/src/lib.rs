@@ -1,0 +1,49 @@
+//! Application layer of stripsmith, shared by the CLI, the MCP server and
+//! the GUI.
+//!
+//! - Printer side: configuration ([`config`]), per-printer state and lock
+//!   ([`state`]), printer resolution ([`target`]), mDNS discovery
+//!   ([`discover`]), and status, tape, session and print operations
+//!   ([`printing`]). Operations return structured outcomes; warnings and
+//!   template issues are data ([`Warning`], [`Issue`]).
+//! - Documents: [`Workspace`] holds open templates with undo history,
+//!   resources and a shared renderer for interactive front ends.
+//! - Input: template loading ([`load`]) and data rows from CSV or JSON
+//!   ([`data`]).
+//!
+//! Environment: `STRIPSMITH_CONFIG_DIR` and `STRIPSMITH_STATE_DIR` override
+//! the platform directories; `STRIPSMITH_FAKE_PROBE` is a test hook (see
+//! [`target::open`]).
+
+pub mod check;
+pub mod config;
+pub mod data;
+pub mod discover;
+pub mod error;
+pub mod issue;
+pub mod load;
+pub mod printing;
+pub mod state;
+pub mod target;
+pub mod workspace;
+
+pub use check::check_template;
+pub use config::{Config, PrinterEntry, add_printer, remove_printer, valid_name};
+pub use data::{Row, parse_sets, read_rows, select_rows};
+pub use discover::{DiscoveredPrinter, discover};
+pub use error::{AppError, Result};
+pub use issue::{Issue, Note, Warning, has_errors, row_tag};
+pub use load::{
+    Loaded, load_template, missing_assets, new_template, profile_for, read_font_dirs, renderer,
+};
+pub use printing::{
+    Completion, DetectedTape, FinishAction, FinishOutcome, PrintInput, PrintOptions, PrintOutcome,
+    PrintedJob, StartOutcome, StatusReport, TapeSetOutcome, TapeSetRequest, describe_tape, finish,
+    print, start, state_name, status, tape_set, tape_show,
+};
+pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
+pub use target::Target;
+pub use workspace::{
+    ApplyOutcome, DocId, DocumentInfo, EmbedOutcome, MAX_PREVIEW_SCALE, OpenDocument,
+    PreviewOutcome, PreviewRequest, Workspace, WorkspaceOptions,
+};
