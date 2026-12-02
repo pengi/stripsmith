@@ -250,3 +250,21 @@ fn unknown_document_id() {
             .starts_with("[workspace error]: Invalid scale 0")
     );
 }
+
+#[test]
+fn save_keeps_directory_bundle_named_strip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../stripsmith-bundle/tests/fixtures/sample.strip");
+    let dir = tmp.path().join("copy.strip");
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["manifest.json", "template.json"] {
+        std::fs::copy(src.join(name), dir.join(name)).unwrap();
+    }
+    let mut ws = workspace();
+    let id = ws.open(&dir).unwrap();
+    // Saving in place must keep the directory form instead of writing a ZIP over it.
+    ws.save(&id, None).unwrap();
+    assert!(dir.is_dir());
+    assert!(dir.join("template.json").is_file());
+}

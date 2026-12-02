@@ -387,7 +387,8 @@ impl Workspace {
                 .collect();
             bundle.extra = doc.extra.clone();
             bundle.thumbnail = self.thumbnail(idx);
-            if is_ext(&path, "strip") {
+            // A bundle directory may itself be named `*.strip`; keep its form.
+            if is_ext(&path, "strip") && !path.is_dir() {
                 bundle.save(&path)?;
             } else {
                 bundle.save_dir(&path)?;
