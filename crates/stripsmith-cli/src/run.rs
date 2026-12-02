@@ -41,6 +41,7 @@ pub fn run(cli: Cli) -> Result<bool, AppError> {
         Cmd::Printers(c) => printing::printers(c).map(|()| true),
         Cmd::Status => printing::status(&ctx).map(|()| true),
         Cmd::Tape(c) => printing::tape(&ctx, c).map(|()| true),
+        Cmd::Tapes(c) => printing::tapes(c).map(|()| true),
         Cmd::Start => printing::start(&ctx).map(|()| true),
         Cmd::Print(a) => printing::print(&ctx, &a, false),
         Cmd::Finish { defer } => printing::finish(&ctx, defer).map(|()| true),

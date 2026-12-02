@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::binding::placeholders;
 use crate::element::{Element, ElementKind, FontSize};
 use crate::profile::DeviceProfile;
-use crate::tape::TapeSpec;
+use crate::tape::{TapeFamily, TapeSpec};
 use crate::template::{LabelLength, Template, is_valid_field_name};
 
 /// Slack for float comparisons against the printable area, in mm. Frames
@@ -147,13 +147,17 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
         );
     }
 
-    let width = profile.tape_width(t.tape.width_mm);
+    let width = profile.tape_for(&t.tape);
     if width.is_none() {
+        let what = match t.tape.media.family() {
+            TapeFamily::Tape => "tape".to_owned(),
+            family => family.to_string(),
+        };
         c.error(
             IssueCode::UnsupportedTapeWidth,
             None,
             format!(
-                "Unsupported tape width {} mm for {}",
+                "Unsupported {what} width {} mm for {}",
                 t.tape.width_mm, profile.name
             ),
         );
@@ -162,7 +166,7 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
     check_fields(&mut c, t);
     check_length(&mut c, t, profile);
 
-    let printable_h = profile.printable_height_mm(t.tape.width_mm);
+    let printable_h = profile.printable_height_for(&t.tape);
     let content_len = t.fixed_content_length_mm();
     let field_names: BTreeSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
     let mut seen_ids = BTreeSet::new();
@@ -213,6 +217,14 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
                 None,
                 format!("Cannot half cut on {}: disable half cut", profile.name),
             );
+        } else if media.is_heat_shrink() {
+            // Tubes take full cuts only (the driver refuses anything else);
+            // printing falls back to full cuts.
+            c.warning(
+                IssueCode::HalfCutUnsupported,
+                None,
+                format!("Cannot half cut {media} tube: full cut only, disable half cut"),
+            );
         } else if !media.supports_half_cut() {
             c.warning(
                 IssueCode::HalfCutUnsupported,
@@ -257,7 +269,7 @@ fn check_fields(c: &mut Collector, t: &Template) {
 
 fn check_length(c: &mut Collector, t: &Template, profile: &DeviceProfile) {
     let len = t.label_length_mm();
-    let (min, max) = (profile.min_length_mm, profile.max_length_mm);
+    let (min, max) = (profile.min_length_mm, profile.max_length_for(&t.tape));
     if !(len + EPS_MM >= min && len <= max + EPS_MM) {
         c.error(
             IssueCode::LengthOutOfRange,

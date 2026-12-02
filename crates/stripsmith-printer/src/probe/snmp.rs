@@ -9,6 +9,7 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use super::{PrinterState, ProbeResult, ProbeSource, width_from_media_name};
+use crate::brother::status::Status;
 use crate::error::{Error, Result};
 use crate::transport::resolve;
 
@@ -35,6 +36,10 @@ pub const HR_PRINTER_STATUS: &str = "1.3.6.1.2.1.25.3.5.1.1.1";
 pub const HR_PRINTER_ERRORS: &str = "1.3.6.1.2.1.25.3.5.1.2.1";
 /// prtInputMediaName.1.1 (RFC 3805), e.g. `9mm(0.35")` on the PT-P750W.
 pub const PRT_INPUT_MEDIA_NAME: &str = "1.3.6.1.2.1.43.8.2.1.12.1.1";
+/// Brother private OID holding the 32-byte raster status block (manual
+/// pp. 23–30, the `ESC i S` reply format); found by a full walk of a
+/// PT-P750W (plan.md "Cassette detection over SNMP").
+pub const BROTHER_STATUS_BLOCK: &str = "1.3.6.1.4.1.2435.3.3.9.1.6.1.0";
 
 /// SNMP message version field: 0 for v1, 1 for v2c.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,6 +488,39 @@ pub fn status_oids() -> Vec<Vec<u32>> {
     .collect()
 }
 
+/// OIDs of the SNMP fallback probe: [`status_oids`] plus the status block.
+pub fn probe_oids() -> Vec<Vec<u32>> {
+    let mut oids = status_oids();
+    oids.push(parse_oid(BROTHER_STATUS_BLOCK).expect("static OID"));
+    oids
+}
+
+/// Decodes the status block varbind of `resp`. `Ok(None)` when the agent
+/// has no such object or the response lacks it.
+pub fn status_block_from_response(resp: &Response) -> Result<Option<Status>> {
+    let oid = parse_oid(BROTHER_STATUS_BLOCK).expect("static OID");
+    match resp.value(&oid) {
+        None => Ok(None),
+        Some(Value::OctetString(b)) => Status::decode(b)
+            .map(Some)
+            .map_err(|e| Error::Probe(format!("Invalid status block: {e}"))),
+        Some(other) => Err(Error::Probe(format!(
+            "Invalid status block: expected octet string, got {other}"
+        ))),
+    }
+}
+
+/// Reads the raster status block with one SNMP v2c GET.
+pub fn read_status_block(host: &str, community: &str, timeout: Duration) -> Result<Option<Status>> {
+    let mut c = Client::new(host, community, Version::V2c, timeout)?;
+    let oid = parse_oid(BROTHER_STATUS_BLOCK).expect("static OID");
+    let resp = c.get(&[oid])?;
+    if resp.error_status != 0 {
+        return Ok(None);
+    }
+    status_block_from_response(&resp)
+}
+
 /// IPP reason keyword for each hrPrinterDetectedErrorState bit (RFC 2790:
 /// bit 0 is the MSB of the first byte), and whether it stops printing.
 const ERROR_BITS: [(&str, bool); 15] = [
@@ -503,7 +541,8 @@ const ERROR_BITS: [(&str, bool); 15] = [
     ("overdue-preventive-maintenance", false),
 ];
 
-/// Turns a status GET reply into a probe result.
+/// Turns a status GET reply into a probe result. A status block in the
+/// reply ([`probe_oids`]) adds the cassette; a malformed one is dropped.
 pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
     if resp.error_status != 0 {
         return Err(Error::Probe(format!(
@@ -545,14 +584,17 @@ pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
         loaded_width_mm: media_name.as_deref().and_then(width_from_media_name),
         media_name,
         source: ProbeSource::Snmp,
+        cassette: None,
+        loaded_tape: None,
     }
-    .without_width_if_blocked())
+    .with_cassette(status_block_from_response(resp).ok().flatten()))
 }
 
-/// Reads printer state and loaded media with one SNMP v2c GET.
+/// Reads printer state, loaded media and the status block with one SNMP
+/// v2c GET.
 pub fn probe(host: &str, community: &str, timeout: Duration) -> Result<ProbeResult> {
     let mut c = Client::new(host, community, Version::V2c, timeout)?;
-    status_from_response(&c.get(&status_oids())?)
+    status_from_response(&c.get(&probe_oids())?)
 }
 
 #[cfg(test)]
@@ -648,6 +690,41 @@ mod tests {
         let st = status_from_response(&r).unwrap();
         assert_eq!(st.state, PrinterState::Stopped);
         assert_eq!(st.reasons, ["input-tray-empty"]);
+    }
+
+    #[test]
+    fn fallback_reads_status_block() {
+        let o = probe_oids();
+        // HSe-241 block (plan.md "Cassette detection over SNMP").
+        let mut block = vec![
+            0x80, 0x20, 0x42, 0x30, 0x68, 0x30, 0x04, 0, 0, 0, 0x12, 0x11,
+        ];
+        block.resize(32, 0);
+        block[15] = 0x40;
+        block[24] = 0x70;
+        block[25] = 0x08;
+        let varbinds = |block: &[u8]| {
+            vec![
+                (o[0].clone(), encode_int(2)),
+                (o[1].clone(), encode_int(3)),
+                (o[2].clone(), tlv(TAG_OCTET_STRING, &[0x00])),
+                (o[3].clone(), tlv(TAG_OCTET_STRING, b"18mm(0.70\")")),
+                (o[4].clone(), tlv(TAG_OCTET_STRING, block)),
+            ]
+        };
+        let r = decode_response(&response(7, &varbinds(&block))).unwrap();
+        let st = status_from_response(&r).unwrap();
+        let tape = st.loaded_tape.unwrap();
+        assert_eq!(tape.width_mm, 17.7);
+        assert_eq!(tape.media, stripsmith_model::MediaKind::HeatShrink);
+        assert_eq!(st.loaded_width_mm, Some(17.7));
+
+        // A malformed block leaves the rest of the probe intact.
+        let r = decode_response(&response(7, &varbinds(&block[..20]))).unwrap();
+        let st = status_from_response(&r).unwrap();
+        assert_eq!((st.cassette, st.loaded_tape), (None, None));
+        assert_eq!(st.loaded_width_mm, Some(18.0));
+        assert_eq!(st.state, PrinterState::Idle);
     }
 
     #[test]

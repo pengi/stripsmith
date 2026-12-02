@@ -8,6 +8,7 @@
 //!   template issues are data ([`Warning`], [`Issue`]).
 //! - Documents: [`Workspace`] holds open templates with undo history,
 //!   resources and a shared renderer for interactive front ends.
+//! - Tape products: built-in catalogue plus `tapes.toml` ([`tapes`]).
 //! - Input: template loading ([`load`]) and data rows from CSV or JSON
 //!   ([`data`]).
 //!
@@ -24,6 +25,7 @@ pub mod issue;
 pub mod load;
 pub mod printing;
 pub mod state;
+pub mod tapes;
 pub mod target;
 pub mod workspace;
 
@@ -38,10 +40,12 @@ pub use load::{
 };
 pub use printing::{
     Completion, DetectedTape, FinishAction, FinishOutcome, PrintInput, PrintOptions, PrintOutcome,
-    PrintedJob, StartOutcome, StatusReport, TapeSetOutcome, TapeSetRequest, describe_tape, finish,
-    print, start, state_name, status, tape_set, tape_show,
+    PrintedJob, StartOutcome, StatusReport, TapeSetOutcome, TapeSetRequest, confirmed_spec,
+    describe_spec, describe_tape, find_product, finish, print, start, state_name, status, tape_set,
+    tape_show,
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
+pub use tapes::{list_tapes, parse_tapes, tape_products, tapes_path};
 pub use target::Target;
 pub use workspace::{
     ApplyOutcome, DocId, DocumentInfo, EmbedOutcome, MAX_PREVIEW_SCALE, OpenDocument,

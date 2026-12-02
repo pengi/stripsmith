@@ -15,12 +15,12 @@
 //! the raster. The rest of the larger margin stays as blank lines, so the
 //! label on tape has the length of the preview.
 
-use stripsmith_model::{DeviceProfile, MediaKind, TapeWidth, mm_to_dots};
+use stripsmith_model::{DeviceProfile, MediaKind, TapeFamily, TapeWidth, mm_to_dots};
 
 use super::commands::{AdvancedMode, Compression, VariousMode};
 use super::media::{
-    self, HEAD_PINS, LENGTH_TZE_HIGH_RES, LENGTH_TZE_NORMAL, LengthLimits, MARGIN_HIGH_RES,
-    MARGIN_NORMAL, MarginLimits, RASTER_LINE_BYTES,
+    self, HEAD_PINS, LENGTH_HEAT_SHRINK, LENGTH_TZE_HIGH_RES, LENGTH_TZE_NORMAL, LengthLimits,
+    MARGIN_HIGH_RES, MARGIN_NORMAL, MarginLimits, RASTER_LINE_BYTES,
 };
 use super::page::{self, PageSettings};
 use crate::error::{Error, Mm, Result};
@@ -65,6 +65,13 @@ pub fn media_type_code(media: &MediaKind) -> Option<u8> {
     }
 }
 
+/// Returns the media family of a job; unknown media prints as flat tape.
+pub fn job_family(opts: &JobOptions) -> TapeFamily {
+    opts.media
+        .as_ref()
+        .map_or(TapeFamily::Tape, MediaKind::family)
+}
+
 fn setup<'p>(
     profile: &'p DeviceProfile,
     opts: &JobOptions,
@@ -76,24 +83,58 @@ fn setup<'p>(
             profile.head_pins
         )));
     }
-    let tape = profile.tape_width(opts.tape_width_mm).ok_or_else(|| {
-        Error::InvalidJob(format!(
-            "Unknown tape width {} mm for {}",
-            Mm(opts.tape_width_mm),
-            profile.name
-        ))
-    })?;
-    // Status width codes are whole millimetres; 3.5 mm tape is code 4 (p. 27).
-    let width_code = tape.width_mm.round() as u8;
-    if media::tze_by_status_width(width_code).is_none() {
-        return Err(super::Error::UnknownTapeWidth(width_code).into());
+    let family = job_family(opts);
+    let tape = profile
+        .tape_geometry(family, opts.tape_width_mm)
+        .ok_or_else(|| {
+            let what = match family {
+                TapeFamily::Tape => "tape".to_owned(),
+                tube => tube.to_string(),
+            };
+            Error::InvalidJob(format!(
+                "Unknown {what} width {} mm for {}",
+                Mm(opts.tape_width_mm),
+                profile.name
+            ))
+        })?;
+    let width_code = if family == TapeFamily::Tape {
+        // Status width codes are whole millimetres; 3.5 mm tape is code 4
+        // (p. 27).
+        let code = tape.width_mm.round() as u8;
+        if media::tze_by_status_width(code).is_none() {
+            return Err(super::Error::UnknownTapeWidth(code).into());
+        }
+        code
+    } else {
+        // p. 32 asks for the width in mm; a tube reports its nearest whole
+        // mm (HS 17.7 mm: 18). Only verified codes are sent; 0 leaves the
+        // WIDTH flag off, so the printer does not check the width.
+        media::geometry(family, tape.width_mm).map_or(0, |g| g.status_width_mm)
+    };
+    if family != TapeFamily::Tape {
+        // Tubes take full cuts only: the cutter must sever the sleeve.
+        match opts.cut {
+            CutMode::FullCut => {}
+            CutMode::HalfCut => {
+                return Err(Error::InvalidJob(format!(
+                    "Cannot half cut {family}: full cut only"
+                )));
+            }
+            CutMode::None => {
+                return Err(Error::InvalidJob(format!(
+                    "Missing cuts on {family}: full cut only"
+                )));
+            }
+        }
+        if opts.high_res {
+            // p. 18 lists only 180 x 180 dpi limits for tubes.
+            return Err(Error::InvalidJob(format!(
+                "Unsupported high resolution on {family}"
+            )));
+        }
     }
     let media_type = match &opts.media {
         None => None,
-        // Tubes use other pin tables (pp. 15, 21), which the profile lacks.
-        Some(m @ (MediaKind::HeatShrink | MediaKind::HeatShrink3To1)) => {
-            return Err(Error::InvalidJob(format!("Unsupported media {m}")));
-        }
         Some(m) => {
             let code = media_type_code(m);
             if code.is_none() {
@@ -120,7 +161,9 @@ fn setup<'p>(
             profile.name
         )));
     }
-    let (dpi, margins, lengths) = if opts.high_res {
+    let (dpi, margins, lengths) = if family != TapeFamily::Tape {
+        (profile.dpi_x, MARGIN_NORMAL, LENGTH_HEAT_SHRINK)
+    } else if opts.high_res {
         let dpi = profile.high_res_dpi_x.ok_or_else(|| {
             Error::InvalidJob(format!("Unsupported high resolution on {}", profile.name))
         })?;
@@ -516,6 +559,82 @@ mod tests {
             err(&[Label::new(&long, 180)], JobOptions::new(9.0))
                 .contains("Invalid length of label 1: 1128.9 mm, maximum 999.9 mm")
         );
+    }
+
+    #[test]
+    fn heat_shrink_full_cut_only() {
+        let p = pt_p750w();
+        let mut b = Bitmap::new(128, 100);
+        b.set(50, 60, true);
+        let l = Label::new(&b, 180);
+        let tube = |width, media, cut| JobOptions {
+            cut,
+            media: Some(media),
+            ..JobOptions::new(width)
+        };
+        let err = |o: JobOptions| encode_job(&p, &[l], &o).unwrap_err().to_string();
+        assert_eq!(
+            err(tube(17.7, MediaKind::HeatShrink, CutMode::HalfCut)),
+            "[job error]: Cannot half cut heat-shrink tube 2:1: full cut only"
+        );
+        assert_eq!(
+            err(tube(17.7, MediaKind::HeatShrink, CutMode::None)),
+            "[job error]: Missing cuts on heat-shrink tube 2:1: full cut only"
+        );
+        assert_eq!(
+            err(JobOptions {
+                high_res: true,
+                ..tube(17.7, MediaKind::HeatShrink, CutMode::FullCut)
+            }),
+            "[job error]: Unsupported high resolution on heat-shrink tube 2:1"
+        );
+        assert_eq!(
+            err(tube(18.0, MediaKind::HeatShrink, CutMode::FullCut)),
+            "[job error]: Unknown heat-shrink tube 2:1 width 18 mm for Brother PT-P750W"
+        );
+        let long = Bitmap::new(128, 3600);
+        assert!(
+            encode_job(
+                &p,
+                &[Label::new(&long, 180)],
+                &tube(17.7, MediaKind::HeatShrink, CutMode::FullCut)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid length of label 1")
+        );
+
+        // HS 3:1 9.0 mm: own pin range (42..86), media 17h, width unchecked.
+        let job = encode_job(
+            &p,
+            &[l],
+            &tube(9.0, MediaKind::HeatShrink3To1, CutMode::FullCut),
+        )
+        .unwrap();
+        let t = texts(&job.bytes);
+        let info = t.iter().find(|t| t.contains("ESC i z")).unwrap();
+        assert!(
+            info.contains("valid 82h") && info.contains("media type 17h"),
+            "{info}"
+        );
+        let mut edge = Bitmap::new(128, 100);
+        edge.set(50, 40, true);
+        assert!(
+            err_on(
+                &p,
+                &edge,
+                tube(9.0, MediaKind::HeatShrink3To1, CutMode::FullCut)
+            )
+            .contains("outside printable pins 42-85")
+        );
+        // The same dot fits 9 mm tape (pins 39..89).
+        assert!(encode_job(&p, &[Label::new(&edge, 180)], &JobOptions::new(9.0)).is_ok());
+    }
+
+    fn err_on(p: &DeviceProfile, b: &Bitmap, o: JobOptions) -> String {
+        encode_job(p, &[Label::new(b, 180)], &o)
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]

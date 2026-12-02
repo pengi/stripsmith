@@ -1,0 +1,216 @@
+//! Loaded cassette from a status block (pp. 27–30) in model terms.
+//!
+//! Over Wi-Fi the PT-P750W never answers `ESC i S`, but SNMP serves the
+//! same 32-byte block (plan.md "Cassette detection over SNMP"). Codes the
+//! model has no variant for map to `Other` with the manual's name, so no
+//! code is lost.
+
+use stripsmith_model::{Color, MediaKind, TapeFamily, TapeSpec};
+
+use super::media;
+use super::status::{MediaType, Status, TapeColour, TextColour};
+
+/// Maps a status media type (byte 11, p. 27) to a model media kind. `None`
+/// for no media and incompatible tape: neither holds a usable tape.
+pub fn media_kind(m: MediaType) -> Option<MediaKind> {
+    match m {
+        MediaType::NoMedia | MediaType::Incompatible => None,
+        MediaType::LaminatedTape => Some(MediaKind::Laminated),
+        MediaType::NonLaminatedTape => Some(MediaKind::NonLaminated),
+        MediaType::HeatShrink2to1 => Some(MediaKind::HeatShrink),
+        MediaType::HeatShrink3to1 => Some(MediaKind::HeatShrink3To1),
+        MediaType::Unknown(c) => Some(MediaKind::Other(format!("media type {c:02X}h"))),
+    }
+}
+
+fn other(name: &str) -> Color {
+    Color::Other(name.to_lowercase())
+}
+
+/// Maps a status tape colour (byte 24, pp. 29–30) to a model colour.
+///
+/// Colours use the names of the built-in tape list, so a detected tape
+/// matches its catalogue product: the (S) pastels appear there as plain
+/// "Berry Pink", "Light Gray" and "Lime Green". The (D) and (F) variants
+/// have no catalogue counterpart and stay distinct as `Other` with the
+/// manual's name. The tube and Flex. ID whites and yellow map to the plain
+/// colour: the media kind carries the difference.
+pub fn tape_color(c: TapeColour) -> Color {
+    match c {
+        TapeColour::White | TapeColour::WhiteHeatShrink | TapeColour::WhiteFlexId => Color::White,
+        TapeColour::Clear | TapeColour::ClearWhiteText => Color::Clear,
+        TapeColour::Red => Color::Red,
+        TapeColour::Blue => Color::Blue,
+        TapeColour::Yellow | TapeColour::YellowFlexId => Color::Yellow,
+        TapeColour::Green => Color::Green,
+        TapeColour::Black => Color::Black,
+        TapeColour::MatteWhite => Color::MatteWhite,
+        TapeColour::MatteClear => Color::MatteClear,
+        TapeColour::MatteSilver => Color::MatteSilver,
+        TapeColour::SatinGold => Color::SatinGold,
+        TapeColour::SatinSilver => Color::SatinSilver,
+        TapeColour::FluorescentOrange => Color::FluorescentOrange,
+        TapeColour::FluorescentYellow => Color::FluorescentYellow,
+        TapeColour::BerryPinkS => Color::from_name("berry pink"),
+        TapeColour::LightGrayS => Color::from_name("light gray"),
+        TapeColour::LimeGreenS => Color::LimeGreen,
+        TapeColour::Unknown(code) => Color::Other(format!("tape colour {code:02X}h")),
+        named => other(named.name()),
+    }
+}
+
+/// Maps a status text colour (byte 25, p. 30) to a model colour.
+pub fn text_color(c: TextColour) -> Color {
+    match c {
+        TextColour::White => Color::White,
+        TextColour::Red => Color::Red,
+        TextColour::Blue => Color::Blue,
+        TextColour::Black => Color::Black,
+        TextColour::Gold => Color::Gold,
+        TextColour::Unknown(code) => Color::Other(format!("text colour {code:02X}h")),
+        named => other(named.name()),
+    }
+}
+
+/// Returns the nominal width of the loaded tape, or `None` when the code
+/// matches no width of the family.
+///
+/// Flat tape: the code is the width in mm, 3.5 mm tape reports 4 (p. 27).
+/// Tubes: the manual lists no codes; see [`media::tube_by_status_width`].
+/// `hint_mm` is the exact width from IPP `media-ready`, if known.
+pub fn width_mm(family: TapeFamily, width_code: u8, hint_mm: Option<f64>) -> Option<f64> {
+    if width_code == 0 {
+        return None;
+    }
+    match family {
+        TapeFamily::Tape => Some(
+            media::tze_by_status_width(width_code).map_or(f64::from(width_code), |t| t.width_mm()),
+        ),
+        tube => media::tube_by_status_width(tube, width_code, hint_mm).map(|t| t.width_mm()),
+    }
+}
+
+/// Returns the tape a status block describes. `None` without media, with
+/// incompatible tape, with the "No media" error bit, or with an unknown
+/// width.
+pub fn loaded_tape(status: &Status, hint_mm: Option<f64>) -> Option<TapeSpec> {
+    // Error information 1, bit 0: no media (p. 26).
+    if status.error1 & 0x01 != 0 {
+        return None;
+    }
+    let mut media = media_kind(status.media_type)?;
+    // Flex. ID cassettes report a media type the manual does not name for
+    // them; their own tape colour codes (90h, 91h) identify them.
+    if matches!(
+        status.tape_colour,
+        TapeColour::WhiteFlexId | TapeColour::YellowFlexId
+    ) && media.family() == TapeFamily::Tape
+    {
+        media = MediaKind::FlexibleId;
+    }
+    let width_mm = width_mm(media.family(), status.media_width_mm, hint_mm)?;
+    Some(TapeSpec {
+        width_mm,
+        media,
+        tape_color: tape_color(status.tape_colour),
+        text_color: text_color(status.text_colour),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brother::status::STATUS_LEN;
+
+    /// Status blocks read over SNMP (plan.md "Cassette detection over SNMP").
+    const TZE_241: [u8; STATUS_LEN] = [
+        0x80, 0x20, 0x42, 0x30, 0x68, 0x30, 0x04, 0x00, 0x00, 0x00, 0x12, 0x01, 0x00, 0x00, 0x00,
+        0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+
+    #[test]
+    fn every_colour_code_maps() {
+        for code in 0..=255u8 {
+            let t = tape_color(TapeColour::from_code(code));
+            let x = text_color(TextColour::from_code(code));
+            for c in [t, x] {
+                if let Color::Other(name) = c {
+                    assert!(!name.is_empty(), "{code:02X}h");
+                }
+            }
+        }
+        assert_eq!(tape_color(TapeColour::from_code(0x70)), Color::White);
+        assert_eq!(
+            tape_color(TapeColour::from_code(0x30)),
+            Color::Other("blue (d)".into())
+        );
+        assert_eq!(
+            tape_color(TapeColour::from_code(0x77)),
+            Color::Other("tape colour 77h".into())
+        );
+        assert_eq!(text_color(TextColour::from_code(0x0A)), Color::Gold);
+        assert_eq!(
+            text_color(TextColour::from_code(0xF1)),
+            Color::Other("stencil".into())
+        );
+    }
+
+    #[test]
+    fn media_codes() {
+        assert_eq!(media_kind(MediaType::from_code(0x00)), None);
+        assert_eq!(media_kind(MediaType::from_code(0xFF)), None);
+        assert_eq!(
+            media_kind(MediaType::from_code(0x11)),
+            Some(MediaKind::HeatShrink)
+        );
+        assert_eq!(
+            media_kind(MediaType::from_code(0x17)),
+            Some(MediaKind::HeatShrink3To1)
+        );
+        assert_eq!(
+            media_kind(MediaType::from_code(0x05)),
+            Some(MediaKind::Other("media type 05h".into()))
+        );
+    }
+
+    #[test]
+    fn widths() {
+        assert_eq!(width_mm(TapeFamily::Tape, 4, None), Some(3.5));
+        assert_eq!(width_mm(TapeFamily::Tape, 36, None), Some(36.0));
+        assert_eq!(width_mm(TapeFamily::Tape, 0, Some(9.0)), None);
+        assert_eq!(width_mm(TapeFamily::HeatShrink2To1, 18, None), Some(17.7));
+        assert_eq!(
+            width_mm(TapeFamily::HeatShrink2To1, 18, Some(17.7)),
+            Some(17.7)
+        );
+        assert_eq!(width_mm(TapeFamily::HeatShrink3To1, 9, None), Some(9.0));
+    }
+
+    #[test]
+    fn flex_id_colour_sets_media() {
+        let mut b = TZE_241;
+        b[24] = 0x91;
+        let t = loaded_tape(&Status::decode(&b).unwrap(), None).unwrap();
+        assert_eq!(
+            (t.media, t.tape_color),
+            (MediaKind::FlexibleId, Color::Yellow)
+        );
+        assert_eq!(
+            tape_color(TapeColour::from_code(0x50)),
+            Color::Other("berry pink".into())
+        );
+        assert_eq!(tape_color(TapeColour::from_code(0x52)), Color::LimeGreen);
+    }
+
+    #[test]
+    fn no_media_bit_hides_tape() {
+        let mut b = TZE_241;
+        assert!(loaded_tape(&Status::decode(&b).unwrap(), None).is_some());
+        b[8] = 0x01;
+        assert!(loaded_tape(&Status::decode(&b).unwrap(), None).is_none());
+        let mut b = TZE_241;
+        b[11] = 0x00;
+        assert!(loaded_tape(&Status::decode(&b).unwrap(), None).is_none());
+    }
+}

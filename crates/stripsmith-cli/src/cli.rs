@@ -52,6 +52,9 @@ pub enum Cmd {
     /// Shows or sets the confirmed loaded tape.
     #[command(subcommand)]
     Tape(TapeCmd),
+    /// Lists tape products of the catalogue.
+    #[command(subcommand)]
+    Tapes(TapesCmd),
     /// Starts a print session.
     Start,
     /// Prints labels in the active session.
@@ -98,6 +101,10 @@ pub enum TapeCmd {
     Show,
     /// Stores the loaded tape. Width comes from the printer probe unless given.
     Set {
+        /// Takes width, media and colours from a catalogue product (e.g.
+        /// `TZe-241`); see `stripsmith tapes list`.
+        #[arg(long, value_name = "CODE", conflicts_with = "from_template")]
+        product: Option<String>,
         #[arg(long, value_name = "MM")]
         width: Option<f64>,
         /// Media (default `laminated`).
@@ -112,6 +119,17 @@ pub enum TapeCmd {
         /// Takes media and colours from the target tape of this template.
         #[arg(long, value_name = "TEMPLATE")]
         from_template: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TapesCmd {
+    /// Lists built-in products and the entries of `tapes.toml`.
+    List {
+        /// Shows only products whose code or description contains TEXT,
+        /// ignoring case.
+        #[arg(long, value_name = "TEXT")]
+        search: Option<String>,
     },
 }
 

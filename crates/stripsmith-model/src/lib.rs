@@ -12,6 +12,7 @@ pub mod command;
 pub mod document;
 pub mod element;
 pub mod error;
+pub mod product;
 pub mod profile;
 pub mod tape;
 pub mod template;
@@ -29,11 +30,14 @@ pub use element::{
     TextProps,
 };
 pub use error::ModelError;
-pub use profile::{
-    DeviceProfile, PT_P750W_ID, TapeWidth, device_profile, device_profiles, dots_to_mm, mm_to_dots,
-    pt_p750w,
+pub use product::{
+    ProductCatalogue, ProductVariant, TapeProduct, builtin_products, parse_products_csv,
 };
-pub use tape::{Color, MediaKind, Requirements, TapeMismatch, TapeSpec, widths_match};
+pub use profile::{
+    DeviceProfile, PT_P750W_ID, TapeWidth, TubeWidth, device_profile, device_profiles, dots_to_mm,
+    mm_to_dots, pt_p750w,
+};
+pub use tape::{Color, MediaKind, Requirements, TapeFamily, TapeMismatch, TapeSpec, widths_match};
 pub use template::{Field, LabelLength, Margins, Template, is_valid_field_name};
 pub use validate::{Issue, IssueCode, Severity, has_errors, validate};
 

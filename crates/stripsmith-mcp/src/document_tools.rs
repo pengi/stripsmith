@@ -92,6 +92,13 @@ pub struct FontsParams {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct TapeProductsParams {
+    /// Keeps products whose code or description contains this text,
+    /// ignoring case (e.g. `tze-2`, `heat-shrink`, `yellow`).
+    search: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct PreviewParams {
     /// Document id.
     doc: String,
@@ -375,6 +382,16 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
                     })
                 })
                 .collect::<Vec<_>>())
+        })())
+    }
+
+    #[tool(
+        description = "Lists tape products by order code (built-in P-touch tape list plus the user's tapes.toml): code, family, width_mm, media, tape_color, text_color, variant (strong_adhesive, security), length_m. Search matches code, width, media and colours. Use a product's values as a template's target tape. Does not contact the printer.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    fn list_tape_products(&self, Parameters(p): Parameters<TapeProductsParams>) -> CallToolResult {
+        reply((|| -> Res<_> {
+            Ok(stripsmith_app::list_tapes(p.search.as_deref())?)
         })())
     }
 

@@ -1,0 +1,385 @@
+//! Tape products by order code (e.g. `TZe-241`): a built-in list of
+//! P-touch tapes (`data/tapes.csv`) plus user entries. Whether a device
+//! prints a product follows from its profile (supported family and width),
+//! not from the list.
+
+use std::fmt;
+use std::sync::LazyLock;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::tape::{Color, MediaKind, TapeFamily, TapeSpec, widths_match};
+
+/// Built-in tape list.
+const TAPES_CSV: &str = include_str!("../data/tapes.csv");
+
+/// Parsed [`TAPES_CSV`]; device profiles read it for their catalogue.
+static BUILTIN: LazyLock<Vec<TapeProduct>> = LazyLock::new(|| {
+    // A test parses the same data, so this never fails at run time.
+    parse_products_csv(TAPES_CSV).expect("built-in tape list parses")
+});
+
+/// Product line within a media kind that the printer cannot tell apart:
+/// the status block reports these as laminated tape (manual p. 27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductVariant {
+    /// Laminated tape with strong adhesive (TZe-S).
+    StrongAdhesive,
+    /// Laminated security tape (TZe-SE).
+    Security,
+}
+
+impl fmt::Display for ProductVariant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ProductVariant::StrongAdhesive => "strong adhesive",
+            ProductVariant::Security => "security",
+        })
+    }
+}
+
+/// One cassette product: order code and the tape it holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TapeProduct {
+    /// Order code as printed on the cassette, e.g. `TZe-241`.
+    pub code: String,
+    /// Geometry family; follows from `media`.
+    pub family: TapeFamily,
+    /// Nominal width in mm.
+    pub width_mm: f64,
+    pub media: MediaKind,
+    pub tape_color: Color,
+    pub text_color: Color,
+    /// Product line within the media kind, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<ProductVariant>,
+    /// Tape length of the cassette in m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_m: Option<f64>,
+}
+
+impl TapeProduct {
+    /// Returns a product without variant and length; the family follows
+    /// from `media`.
+    pub fn new(
+        code: &str,
+        width_mm: f64,
+        media: MediaKind,
+        tape_color: Color,
+        text_color: Color,
+    ) -> Self {
+        Self {
+            code: code.to_owned(),
+            family: media.family(),
+            width_mm,
+            media,
+            tape_color,
+            text_color,
+            variant: None,
+            length_m: None,
+        }
+    }
+
+    /// Returns the tape the product holds.
+    pub fn spec(&self) -> TapeSpec {
+        TapeSpec {
+            width_mm: self.width_mm,
+            media: self.media.clone(),
+            tape_color: self.tape_color.clone(),
+            text_color: self.text_color.clone(),
+        }
+    }
+
+    /// Returns whether the product holds `tape`: same width, media and
+    /// colours. The variant is not part of a tape spec.
+    pub fn matches(&self, tape: &TapeSpec) -> bool {
+        widths_match(self.width_mm, tape.width_mm)
+            && self.media == tape.media
+            && self.tape_color == tape.tape_color
+            && self.text_color == tape.text_color
+    }
+
+    /// Returns whether the code or the description contains `text`,
+    /// ignoring case.
+    pub fn contains(&self, text: &str) -> bool {
+        let needle = text.to_lowercase();
+        self.code.to_lowercase().contains(&needle)
+            || self.to_string().to_lowercase().contains(&needle)
+    }
+}
+
+impl fmt::Display for TapeProduct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.spec())?;
+        if let Some(v) = self.variant {
+            write!(f, ", {v}")?;
+        }
+        if let Some(m) = self.length_m {
+            write!(f, ", {m} m")?;
+        }
+        Ok(())
+    }
+}
+
+/// Maps a `type` of the tape list to media kind and variant.
+fn media_of_type(kind: &str) -> Option<(MediaKind, Option<ProductVariant>)> {
+    Some(match kind {
+        "Laminated" => (MediaKind::Laminated, None),
+        // Laminated TZe tapes: the status block reports laminated (01h).
+        "Strong Adhesive" => (MediaKind::Laminated, Some(ProductVariant::StrongAdhesive)),
+        "Security" => (MediaKind::Laminated, Some(ProductVariant::Security)),
+        "Flexible ID" => (MediaKind::FlexibleId, None),
+        "Non-laminated" => (MediaKind::NonLaminated, None),
+        "Fabric" => (MediaKind::Fabric, None),
+        // Satin ribbon (TZe-R): not laminated, no half cut.
+        "Ribbon" => (MediaKind::Satin, None),
+        // The list holds HS 2:1 tubes only (HSe-2x1).
+        "Heat Shrink Tube" => (MediaKind::HeatShrink, None),
+        _ => return None,
+    })
+}
+
+/// Parses a tape list: `#` comment lines, a header line, then
+/// `code,width_mm,text_color,tape_color,type,length_m` rows.
+pub fn parse_products_csv(text: &str) -> Result<Vec<TapeProduct>, String> {
+    const HEADER: &str = "code,width_mm,text_color,tape_color,type,length_m";
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim()))
+        .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
+    match lines.next() {
+        Some((_, h)) if h == HEADER => {}
+        _ => return Err(format!("Missing header `{HEADER}`")),
+    }
+    let mut out = Vec::new();
+    for (n, line) in lines {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        let [code, width, text, tape, kind, length] = f[..] else {
+            return Err(format!(
+                "Invalid line {n}: expected 6 fields, got {}",
+                f.len()
+            ));
+        };
+        let number = |what: &str, v: &str| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| format!("Invalid {what} `{v}` on line {n}"))
+        };
+        let (media, variant) =
+            media_of_type(kind).ok_or_else(|| format!("Unknown type `{kind}` on line {n}"))?;
+        if code.is_empty() {
+            return Err(format!("Missing code on line {n}"));
+        }
+        let mut p = TapeProduct::new(
+            code,
+            number("width", width)?,
+            media,
+            Color::from_name(tape),
+            Color::from_name(text),
+        );
+        p.variant = variant;
+        p.length_m = Some(number("length", length)?);
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// Returns the built-in products (`data/tapes.csv`).
+pub fn builtin_products() -> Vec<TapeProduct> {
+    BUILTIN.clone()
+}
+
+/// Product list with lookups by code and by tape.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ProductCatalogue {
+    pub products: Vec<TapeProduct>,
+}
+
+impl ProductCatalogue {
+    /// Returns the catalogue of built-in products.
+    pub fn builtin() -> Self {
+        Self {
+            products: builtin_products(),
+        }
+    }
+
+    /// Adds `extra` products. An entry whose code equals an existing one,
+    /// ignoring case, replaces it in place.
+    pub fn merge(&mut self, extra: impl IntoIterator<Item = TapeProduct>) {
+        for p in extra {
+            match self
+                .products
+                .iter_mut()
+                .find(|q| q.code.eq_ignore_ascii_case(&p.code))
+            {
+                Some(slot) => *slot = p,
+                None => self.products.push(p),
+            }
+        }
+    }
+
+    /// Returns the product with `code`, ignoring case.
+    pub fn find(&self, code: &str) -> Option<&TapeProduct> {
+        self.products
+            .iter()
+            .find(|p| p.code.eq_ignore_ascii_case(code.trim()))
+    }
+
+    /// Returns the products that hold `tape`.
+    pub fn matching<'a>(&'a self, tape: &'a TapeSpec) -> impl Iterator<Item = &'a TapeProduct> {
+        self.products.iter().filter(move |p| p.matches(tape))
+    }
+
+    /// Returns the products whose code or description contains `text`,
+    /// ignoring case.
+    pub fn search<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a TapeProduct> {
+        self.products.iter().filter(move |p| p.contains(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::pt_p750w;
+
+    #[test]
+    fn builtins_parse_and_fit_the_p750w() {
+        let p = pt_p750w();
+        let all = parse_products_csv(TAPES_CSV).unwrap();
+        assert_eq!(all.len(), 116);
+        let mut codes = std::collections::HashSet::new();
+        for product in &all {
+            assert!(p.supports_tape(&product.spec()), "{product}");
+            assert_eq!(product.family, product.media.family());
+            assert!(codes.insert(product.code.to_lowercase()), "{product}");
+        }
+        // The profile's catalogue holds each distinct supported tape once.
+        assert!(p.catalogue.iter().all(|t| p.supports_tape(t)));
+        assert!(all.iter().all(|x| p.catalogue.contains(&x.spec())));
+    }
+
+    /// The user's cassettes (plan.md "Tape catalogue and heat-shrink
+    /// support") resolve to the specs on their labels.
+    #[test]
+    fn user_cassettes_resolve() {
+        let c = ProductCatalogue::builtin();
+        let tube = |w| TapeSpec {
+            width_mm: w,
+            media: MediaKind::HeatShrink,
+            tape_color: Color::White,
+            text_color: Color::Black,
+        };
+        for (code, spec) in [
+            (
+                "TZe-221",
+                TapeSpec::laminated(9.0, Color::White, Color::Black),
+            ),
+            (
+                "TZe-621",
+                TapeSpec::laminated(9.0, Color::Yellow, Color::Black),
+            ),
+            (
+                "TZe-241",
+                TapeSpec::laminated(18.0, Color::White, Color::Black),
+            ),
+            (
+                "TZe-251",
+                TapeSpec::laminated(24.0, Color::White, Color::Black),
+            ),
+            ("HSe-231", tube(11.7)),
+            ("HSe-241", tube(17.7)),
+        ] {
+            let p = c.find(code).unwrap_or_else(|| panic!("{code}"));
+            assert_eq!(p.spec(), spec, "{code}");
+            assert_eq!(p.variant, None, "{code}");
+        }
+    }
+
+    #[test]
+    fn types_and_colours() {
+        let c = ProductCatalogue::builtin();
+        let s = c.find("TZe-SE4").unwrap();
+        assert_eq!(
+            (&s.media, s.variant),
+            (&MediaKind::Laminated, Some(ProductVariant::Security))
+        );
+        assert_eq!(c.find("TZe-R231").unwrap().media, MediaKind::Satin);
+        assert_eq!(c.find("TZe-FA3").unwrap().media, MediaKind::Fabric);
+        assert_eq!(c.find("TZe-N231").unwrap().media, MediaKind::NonLaminated);
+        assert_eq!(c.find("HSe-251").unwrap().length_m, Some(1.5));
+        assert_eq!(
+            c.find("TZe-RN34").unwrap().tape_color,
+            Color::Other("navy blue".into())
+        );
+        assert_eq!(c.find("TZe-MQG35").unwrap().tape_color, Color::LimeGreen);
+        assert!(c.products.iter().any(|p| p.media == MediaKind::FlexibleId));
+        assert!(
+            c.products
+                .iter()
+                .any(|p| p.variant == Some(ProductVariant::StrongAdhesive))
+        );
+    }
+
+    #[test]
+    fn rejects_bad_lists() {
+        let h = "code,width_mm,text_color,tape_color,type,length_m\n";
+        assert!(
+            parse_products_csv("x\n")
+                .unwrap_err()
+                .starts_with("Missing header")
+        );
+        assert_eq!(
+            parse_products_csv(&format!("{h}A,9,Black,White,Paper,8")).unwrap_err(),
+            "Unknown type `Paper` on line 2"
+        );
+        assert_eq!(
+            parse_products_csv(&format!("{h}A,x,Black,White,Laminated,8")).unwrap_err(),
+            "Invalid width `x` on line 2"
+        );
+        assert!(
+            parse_products_csv(&format!("{h}A,9,Black"))
+                .unwrap_err()
+                .contains("expected 6 fields")
+        );
+    }
+
+    #[test]
+    fn lookups() {
+        let mut c = ProductCatalogue::builtin();
+        let n = c.products.len();
+        assert_eq!(c.find("tze-621").unwrap().tape_color, Color::Yellow);
+        assert_eq!(c.find(" HSE-241 ").unwrap().width_mm, 17.7);
+        assert!(c.find("TZe-999").is_none());
+        let yellow = TapeSpec::laminated(9.0, Color::Yellow, Color::Black);
+        let codes: Vec<_> = c.matching(&yellow).map(|p| p.code.as_str()).collect();
+        assert!(codes.contains(&"TZe-621"), "{codes:?}");
+        assert!(codes.iter().all(|c| c.starts_with("TZe-")));
+        assert_eq!(c.search("heat-shrink").count(), 5);
+        assert_eq!(c.search("hse-2").count(), 5);
+
+        c.merge([
+            TapeProduct::new(
+                "tze-621",
+                9.0,
+                MediaKind::Laminated,
+                Color::Red,
+                Color::Black,
+            ),
+            TapeProduct::new(
+                "X-1",
+                12.0,
+                MediaKind::Laminated,
+                Color::Clear,
+                Color::Black,
+            ),
+        ]);
+        assert_eq!(c.products.len(), n + 1);
+        assert_eq!(c.find("TZe-621").unwrap().tape_color, Color::Red);
+        assert!(c.matching(&yellow).all(|p| p.code != "tze-621"));
+    }
+}

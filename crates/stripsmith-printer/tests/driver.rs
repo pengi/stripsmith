@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use stripsmith_model::{Bitmap, pt_p750w};
+use stripsmith_model::{Bitmap, Color, MediaKind, pt_p750w};
 use stripsmith_printer::{
     BrotherPt, Completion, CompletionPolicy, Error, FakeProbe, JobOptions, Label, MemoryTransport,
     Printer, PrinterState, ProbeResult, ProbeSource, TcpConnector, TcpOptions,
@@ -15,6 +15,8 @@ fn status(state: PrinterState, width: Option<f64>, reasons: &[&str]) -> ProbeRes
         loaded_width_mm: width,
         media_name: width.map(|w| format!("roll_current_{w}x0mm")),
         source: ProbeSource::Ipp,
+        cassette: None,
+        loaded_tape: None,
     }
 }
 
@@ -75,6 +77,29 @@ fn width_mismatch_refuses_without_sending() {
     ));
     assert_eq!(mem.connections(), 0);
     assert!(mem.sent().is_empty());
+}
+
+#[test]
+fn family_mismatch_refuses_without_sending() {
+    // HS 3:1 9.0 mm loaded; a 9 mm flat tape job has the same width but
+    // another pin range.
+    let mut st = idle(9.0);
+    st.loaded_tape = Some(stripsmith_model::TapeSpec {
+        width_mm: 9.0,
+        media: MediaKind::HeatShrink3To1,
+        tape_color: Color::White,
+        text_color: Color::Black,
+    });
+    let (mut p, mem) = printer(vec![Ok(st)]);
+    let b = label_9mm();
+    let e = p
+        .print(&[Label::new(&b, 180)], &JobOptions::new(9.0))
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "[tape mismatch]: Expected flat tape, loaded heat-shrink tube 3:1"
+    );
+    assert_eq!(mem.connections(), 0);
 }
 
 #[test]

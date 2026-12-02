@@ -34,11 +34,18 @@ Editing: `apply_commands {doc, commands}` (one undo step, all or nothing),
 Assets and fonts: `add_asset {doc, bundle_path, file}`, `list_fonts {search?}`,
 `embed_fonts {doc}`.
 
+Tapes: `list_tape_products {search?}` lists cassettes by order code
+(built-in P-touch tape list plus `tapes.toml` in the configuration
+directory); read-only, no printer contact.
+
 Output: `render_preview {doc, data?, scale?, overlays?}` returns a PNG image
 and a text block with `length_mm` and issues; `validate {doc, data?, tape?}`.
 
 Printer tools (only with `--allow-print`; annotated destructive and
-open-world): `printer_status`, `set_loaded_tape`, `start_session`,
+open-world): `printer_status` (state, reasons and the tape detected from
+the printer's status block), `set_loaded_tape {product?, width_mm?, media?,
+tape_color?, text_color?}` (fallback when no status block is served),
+`start_session`,
 `print_labels {doc, rows?, printer?, full_cut?}`, `finish_session
 {printer?, defer?}`, `print_auto {doc, rows?, printer?}`.
 

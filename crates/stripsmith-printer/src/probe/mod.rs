@@ -2,9 +2,11 @@
 //! as fallback.
 //!
 //! The raw print port never answers on the PT-P750W (no `ESC i S` reply,
-//! no status during printing; plan, "Tape detection"), so status, errors
-//! and the loaded tape width come from these side channels. Neither reports
-//! tape colour or media kind.
+//! no status during printing; plan, "Tape detection"), so state, reasons
+//! and the loaded tape width come from these side channels. Media kind and
+//! colours come from the raster status block that SNMP serves under a
+//! Brother OID (plan, "Cassette detection over SNMP"); IPP stays the source
+//! of state, reasons and job completion.
 
 pub mod ipp;
 pub mod snmp;
@@ -12,6 +14,9 @@ pub mod snmp;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use stripsmith_model::TapeSpec;
+
+use crate::brother::{cassette, status::Status};
 use crate::error::{Error, Result};
 
 /// Overall printer state, as IPP `printer-state` (RFC 8011 section 5.4.11).
@@ -42,6 +47,12 @@ pub struct ProbeResult {
     /// Printer's name for the loaded media, e.g. `roll_current_9x0mm`.
     pub media_name: Option<String>,
     pub source: ProbeSource,
+    /// Raster status block (manual pp. 23–30) read over SNMP, when the
+    /// printer served one. Kept for display while the printer is stopped.
+    pub cassette: Option<Status>,
+    /// Tape the status block describes: width, media and colours. Cleared
+    /// with `loaded_width_mm` while the printer is stopped or blocked.
+    pub loaded_tape: Option<TapeSpec>,
 }
 
 impl ProbeResult {
@@ -53,18 +64,40 @@ impl ProbeResult {
             loaded_width_mm: None,
             media_name: None,
             source,
+            cassette: None,
+            loaded_tape: None,
         }
     }
 
-    /// Clears `loaded_width_mm` when the printer is stopped or reports a
-    /// blocking reason. With the cover open the PT-P750W reports a bogus
-    /// `media-ready` of 24 mm over IPP although 9 mm tape is loaded; SNMP
-    /// reports no tape. `media_name` stays for display.
+    /// Clears `loaded_width_mm` and `loaded_tape` when the printer is
+    /// stopped or reports a blocking reason. With the cover open the
+    /// PT-P750W reports a bogus `media-ready` of 24 mm over IPP although
+    /// 9 mm tape is loaded; SNMP reports no tape. `media_name` and
+    /// `cassette` stay for display.
     pub(crate) fn without_width_if_blocked(mut self) -> Self {
         if self.state == PrinterState::Stopped || !self.blocking_reasons().is_empty() {
             self.loaded_width_mm = None;
+            self.loaded_tape = None;
         }
         self
+    }
+
+    /// Adds a status block and the tape it describes. The width from IPP
+    /// (exact for tubes, e.g. `roll_current_17.7x0mm`) resolves the tube
+    /// size; the status block alone gives a whole-mm code (18 for HS
+    /// 17.7 mm), and SNMP's media name rounds the same way (`18mm(0.70")`).
+    /// The detected tape's width replaces `loaded_width_mm`, so width
+    /// checks and tape checks agree.
+    pub fn with_cassette(mut self, status: Option<Status>) -> Self {
+        let hint = self
+            .loaded_width_mm
+            .or_else(|| self.media_name.as_deref().and_then(width_from_media_name));
+        self.loaded_tape = status.as_ref().and_then(|s| cassette::loaded_tape(s, hint));
+        if let Some(t) = &self.loaded_tape {
+            self.loaded_width_mm = Some(t.width_mm);
+        }
+        self.cassette = status;
+        self.without_width_if_blocked()
     }
 
     /// Returns the reasons that prevent printing.
@@ -125,13 +158,24 @@ pub trait Probe {
 /// Default timeout of each probe request.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Timeout of each attempt of the status block GET after a successful IPP
+/// probe. The block is an extra; a printer without SNMP costs this twice
+/// once, then the probe stops asking.
+pub const CASSETTE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Probe over the network: IPP on port 631, then SNMP v2c on port 161.
+/// Every probe also reads the raster status block over SNMP for the loaded
+/// cassette.
 #[derive(Debug, Clone)]
 pub struct NetworkProbe {
     pub ipp: ipp::IppClient,
     pub host: String,
     pub community: String,
     pub timeout: Duration,
+    /// Reads the status block after IPP answered.
+    pub read_cassette: bool,
+    /// Set after the status block GET got no reply; later probes skip it.
+    snmp_silent: bool,
 }
 
 impl NetworkProbe {
@@ -143,6 +187,25 @@ impl NetworkProbe {
             host: host.to_owned(),
             community: "public".to_owned(),
             timeout: PROBE_TIMEOUT,
+            read_cassette: true,
+            snmp_silent: false,
+        }
+    }
+
+    /// Reads the status block; `None` when SNMP gives none. A malformed
+    /// block is dropped: IPP state stays usable without it.
+    fn cassette(&mut self) -> Option<Status> {
+        if !self.read_cassette || self.snmp_silent {
+            return None;
+        }
+        let timeout = self.timeout.min(CASSETTE_TIMEOUT);
+        match snmp::read_status_block(&self.host, &self.community, timeout) {
+            Ok(block) => block,
+            Err(Error::Io { .. }) => {
+                self.snmp_silent = true;
+                None
+            }
+            Err(_) => None,
         }
     }
 }
@@ -150,7 +213,10 @@ impl NetworkProbe {
 impl Probe for NetworkProbe {
     fn probe(&mut self) -> Result<ProbeResult> {
         let ipp_err = match self.ipp.probe() {
-            Ok(r) => return Ok(r),
+            Ok(r) => {
+                let block = self.cassette();
+                return Ok(r.with_cassette(block));
+            }
             Err(e) => e,
         };
         // A printer that does not even accept the IPP connection is asleep

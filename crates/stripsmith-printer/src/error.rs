@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use stripsmith_model::TapeFamily;
+
 use crate::brother;
 
 /// Result type of the printer library.
@@ -43,6 +45,13 @@ pub enum Error {
 
     #[error("[tape mismatch]: Expected {} mm tape, loaded {} mm", Mm(*expected), Mm(*loaded))]
     TapeMismatch { expected: f64, loaded: f64 },
+
+    /// The loaded cassette is of another media family than the job.
+    #[error("[tape mismatch]: Expected {expected}, loaded {loaded}")]
+    FamilyMismatch {
+        expected: TapeFamily,
+        loaded: TapeFamily,
+    },
 
     /// The printer reports a state that prevents printing; `reasons` holds
     /// the IPP `printer-state-reasons` keywords.

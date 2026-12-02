@@ -5,6 +5,7 @@
 //! printed page numbers of that manual.
 
 pub mod annotate;
+pub mod cassette;
 pub mod commands;
 pub mod error;
 pub mod job;

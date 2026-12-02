@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use stripsmith_model::{DeviceProfile, widths_match};
 
-use crate::brother::job::{EncodedJob, encode_finish, encode_job};
+use crate::brother::job::{EncodedJob, encode_finish, encode_job, job_family};
 use crate::error::{Error, Result, Secs, describe_reasons};
 use crate::job::{Completion, JobOptions, JobReport, Label};
 use crate::probe::{NetworkProbe, PrinterState, Probe, ProbeResult};
@@ -124,8 +124,10 @@ impl BrotherPt {
     }
 
     /// Refuses the job when the printer is stopped or holds another tape
-    /// width. Runs before the connection opens, so nothing is sent.
-    fn check_ready(&mut self, tape_width_mm: f64, warnings: &mut Vec<String>) -> Result<()> {
+    /// width or media family (tube versus flat tape: other pin ranges).
+    /// Runs before the connection opens, so nothing is sent.
+    fn check_ready(&mut self, opts: &JobOptions, warnings: &mut Vec<String>) -> Result<()> {
+        let tape_width_mm = opts.tape_width_mm;
         let Some(probe) = self.probe.as_mut() else {
             return Ok(());
         };
@@ -143,6 +145,12 @@ impl BrotherPt {
         let warn = status.warning_reasons();
         if !warn.is_empty() {
             warnings.push(format!("Printer reports {}", describe_reasons(&warn)));
+        }
+        if let Some(loaded) = &status.loaded_tape {
+            let (expected, loaded) = (job_family(opts), loaded.media.family());
+            if expected != loaded {
+                return Err(Error::FamilyMismatch { expected, loaded });
+            }
         }
         match status.loaded_width_mm {
             Some(loaded) if !widths_match(loaded, tape_width_mm) => Err(Error::TapeMismatch {
@@ -216,9 +224,9 @@ impl BrotherPt {
         Ok(Completion::Unconfirmed)
     }
 
-    fn run(&mut self, job: EncodedJob, tape_width_mm: f64) -> Result<JobReport> {
+    fn run(&mut self, job: EncodedJob, opts: &JobOptions) -> Result<JobReport> {
         let mut warnings = job.warnings;
-        self.check_ready(tape_width_mm, &mut warnings)?;
+        self.check_ready(opts, &mut warnings)?;
         let mut transport = self.connector.open()?;
         transport.send(&job.bytes)?;
         drop(transport);
@@ -248,11 +256,11 @@ impl Printer for BrotherPt {
     fn print(&mut self, labels: &[Label<'_>], opts: &JobOptions) -> Result<JobReport> {
         // Encoding first: invalid labels fail before the printer is touched.
         let job = encode_job(&self.profile, labels, opts)?;
-        self.run(job, opts.tape_width_mm)
+        self.run(job, opts)
     }
 
     fn finish(&mut self, opts: &JobOptions) -> Result<JobReport> {
         let job = encode_finish(&self.profile, opts)?;
-        self.run(job, opts.tape_width_mm)
+        self.run(job, opts)
     }
 }

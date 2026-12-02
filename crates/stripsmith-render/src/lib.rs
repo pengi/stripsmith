@@ -140,22 +140,21 @@ impl Renderer {
     ) -> Result<RenderedLabel, RenderError> {
         let bound = bind(template, data)?;
         let t = &bound.template;
-        let tape_width = profile
-            .tape_width(t.tape.width_mm)
-            .cloned()
-            .ok_or_else(|| RenderError::UnsupportedTapeWidth {
+        // Heat-shrink tubes and flat tape of the same nominal width differ in
+        // geometry (e.g. HS 3:1 9.0 mm vs TZe 9 mm), so look up by family.
+        let tape_width = profile.tape_for(&t.tape).cloned().ok_or_else(|| {
+            RenderError::UnsupportedTapeWidth {
                 width_mm: t.tape.width_mm,
                 device: profile.id.clone(),
-            })?;
+            }
+        })?;
         let length_mm = t.label_length_mm();
         if !(length_mm.is_finite() && length_mm > 0.0) {
             return Err(RenderError::InvalidLength { length_mm });
         }
-        if length_mm > profile.max_length_mm {
-            return Err(RenderError::LengthTooLong {
-                length_mm,
-                max_mm: profile.max_length_mm,
-            });
+        let max_mm = profile.max_length_for(&t.tape);
+        if length_mm > max_mm {
+            return Err(RenderError::LengthTooLong { length_mm, max_mm });
         }
         let length_dots = (profile.x_mm_to_dots(length_mm).round() as usize).max(1);
         let mut issues = Vec::new();

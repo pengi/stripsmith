@@ -49,6 +49,7 @@ impl Harness {
     }
 
     /// Calls a tool that must fail and returns its error text.
+    #[allow(dead_code)] // unused by some test crates
     pub async fn err(&self, name: &str, args: Value) -> String {
         let r = self.call(name, args).await;
         assert_eq!(r.is_error, Some(true), "{name} succeeded: {}", text(&r));
@@ -80,6 +81,7 @@ pub fn text(r: &CallToolResult) -> String {
 }
 
 /// Commands adding a text and a rect element.
+#[allow(dead_code)] // unused by some test crates
 pub fn text_and_rect() -> Value {
     json!([
         {"op": "add_field", "field": {"name": "x", "default": "Hi", "required": false}},

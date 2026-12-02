@@ -580,3 +580,54 @@ fn catalogue_covers_sample_tape() {
     let t = sample();
     assert!(p.catalogue_for_width(12.0).any(|c| *c == t.tape));
 }
+
+#[test]
+fn heat_shrink_templates() {
+    let p = pt_p750w();
+    let tube = TapeSpec {
+        width_mm: 17.7,
+        media: MediaKind::HeatShrink,
+        tape_color: Color::White,
+        text_color: Color::Black,
+    };
+    let mut t = sample();
+    t.elements.clear();
+    t.tape = tube.clone();
+    t.half_cut = true;
+    let issues = validate(&t, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::HalfCutUnsupported]);
+    assert_eq!(
+        issues[0].to_string(),
+        "[validation warning]: Cannot half cut heat-shrink 2:1 tube: full cut only, disable half cut"
+    );
+
+    t.half_cut = false;
+    assert!(validate(&t, &p, None).is_empty());
+    t.length = LabelLength::Fixed { mm: 600.0 };
+    assert_eq!(
+        codes(&validate(&t, &p, None)),
+        [IssueCode::LengthOutOfRange]
+    );
+
+    // 17.7 mm exists only as a tube.
+    let mut flat = t.clone();
+    flat.length = LabelLength::Fixed { mm: 30.0 };
+    flat.tape.media = MediaKind::Laminated;
+    let issues = validate(&flat, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::UnsupportedTapeWidth]);
+    assert_eq!(
+        issues[0].message,
+        "Unsupported tape width 17.7 mm for Brother PT-P750W"
+    );
+
+    // HS 3:1 9.0 mm and 9 mm tape differ in printable height.
+    let hs3 = TapeSpec {
+        width_mm: 9.0,
+        media: MediaKind::HeatShrink3To1,
+        ..tube.clone()
+    };
+    let flat9 = TapeSpec::laminated(9.0, Color::White, Color::Black);
+    assert!((p.printable_height_for(&hs3).unwrap() - 44.0 * 25.4 / 180.0).abs() < 1e-9);
+    assert!((p.printable_height_for(&flat9).unwrap() - 50.0 * 25.4 / 180.0).abs() < 1e-9);
+    assert!(p.catalogue_for_width(17.7).any(|c| *c == tube));
+}

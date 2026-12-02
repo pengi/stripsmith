@@ -25,6 +25,9 @@ pub struct PrinterParams {
 pub struct TapeParams {
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
+    /// Catalogue product code (see `list_tape_products`), e.g. `TZe-241`;
+    /// supplies width, media and colours not given here.
+    product: Option<String>,
     /// Width of the loaded tape in mm. Defaults to the width the printer
     /// reports.
     width_mm: Option<f64>,
@@ -93,7 +96,7 @@ fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
 #[tool_router(router = print_router, vis = "pub(crate)")]
 impl StripsmithServer {
     #[tool(
-        description = "Probes the printer and returns its state, reasons, detected tape width, the tape confirmed with set_loaded_tape, and the session state. Contacts the printer.",
+        description = "Probes the printer and returns its state, reasons, the detected tape (width, media and colours from the printer's status block, with matching product codes), the tape confirmed with set_loaded_tape, and the session state. Contacts the printer.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -108,6 +111,9 @@ impl StripsmithServer {
                     "state": state_name(s.state),
                     "reasons": s.reasons,
                     "loaded_width_mm": s.loaded_width_mm,
+                    "detected_tape": s.loaded_tape,
+                    "detected_products": report.products.iter().map(|p| &p.code).collect::<Vec<_>>(),
+                    "status_block": s.cassette.as_ref().map(|c| c.summary()),
                     "media_name": s.media_name,
                     "source": format!("{:?}", s.source).to_lowercase(),
                 }),
@@ -120,12 +126,13 @@ impl StripsmithServer {
                 "device": report.target.device,
                 "probe": probe,
                 "state": report.state,
+                "warnings": report.warnings,
             }))
         })())
     }
 
     #[tool(
-        description = "Confirms which tape is loaded (width, media, colours); the printer reports only the width. Print jobs are refused when the confirmed tape does not satisfy the template. Refuses a width that differs from the detected one.",
+        description = "Confirms which tape is loaded (width, media, colours, or a catalogue `product`). Needed only when the printer serves no status block (printer_status `detected_tape` null); a detected tape takes precedence. Print jobs are refused when the loaded tape does not satisfy the template. Refuses a width that differs from the detected one.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -140,6 +147,7 @@ impl StripsmithServer {
                 tape_color: p.tape_color,
                 text_color: p.text_color,
                 template_tape: None,
+                product: p.product,
             };
             Ok(tape_set(self.printer(&p.printer), req)?)
         })())

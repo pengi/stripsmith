@@ -48,6 +48,7 @@ with apply_commands (one undo step per call; get_schema `command` lists \
 every command); call render_preview to look at the result and fix issues; \
 save_template writes it. Elements are text, barcode, qr, image, rect and \
 line; text can use `{{ field }}` placeholders filled from `data`. \
+list_tape_products gives the tape of a cassette by order code (e.g. TZe-241). \
 Printer tools exist only when the server runs with --allow-print; they \
 consume tape, so confirm with the user before printing.";
 

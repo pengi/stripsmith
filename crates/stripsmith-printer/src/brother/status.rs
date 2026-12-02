@@ -259,6 +259,26 @@ impl Status {
         })
     }
 
+    /// Describes model, media, colours and errors in one line, e.g.
+    /// `PT-P750W (68h), width code 9, Laminated tape (01h), Yellow (06h) tape,
+    /// Black (08h) text, errors: none`.
+    pub fn summary(&self) -> String {
+        let errors = self.errors();
+        format!(
+            "{}, width code {}, {}, {} tape, {} text, errors: {}",
+            self.model,
+            self.media_width_mm,
+            self.media_type,
+            self.tape_colour,
+            self.text_colour,
+            if errors.is_empty() {
+                "none".to_owned()
+            } else {
+                errors.join(", ")
+            }
+        )
+    }
+
     /// Returns the names of all set error bits, including unlisted ones.
     pub fn errors(&self) -> Vec<String> {
         fn bits(byte: u8, table: &[(u8, &str)], label: &str, out: &mut Vec<String>) {

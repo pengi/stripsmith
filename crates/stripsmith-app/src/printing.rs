@@ -8,7 +8,8 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 use stripsmith_model::{
-    Color, MediaKind, Severity, TapeSpec, Template, has_errors, validate, widths_match,
+    Color, MediaKind, Severity, TapeFamily, TapeProduct, TapeSpec, Template, has_errors, validate,
+    widths_match,
 };
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{
@@ -21,6 +22,7 @@ use crate::data::Row;
 use crate::error::{AppError, Result};
 use crate::issue::{Issue, Note, Warning, row_tag};
 use crate::state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session, now_utc};
+use crate::tapes::tape_products;
 use crate::target::{Target, open, resolve};
 
 fn session_missing(name: &str) -> AppError {
@@ -39,6 +41,48 @@ pub fn describe_tape(t: &ConfirmedTape) -> String {
         t.tape_color,
         t.confirmed_at
     )
+}
+
+/// Returns the tape spec of a confirmed tape.
+pub fn confirmed_spec(t: &ConfirmedTape) -> TapeSpec {
+    TapeSpec {
+        width_mm: t.width_mm,
+        media: t.media.clone(),
+        tape_color: t.tape_color.clone(),
+        text_color: t.text_color.clone(),
+    }
+}
+
+/// Formats a tape spec as `12 mm laminated, black on white`.
+pub fn describe_spec(t: &TapeSpec) -> String {
+    format!(
+        "{} mm {}, {} on {}",
+        Mm(t.width_mm),
+        t.media,
+        t.text_color,
+        t.tape_color
+    )
+}
+
+/// Warns when the detected tape and the confirmed tape of the same width
+/// disagree; the detected one wins.
+fn conflict_warning(detected: &TapeSpec, state: &PrinterStateFile) -> Option<Warning> {
+    let confirmed = state.tape.as_ref()?;
+    let spec = confirmed_spec(confirmed);
+    let same = widths_match(spec.width_mm, detected.width_mm)
+        && spec.media == detected.media
+        && spec.tape_color == detected.tape_color
+        && spec.text_color == detected.text_color;
+    (!same).then(|| {
+        Warning::new(
+            "tape",
+            format!(
+                "Detected {} differs from confirmed {}: using detected tape",
+                describe_spec(detected),
+                describe_spec(&spec)
+            ),
+        )
+    })
 }
 
 // ---- probing -----------------------------------------------------------
@@ -99,11 +143,20 @@ fn detected_width(status: Option<&ProbeResult>, warnings: &mut Vec<Warning>) -> 
 /// cannot cut the last label once the tape is out.
 fn check_chain_swap(
     state: &mut PrinterStateFile,
-    detected: Option<f64>,
+    status: Option<&ProbeResult>,
     warnings: &mut Vec<Warning>,
 ) {
+    let detected = status.and_then(|s| s.loaded_width_mm);
+    // A tube and a flat tape of one width (9 mm) are a swap too.
+    let family_changed = match (
+        &state.chain_media,
+        status.and_then(|s| s.loaded_tape.as_ref()),
+    ) {
+        (Some(was), Some(now)) => was.family() != now.media.family(),
+        _ => false,
+    };
     if let (true, Some(was), Some(now)) = (state.chain_open, state.chain_tape_width_mm, detected)
-        && !widths_match(was, now)
+        && (!widths_match(was, now) || family_changed)
     {
         warnings.push(Warning::new(
             "tape",
@@ -114,6 +167,7 @@ fn check_chain_swap(
         ));
         state.chain_open = false;
         state.chain_tape_width_mm = None;
+        state.chain_media = None;
     }
 }
 
@@ -135,6 +189,10 @@ pub struct StatusReport {
     pub probe: std::result::Result<Option<ProbeResult>, PrinterError>,
     /// Confirmed tape, open chain and session from the state file.
     pub state: PrinterStateFile,
+    /// Catalogue products that hold the detected tape.
+    pub products: Vec<TapeProduct>,
+    /// Catalogue problems and detected/confirmed tape conflicts.
+    pub warnings: Vec<Warning>,
 }
 
 /// Probes the printer and reads its local state without taking the lock.
@@ -143,11 +201,36 @@ pub fn status(printer: Option<&str>) -> Result<StatusReport> {
     let state = PrinterStore::unlocked(&target.name).load()?;
     let mut driver = open(&target)?;
     let probe = driver.probe();
+    let mut warnings = Vec::new();
+    let mut products = Vec::new();
+    if let Ok(Some(tape)) = probe
+        .as_ref()
+        .map(|p| p.as_ref().and_then(|s| s.loaded_tape.as_ref()))
+    {
+        warnings.extend(conflict_warning(tape, &state));
+        match tape_products() {
+            Ok(c) => products = c.matching(tape).cloned().collect(),
+            Err(e) => warnings.push(Warning::new(
+                "tape",
+                format!("Cannot read tape catalogue: {}", strip_code(&e.to_string())),
+            )),
+        }
+    }
     Ok(StatusReport {
         target,
         probe,
         state,
+        products,
+        warnings,
     })
+}
+
+/// Removes a leading `[error code]: ` for nesting one message in another.
+fn strip_code(msg: &str) -> &str {
+    match msg.strip_prefix('[').and_then(|m| m.split_once("]: ")) {
+        Some((_, rest)) => rest,
+        None => msg,
+    }
 }
 
 /// Returns the lowercase name of a printer state, as shown to users.
@@ -166,8 +249,9 @@ pub fn tape_show(printer: Option<&str>) -> Result<Option<ConfirmedTape>> {
     Ok(PrinterStore::unlocked(&target.name).load()?.tape)
 }
 
-/// Loaded tape to confirm. Absent values come from `template_tape`, else
-/// the probe (width) and the defaults: laminated, black on white.
+/// Loaded tape to confirm. Absent values come from `product`, else
+/// `template_tape`, else the detected tape and width, else the defaults:
+/// laminated, black on white.
 #[derive(Debug, Clone, Default)]
 pub struct TapeSetRequest {
     pub width_mm: Option<f64>,
@@ -177,6 +261,9 @@ pub struct TapeSetRequest {
     /// Target tape of a template; supplies media and colours, and the width
     /// when the printer reports none.
     pub template_tape: Option<TapeSpec>,
+    /// Catalogue product code (e.g. `TZe-241`); supplies width, media and
+    /// colours.
+    pub product: Option<String>,
 }
 
 /// Result of [`tape_set`].
@@ -186,19 +273,30 @@ pub struct TapeSetOutcome {
     pub warnings: Vec<Warning>,
 }
 
+/// Returns the catalogue product with `code`, ignoring case.
+pub fn find_product(code: &str) -> Result<TapeProduct> {
+    tape_products()?.find(code).cloned().ok_or_else(|| {
+        AppError::usage(format!(
+            "Unknown tape product `{code}`: see `stripsmith tapes list`"
+        ))
+    })
+}
+
 /// Stores the loaded tape for the printer. Refuses a width that differs
 /// from the detected one.
 pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOutcome> {
+    let product = req.product.as_deref().map(find_product).transpose()?;
     let target = resolve(printer, None)?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
     let mut driver = open(&target)?;
     let mut warnings = Vec::new();
-    let detected = match probe_ready(&mut driver, &mut warnings) {
-        Ok(status) => status.and_then(|s| s.loaded_width_mm),
+    let requested_width = req.width_mm.or(product.as_ref().map(|p| p.width_mm));
+    let status = match probe_ready(&mut driver, &mut warnings) {
+        Ok(status) => status,
         // The width of a stopped printer is unknown; storing a fallback
         // would confirm a tape nobody read.
-        Err(AppError::Printer(PrinterError::Stopped { reasons })) if req.width_mm.is_none() => {
+        Err(AppError::Printer(PrinterError::Stopped { reasons })) if requested_width.is_none() => {
             return Err(AppError::TapeRead(format!(
                 "Cannot read tape width: printer stopped ({})",
                 describe_reasons(&reasons)
@@ -206,8 +304,15 @@ pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOut
         }
         Err(e) => return Err(e),
     };
-    let base = req.template_tape.as_ref();
-    let width_mm = match (req.width_mm, detected) {
+    let detected = status.as_ref().and_then(|s| s.loaded_width_mm);
+    let detected_tape = status.as_ref().and_then(|s| s.loaded_tape.clone());
+    let base = product
+        .as_ref()
+        .map(TapeProduct::spec)
+        .or_else(|| req.template_tape.clone())
+        .or_else(|| detected_tape.clone());
+    let base = base.as_ref();
+    let width_mm = match (requested_width, detected) {
         (Some(w), Some(d)) if !widths_match(w, d) => {
             return Err(AppError::Tape(format!(
                 "Expected {} mm tape, loaded {} mm",
@@ -226,7 +331,7 @@ pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOut
             }
         },
     };
-    if let (None, Some(t)) = (req.width_mm, base)
+    if let (None, Some(t)) = (requested_width, req.template_tape.as_ref())
         && !widths_match(t.width_mm, width_mm)
     {
         return Err(AppError::Tape(format!(
@@ -249,6 +354,9 @@ pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOut
         confirmed_at: now_utc(),
     };
     state.tape = Some(tape.clone());
+    if let Some(d) = &detected_tape {
+        warnings.extend(conflict_warning(d, &state));
+    }
     store.save(&state)?;
     Ok(TapeSetOutcome { tape, warnings })
 }
@@ -259,6 +367,8 @@ pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOut
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DetectedTape {
+    /// Width, media and colours read from the printer's status block.
+    Detected(TapeSpec),
     /// Detected width matches the confirmed tape.
     Confirmed(ConfirmedTape),
     /// Width detected, but media and colours not confirmed for it.
@@ -299,11 +409,18 @@ pub fn start(printer: Option<&str>) -> Result<StartOutcome> {
     let mut driver = open(&target)?;
     let status = probe_ready(&mut driver, &mut out.warnings)?;
     let detected = detected_width(status.as_ref(), &mut out.warnings);
-    check_chain_swap(&mut state, detected, &mut out.warnings);
-    out.detected = detected.map(|w| match confirmed_for(&state, w) {
-        Some(t) => DetectedTape::Confirmed(t.clone()),
-        None => DetectedTape::Unconfirmed { width_mm: w },
-    });
+    check_chain_swap(&mut state, status.as_ref(), &mut out.warnings);
+    let detected_tape = status.as_ref().and_then(|s| s.loaded_tape.clone());
+    if let Some(t) = &detected_tape {
+        out.warnings.extend(conflict_warning(t, &state));
+    }
+    out.detected = match detected_tape {
+        Some(t) => Some(DetectedTape::Detected(t)),
+        None => detected.map(|w| match confirmed_for(&state, w) {
+            Some(t) => DetectedTape::Confirmed(t.clone()),
+            None => DetectedTape::Unconfirmed { width_mm: w },
+        }),
+    };
     out.chain_open = state.chain_open;
     state.session = Some(Session {
         started_at: now_utc(),
@@ -351,15 +468,27 @@ pub fn finish(printer: Option<&str>, defer: bool) -> Result<FinishOutcome> {
     if state.chain_open && !defer {
         let mut driver = open(&target)?;
         let status = probe_ready(&mut driver, &mut warnings)?;
-        let detected = detected_width(status.as_ref(), &mut warnings);
-        check_chain_swap(&mut state, detected, &mut warnings);
+        detected_width(status.as_ref(), &mut warnings);
+        check_chain_swap(&mut state, status.as_ref(), &mut warnings);
         if let (true, Some(width)) = (state.chain_open, state.chain_tape_width_mm) {
             let mut opts = JobOptions::new(width);
-            opts.media = confirmed_for(&state, width).map(|t| t.media.clone());
+            // The media of the chained job selects the geometry (tube or
+            // flat tape) of the finish page.
+            opts.media = state
+                .chain_media
+                .clone()
+                .or_else(|| {
+                    status
+                        .as_ref()
+                        .and_then(|s| s.loaded_tape.as_ref())
+                        .map(|t| t.media.clone())
+                })
+                .or_else(|| confirmed_for(&state, width).map(|t| t.media.clone()));
             let report = driver.finish(&opts)?;
             warnings.extend(report.warnings.iter().map(|w| Warning::new("printer", w)));
             state.chain_open = false;
             state.chain_tape_width_mm = None;
+            state.chain_media = None;
             action = FinishAction::FedAndCut;
         }
     } else if state.chain_open {
@@ -449,9 +578,10 @@ struct Prepared {
     rendered: Vec<RenderedLabel>,
     template: Template,
     loaded: TapeSpec,
-    /// Media of the confirmed tape, sent to the printer for its own check.
+    /// Media of the detected or confirmed tape, sent to the printer for its
+    /// own check; for a tube template also its geometry.
     media: Option<MediaKind>,
-    detected: Option<f64>,
+    status: Option<ProbeResult>,
 }
 
 fn push_warnings(notes: &mut Vec<Note>, warnings: Vec<Warning>) {
@@ -475,26 +605,41 @@ fn prepare(
     let mut warnings = Vec::new();
     let status = probe_ready(printer, &mut warnings)?;
     let detected = detected_width(status.as_ref(), &mut warnings);
-    push_warnings(notes, warnings);
+    let detected_tape = status.as_ref().and_then(|s| s.loaded_tape.clone());
     let width = detected.unwrap_or(template.tape.width_mm);
     let confirmed = confirmed_for(state, width);
-    let loaded = match confirmed {
-        Some(t) => TapeSpec {
-            width_mm: width,
-            media: t.media.clone(),
-            tape_color: t.tape_color.clone(),
-            text_color: t.text_color.clone(),
-        },
-        None => TapeSpec {
-            width_mm: width,
-            ..template.tape.clone()
-        },
+    // The status block is the first source of the loaded tape; the tape
+    // the user confirmed counts only without one.
+    let (loaded, media) = match &detected_tape {
+        Some(t) => {
+            warnings.extend(conflict_warning(t, state));
+            (t.clone(), Some(t.media.clone()))
+        }
+        None => {
+            let loaded = match confirmed {
+                Some(t) => TapeSpec {
+                    width_mm: width,
+                    ..confirmed_spec(t)
+                },
+                None => TapeSpec {
+                    width_mm: width,
+                    ..template.tape.clone()
+                },
+            };
+            (loaded, confirmed.map(|t| t.media.clone()))
+        }
     };
-    let media = confirmed.map(|t| t.media.clone());
+    push_warnings(notes, warnings);
+    // A tube template needs its media in the job for the tube geometry,
+    // even when nothing detected or confirmed it.
+    let media = media.or_else(|| {
+        (template.tape.media.family() != TapeFamily::Tape).then(|| template.tape.media.clone())
+    });
     let req = &template.requirements;
     let enforces = req.enforce_media || req.enforce_tape_color || req.enforce_text_color;
     let width_ok = widths_match(width, template.tape.width_mm);
-    if detected.is_some() && confirmed.is_none() && enforces && width_ok {
+    if detected_tape.is_none() && detected.is_some() && confirmed.is_none() && enforces && width_ok
+    {
         return Err(AppError::Tape(format!(
             "Unconfirmed tape colours for {} mm tape: run `stripsmith tape set`",
             Mm(width)
@@ -534,7 +679,7 @@ fn prepare(
         template,
         loaded,
         media,
-        detected,
+        status,
     }))
 }
 
@@ -569,7 +714,7 @@ pub fn print<'a>(
         return Ok(PrintOutcome { notes, job: None });
     };
     let mut warnings = Vec::new();
-    check_chain_swap(&mut state, p.detected, &mut warnings);
+    check_chain_swap(&mut state, p.status.as_ref(), &mut warnings);
 
     let labels: Vec<Label> = p
         .rendered
@@ -605,6 +750,7 @@ pub fn print<'a>(
         // recorded as in the printer for a later `finish`.
         state.chain_open = true;
         state.chain_tape_width_mm = Some(p.template.tape.width_mm);
+        state.chain_media = p.media.clone();
         store.save(&state)?;
         let fin = driver.finish(&job)?;
         warnings.extend(fin.warnings.iter().map(|w| Warning::new("printer", w)));
@@ -613,9 +759,11 @@ pub fn print<'a>(
         }
         state.chain_open = false;
         state.chain_tape_width_mm = None;
+        state.chain_media = None;
     } else {
         state.chain_open = true;
         state.chain_tape_width_mm = Some(p.template.tape.width_mm);
+        state.chain_media = p.media.clone();
         if let Some(s) = &mut state.session {
             s.labels_printed += report.pages as u64;
             s.jobs += 1;

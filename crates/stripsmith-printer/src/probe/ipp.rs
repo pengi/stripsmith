@@ -458,6 +458,8 @@ pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
         loaded_width_mm,
         media_name,
         source: ProbeSource::Ipp,
+        cassette: None,
+        loaded_tape: None,
     }
     .without_width_if_blocked())
 }

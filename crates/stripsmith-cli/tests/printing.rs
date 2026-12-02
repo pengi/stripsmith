@@ -543,3 +543,163 @@ fn printer_uri_option_uses_sanitized_state_name() {
         "{names:?}"
     );
 }
+
+#[test]
+fn tapes_list_and_user_entries() {
+    let e = Env::new();
+    let o = e.run(&["tapes", "list", "--search", "tze-621"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "TZe-621\t9 mm laminated, black on yellow\t8 m\n"
+    );
+    let o = e.run(&["tapes", "list"]);
+    assert_eq!(stdout(&o).lines().count(), 116);
+    let o = e.run(&["tapes", "list", "--search", "TZe-SE4"]);
+    assert!(stdout(&o).contains("security"), "{}", stdout(&o));
+
+    std::fs::create_dir_all(e.path("config")).unwrap();
+    std::fs::write(
+        e.path("config/tapes.toml"),
+        "[[tape]]\ncode = \"tze-621\"\nwidth_mm = 9\nmedia = \"laminated\"\n\
+         tape_color = \"red\"\ntext_color = \"black\"\n",
+    )
+    .unwrap();
+    let o = e.run(&["tapes", "list", "--search", "TZe-621"]);
+    assert_eq!(stdout(&o), "tze-621\t9 mm laminated, black on red\n");
+    std::fs::write(e.path("config/tapes.toml"), "[[tape]]\ncode = 1\n").unwrap();
+    let o = e.run(&["tapes", "list"]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        stderr(&o).starts_with("[config error]: Invalid `"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn tape_set_from_product() {
+    let e = Env::new();
+    e.add_printer();
+    let p9 = Some("state=idle,width=9");
+    let o = e.run_with(p9, &["tape", "set", "--product", "tze-621"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stdout(&o).starts_with("confirmed tape: 9 mm laminated, black on yellow"),
+        "{}",
+        stdout(&o)
+    );
+    let o = e.run_with(p9, &["tape", "set", "--product", "TZe-999"]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[usage error]: Unknown tape product `TZe-999`: see `stripsmith tapes list`"
+    );
+    let o = e.run_with(
+        Some("state=idle,width=12"),
+        &["tape", "set", "--product", "TZe-621"],
+    );
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).starts_with("[tape mismatch]: Expected 9 mm tape, loaded 12 mm"));
+}
+
+#[test]
+fn detected_tape_wins_over_confirmed() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    let white = Some("state=idle,tape=12:laminated:white:black");
+    // No `tape set` needed: the status block names the colours.
+    assert_eq!(code(&e.run_with(white, &["start"])), 0);
+    let o = e.run_with(white, &["print", s(&tpl)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+
+    // A stale confirmation loses against the detected tape, with a warning.
+    let p12 = Some("state=idle,width=12");
+    let o = e.run_with(p12, &["tape", "set", "--tape-color", "yellow"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = e.run_with(white, &["print", s(&tpl)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(
+            "[tape warning]: Detected 12 mm laminated, black on white differs from \
+             confirmed 12 mm laminated, black on yellow: using detected tape"
+        ),
+        "{}",
+        stderr(&o)
+    );
+
+    // A detected mismatch refuses even with a matching confirmation.
+    e.run_with(p12, &["tape", "set", "--from-template", s(&tpl)]);
+    let o = e.run_with(
+        Some("state=idle,tape=12:laminated:yellow:black"),
+        &["print", s(&tpl)],
+    );
+    assert_eq!(code(&o), 1);
+    assert!(
+        stderr(&o).contains("Expected white tape, loaded yellow"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(jobs(&e.dump_bytes()).len(), 2);
+}
+
+#[test]
+fn status_shows_detected_tape() {
+    let e = Env::new();
+    e.add_printer();
+    let o = e.run_with(
+        Some("state=idle,tape=9:laminated:yellow:black"),
+        &["status"],
+    );
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("loaded width: 9 mm"), "{out}");
+    assert!(
+        out.contains("detected tape: 9 mm laminated, black on yellow (") && out.contains("TZe-621"),
+        "{out}"
+    );
+    let o = e.run_with(Some("state=idle,width=12"), &["status"]);
+    assert!(stdout(&o).contains("detected tape: unknown (no status block)"));
+}
+
+#[test]
+fn heat_shrink_auto_prints_full_cut() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = e.path("tube.json");
+    std::fs::write(
+        &tpl,
+        r#"{"name":"tube","device":"brother-pt-p750w",
+            "tape":{"width_mm":17.7,"media":"heat_shrink"},
+            "length":{"mode":"fixed","mm":30},"half_cut":true,
+            "elements":[{"id":"r","kind":{"type":"rect"},
+                         "frame":{"x":0,"y":0,"w":10,"h":5}}]}"#,
+    )
+    .unwrap();
+    let probe = Some("state=idle,tape=17.7:heat_shrink:white:black");
+    let o = e.run_with(probe, &["auto", s(&tpl)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("Cannot half cut heat-shrink 2:1 tube: full cut only"),
+        "{}",
+        stderr(&o)
+    );
+    let dump = e.dump_bytes();
+    let jobs = jobs(&dump);
+    assert_eq!(jobs.len(), 2);
+    for job in jobs {
+        // ESC i z: valid KIND|WIDTH|RECOVER, media 11h, width 18 (p. 32).
+        let at = job
+            .windows(3)
+            .position(|w| w == [0x1b, b'i', b'z'])
+            .unwrap();
+        assert_eq!(&job[at + 3..at + 6], &[0x86, 0x11, 18]);
+        // ESC i K: half cut off (bit 2).
+        let k = job
+            .windows(3)
+            .position(|w| w == [0x1b, b'i', b'K'])
+            .unwrap();
+        assert_eq!(job[k + 3] & 0x04, 0);
+    }
+}

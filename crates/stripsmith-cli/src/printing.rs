@@ -7,14 +7,14 @@ use std::time::Duration;
 
 use stripsmith_app::{
     AppError, Config, DetectedTape, FinishAction, PrintInput, PrintOptions, TapeSetRequest,
-    Warning, describe_tape, load_template, parse_sets, read_rows, renderer, select_rows,
-    state_name,
+    Warning, describe_spec, describe_tape, load_template, parse_sets, read_rows, renderer,
+    select_rows, state_name,
 };
 use stripsmith_model::{Color, MediaKind};
 use stripsmith_printer::ProbeSource;
 use stripsmith_printer::error::{Mm, describe_reasons};
 
-use crate::cli::{PrintArgs, PrintersCmd, TapeCmd};
+use crate::cli::{PrintArgs, PrintersCmd, TapeCmd, TapesCmd};
 
 /// Options every printer command shares.
 pub struct Ctx<'a> {
@@ -102,10 +102,28 @@ pub fn status(ctx: &Ctx) -> Result<(), AppError> {
                 Some(w) => println!("loaded width: {} mm ({source})", Mm(w)),
                 None => println!("loaded width: unknown ({source})"),
             }
+            match &s.loaded_tape {
+                Some(t) => {
+                    let codes: Vec<&str> =
+                        report.products.iter().map(|p| p.code.as_str()).collect();
+                    let products = if codes.is_empty() {
+                        "no catalogue match".to_owned()
+                    } else {
+                        codes.join(", ")
+                    };
+                    println!("detected tape: {} ({products})", describe_spec(t));
+                }
+                None if s.cassette.is_some() => println!("detected tape: none"),
+                None => println!("detected tape: unknown (no status block)"),
+            }
+            if let Some(c) = &s.cassette {
+                println!("status block: {}", c.summary());
+            }
         }
         Ok(None) => println!("state: unavailable (no status channel)"),
         Err(e) => eprintln!("{e}"),
     }
+    print_warnings(&report.warnings);
     let state = &report.state;
     match &state.tape {
         Some(t) => println!("confirmed tape: {}", describe_tape(t)),
@@ -141,6 +159,7 @@ pub fn tape(ctx: &Ctx, cmd: TapeCmd) -> Result<(), AppError> {
             Ok(())
         }
         TapeCmd::Set {
+            product,
             width,
             media,
             tape_color,
@@ -166,10 +185,29 @@ pub fn tape(ctx: &Ctx, cmd: TapeCmd) -> Result<(), AppError> {
                     .map(|c| parse_enum::<Color>("text-color", c))
                     .transpose()?,
                 template_tape,
+                product,
             };
             let out = stripsmith_app::tape_set(ctx.printer, req)?;
             print_warnings(&out.warnings);
             println!("confirmed tape: {}", describe_tape(&out.tape));
+            Ok(())
+        }
+    }
+}
+
+pub fn tapes(cmd: TapesCmd) -> Result<(), AppError> {
+    match cmd {
+        TapesCmd::List { search } => {
+            for p in stripsmith_app::list_tapes(search.as_deref())? {
+                let mut line = format!("{}\t{}", p.code, describe_spec(&p.spec()));
+                if let Some(v) = p.variant {
+                    line.push_str(&format!(", {v}"));
+                }
+                if let Some(m) = p.length_m {
+                    line.push_str(&format!("\t{m} m"));
+                }
+                println!("{line}");
+            }
             Ok(())
         }
     }
@@ -188,6 +226,7 @@ pub fn start(ctx: &Ctx) -> Result<(), AppError> {
     }
     print_warnings(&out.warnings);
     match &out.detected {
+        Some(DetectedTape::Detected(t)) => println!("tape: {} (detected)", describe_spec(t)),
         Some(DetectedTape::Confirmed(t)) => println!("tape: {}", describe_tape(t)),
         Some(DetectedTape::Unconfirmed { width_mm }) => println!(
             "tape: {} mm, unconfirmed: run `stripsmith tape set`",

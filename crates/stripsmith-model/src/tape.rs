@@ -83,6 +83,48 @@ impl MediaKind {
         // variants) accept half cut.
         matches!(self, MediaKind::Laminated)
     }
+
+    /// Returns the geometry family of the media: tubes have their own
+    /// width tables, every other media uses the tape table.
+    pub fn family(&self) -> TapeFamily {
+        match self {
+            MediaKind::HeatShrink => TapeFamily::HeatShrink2To1,
+            MediaKind::HeatShrink3To1 => TapeFamily::HeatShrink3To1,
+            _ => TapeFamily::Tape,
+        }
+    }
+
+    /// Returns whether the media is heat-shrink tube.
+    pub fn is_heat_shrink(&self) -> bool {
+        self.family() != TapeFamily::Tape
+    }
+}
+
+/// Media family with its own table of widths and print geometry. HS 3:1
+/// 9.0 mm and 9 mm tape share a nominal width but not their pin ranges
+/// (manual pp. 14-15, 20-21), so widths are keyed by family and width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TapeFamily {
+    /// Laminated, non-laminated and other flat tapes (TZe).
+    #[default]
+    Tape,
+    /// Heat-shrink tube, 2:1 ratio.
+    #[serde(rename = "heat_shrink_2to1")]
+    HeatShrink2To1,
+    /// Heat-shrink tube, 3:1 ratio.
+    #[serde(rename = "heat_shrink_3to1")]
+    HeatShrink3To1,
+}
+
+impl fmt::Display for TapeFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TapeFamily::Tape => "flat tape",
+            TapeFamily::HeatShrink2To1 => "heat-shrink tube 2:1",
+            TapeFamily::HeatShrink3To1 => "heat-shrink tube 3:1",
+        })
+    }
 }
 
 impl fmt::Display for MediaKind {
@@ -137,6 +179,48 @@ pub enum Color {
 }
 
 impl Color {
+    /// Every named variant, for lookups by name.
+    pub const NAMED: [Color; 26] = [
+        Color::White,
+        Color::Clear,
+        Color::Black,
+        Color::Red,
+        Color::Blue,
+        Color::Yellow,
+        Color::Green,
+        Color::Gold,
+        Color::Silver,
+        Color::Orange,
+        Color::Pink,
+        Color::Purple,
+        Color::Brown,
+        Color::Grey,
+        Color::Navy,
+        Color::LightBlue,
+        Color::LimeGreen,
+        Color::FluorescentOrange,
+        Color::FluorescentYellow,
+        Color::FluorescentGreen,
+        Color::FluorescentPink,
+        Color::MatteWhite,
+        Color::MatteClear,
+        Color::MatteSilver,
+        Color::SatinGold,
+        Color::SatinSilver,
+    ];
+
+    /// Returns the colour whose display name (`light blue`) or snake_case
+    /// name (`light_blue`) equals `name`, ignoring case; any other name
+    /// becomes [`Color::Other`] in lowercase (`navy blue`, `pink hearts`).
+    pub fn from_name(name: &str) -> Color {
+        let key = name.trim().to_lowercase().replace('_', " ");
+        Self::NAMED
+            .iter()
+            .find(|c| c.to_string() == key)
+            .cloned()
+            .unwrap_or(Color::Other(key))
+    }
+
     fn white() -> Self {
         Color::White
     }
@@ -336,5 +420,39 @@ mod tests {
         );
         let other: Color = serde_json::from_str(r#"{"other":"mint"}"#).unwrap();
         assert_eq!(other, Color::Other("mint".into()));
+        assert_eq!(
+            serde_json::to_string(&TapeFamily::HeatShrink2To1).unwrap(),
+            "\"heat_shrink_2to1\""
+        );
+    }
+
+    #[test]
+    fn colour_names() {
+        assert_eq!(Color::from_name("Light Blue"), Color::LightBlue);
+        assert_eq!(
+            Color::from_name("fluorescent_orange"),
+            Color::FluorescentOrange
+        );
+        assert_eq!(Color::from_name(" Pink "), Color::Pink);
+        assert_eq!(
+            Color::from_name("Navy Blue"),
+            Color::Other("navy blue".into())
+        );
+        for c in Color::NAMED {
+            assert_eq!(Color::from_name(&c.to_string()), c);
+        }
+    }
+
+    #[test]
+    fn media_families() {
+        assert_eq!(MediaKind::Laminated.family(), TapeFamily::Tape);
+        assert_eq!(MediaKind::Other("x".into()).family(), TapeFamily::Tape);
+        assert_eq!(MediaKind::HeatShrink.family(), TapeFamily::HeatShrink2To1);
+        assert_eq!(
+            MediaKind::HeatShrink3To1.family(),
+            TapeFamily::HeatShrink3To1
+        );
+        assert!(MediaKind::HeatShrink3To1.is_heat_shrink());
+        assert!(!MediaKind::NonLaminated.is_heat_shrink());
     }
 }

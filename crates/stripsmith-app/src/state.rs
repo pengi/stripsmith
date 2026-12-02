@@ -84,8 +84,8 @@ pub struct Session {
     pub jobs: u64,
 }
 
-/// Tape the user confirmed as loaded. IPP reports only the width, so media
-/// and colours come from the user.
+/// Tape the user confirmed as loaded. Used when the printer serves no status
+/// block; IPP alone reports only the width.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfirmedTape {
     pub width_mm: f64,
@@ -102,6 +102,10 @@ pub struct PrinterStateFile {
     /// A chained label sits in the printer, uncut.
     pub chain_open: bool,
     pub chain_tape_width_mm: Option<f64>,
+    /// Media of the chained label; selects tube or tape geometry of the
+    /// finish page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain_media: Option<MediaKind>,
     pub session: Option<Session>,
     pub tape: Option<ConfirmedTape>,
 }

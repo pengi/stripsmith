@@ -483,15 +483,15 @@ fn patch_field(
 pub fn convert_to_tape(t: &Template, tape: &TapeSpec) -> Result<Template, ModelError> {
     let profile =
         device_profile(&t.device).ok_or_else(|| ModelError::UnknownDevice(t.device.clone()))?;
-    let height = |width_mm: f64| {
+    let height = |tape: &TapeSpec| {
         profile
-            .printable_height_mm(width_mm)
+            .printable_height_for(tape)
             .ok_or_else(|| ModelError::UnsupportedTapeWidth {
-                width_mm,
+                width_mm: tape.width_mm,
                 device: profile.id.clone(),
             })
     };
-    let s = height(tape.width_mm)? / height(t.tape.width_mm)?;
+    let s = height(tape)? / height(&t.tape)?;
     let mut out = t.clone();
     out.tape = tape.clone();
     for e in &mut out.elements {

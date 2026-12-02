@@ -1,6 +1,6 @@
 //! Resolves `--printer` to a connection and builds the driver.
 
-use stripsmith_model::{PT_P750W_ID, device_profile};
+use stripsmith_model::{PT_P750W_ID, TapeSpec, device_profile};
 use stripsmith_printer::{
     BrotherPt, CompletionPolicy, FakeProbe, PrinterState, PrinterUri, ProbeResult, ProbeSource,
     transport::connector_for,
@@ -75,7 +75,10 @@ fn sanitize(uri: &str) -> String {
 /// network probe with a fixed answer, so tests run the tape checks against a
 /// `file://` connector. Syntax: `unreachable`, or comma-separated
 /// `state=idle|processing|stopped|unknown`, `width=MM`,
-/// `reasons=keyword|keyword`.
+/// `reasons=keyword|keyword`, and `tape=MM:MEDIA:TAPE_COLOR:TEXT_COLOR`
+/// (snake_case names, e.g. `tape=9:laminated:yellow:black`) for a tape
+/// detected from the status block; it sets the width too unless `width`
+/// is given.
 pub fn open(target: &Target) -> Result<BrotherPt, AppError> {
     let profile = device_profile(&target.device)
         .ok_or_else(|| AppError::Config(format!("Unknown device `{}`", target.device)))?;
@@ -122,10 +125,29 @@ fn parse_fake(spec: &str) -> Result<FakeProbe, AppError> {
             }
             "width" => result.loaded_width_mm = Some(v.parse().map_err(|_| bad(part))?),
             "reasons" => result.reasons = v.split('|').map(str::to_owned).collect(),
+            "tape" => result.loaded_tape = Some(parse_fake_tape(v).ok_or_else(|| bad(part))?),
             _ => return Err(bad(part)),
         }
     }
+    if result.loaded_width_mm.is_none() {
+        result.loaded_width_mm = result.loaded_tape.as_ref().map(|t| t.width_mm);
+    }
     Ok(FakeProbe::always(result))
+}
+
+fn parse_fake_tape(v: &str) -> Option<TapeSpec> {
+    fn name<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+        serde_json::from_value(serde_json::Value::String(s.to_owned())).ok()
+    }
+    let mut parts = v.split(':');
+    let width_mm: f64 = parts.next()?.parse().ok()?;
+    let tape = TapeSpec {
+        width_mm,
+        media: name(parts.next()?)?,
+        tape_color: name(parts.next()?)?,
+        text_color: name(parts.next()?)?,
+    };
+    (parts.next().is_none() && width_mm.is_finite() && width_mm > 0.0).then_some(tape)
 }
 
 #[cfg(test)]
@@ -148,6 +170,10 @@ mod tests {
             "[usage error]: Invalid STRIPSMITH_FAKE_PROBE state=asleep"
         );
         assert!(parse_fake("width=x").is_err());
+        assert!(parse_fake("tape=17.7:heat_shrink:white:black").is_ok());
+        assert!(parse_fake("tape=9:laminated:yellow").is_err());
+        assert!(parse_fake("tape=9:paper:yellow:black").is_err());
+        assert!(parse_fake("tape=9:laminated:yellow:black:x").is_err());
         assert!(parse_fake("colour=red").is_err());
     }
 }

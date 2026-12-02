@@ -59,3 +59,25 @@ fn network_probe() {
     eprintln!("{status:?}");
     assert_eq!(status.source, ProbeSource::Ipp);
 }
+
+#[test]
+#[ignore = "needs a printer in STRIPSMITH_TEST_PRINTER"]
+fn status_block() {
+    let mut c = snmp::Client::new(
+        &host(),
+        "public",
+        snmp::Version::V2c,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let oid = snmp::parse_oid(snmp::BROTHER_STATUS_BLOCK).unwrap();
+    let raw = c.request_raw(snmp::PDU_GET, &[oid]).unwrap();
+    capture("snmp_status_block.bin", &raw);
+    let resp = snmp::decode_response(&raw).unwrap();
+    let block = snmp::status_block_from_response(&resp)
+        .unwrap()
+        .expect("[test error]: Missing status block in SNMP reply");
+    eprintln!("{}", block.summary());
+    let status = NetworkProbe::new(&host()).probe().unwrap();
+    eprintln!("{:?}", status.loaded_tape);
+}

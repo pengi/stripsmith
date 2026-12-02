@@ -11,10 +11,20 @@ use stripsmith_printer::{BrotherPt, CutMode, JobOptions, Label, MemoryTransport,
 /// Builds a 12 mm label (printable pins 29..99) of `len_mm` with margins:
 /// a frame around the content area, a diagonal, and `number` bars.
 fn label_bitmap(len_mm: f64, leading_mm: f64, trailing_mm: f64, number: usize) -> Bitmap {
+    pattern((29, 99), len_mm, leading_mm, trailing_mm, number)
+}
+
+/// Builds the label pattern of [`label_bitmap`] on printable pins `p0..p1`.
+fn pattern(
+    (p0, p1): (usize, usize),
+    len_mm: f64,
+    leading_mm: f64,
+    trailing_mm: f64,
+    number: usize,
+) -> Bitmap {
     let dots = |mm: f64| (mm * 180.0 / 25.4).round() as usize;
     let len = dots(len_mm);
     let (x0, x1) = (dots(leading_mm), len - dots(trailing_mm));
-    let (p0, p1) = (29, 99);
     let mut b = Bitmap::new(128, len);
     for l in x0..x1 {
         for p in p0..p1 {
@@ -146,4 +156,23 @@ fn finish() {
     let report = printer.finish(&o).unwrap();
     assert_eq!(report.pages, 1);
     check_golden("finish", &mem.take());
+}
+
+/// HS 2:1 17.7 mm tube (HSe-241): printable pins 11..117 (p. 21), media
+/// type 11h with the KIND flag, width code 18 (plan.md "Cassette detection
+/// over SNMP"), full cut.
+#[test]
+fn heat_shrink_17_7() {
+    let b = pattern((11, 117), 30.0, 2.0, 2.0, 1);
+    let o = JobOptions {
+        chain: false,
+        cut: CutMode::FullCut,
+        media: Some(MediaKind::HeatShrink),
+        ..JobOptions::new(17.7)
+    };
+    let bytes = run(&[b], (2.0, 2.0), &o);
+    let text = listing(&bytes);
+    assert!(text.contains("media type 11h"), "{text}");
+    assert!(text.contains("width 18 mm"), "{text}");
+    check_golden("heat_shrink_17_7", &bytes);
 }
