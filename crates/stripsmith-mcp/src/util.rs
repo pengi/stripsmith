@@ -33,9 +33,18 @@ impl From<AppError> for ToolError {
 
 pub type Res<T> = Result<T, ToolError>;
 
-/// Returns the `is_error` result carrying `error`'s text.
+/// Returns the `is_error` result carrying `error`'s text; an unsupported
+/// printer model adds the link that requests support for it.
 pub fn error_result(error: &ToolError) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(error.to_string())])
+    let mut text = error.to_string();
+    if let ToolError::App(e) = error
+        && let Some(url) = e.issue_url()
+    {
+        text.push_str(&format!(
+            "\nRequest support for this model (show the user this link): {url}"
+        ));
+    }
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 /// Returns a result with `value` as pretty-printed JSON text.

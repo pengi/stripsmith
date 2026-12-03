@@ -140,23 +140,40 @@ fn pages(job: &[u8]) -> usize {
 #[test]
 fn printers_add_list_remove_default() {
     let e = Env::new();
-    let o = e.run(&["printers", "add", "a", "tcp://a.local"]);
+    // Adding probes the printer; the fake keeps the test off the network.
+    let unreachable = Some("unreachable");
+    let o = e.run_with(unreachable, &["printers", "add", "a", "tcp://a.local"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    let o = e.run(&[
-        "printers",
-        "add",
-        "b",
-        "tcp://b.local",
-        "--device",
-        "brother-pt-p750w",
-    ]);
+    assert!(
+        stderr(&o).starts_with("[printer warning]: Cannot detect printer model: "),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(
+        stdout(&o),
+        "added printer `a`: Brother PT-P750W (not detected)\n"
+    );
+    let o = e.run_with(
+        unreachable,
+        &[
+            "printers",
+            "add",
+            "b",
+            "tcp://b.local",
+            "--device",
+            "brother-pt-p750w",
+        ],
+    );
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let o = e.run(&["printers", "list"]);
     let out = stdout(&o);
     assert!(out.contains("* a\ttcp://a.local"), "{out}");
     assert!(out.contains("  b\ttcp://b.local"), "{out}");
 
-    let o = e.run(&["printers", "add", "c", "tcp://c.local", "--default"]);
+    let o = e.run_with(
+        unreachable,
+        &["printers", "add", "c", "tcp://c.local", "--default"],
+    );
     assert_eq!(code(&o), 0);
     assert!(stdout(&e.run(&["printers", "list"])).contains("* c\t"));
 
@@ -792,4 +809,130 @@ fn heat_shrink_auto_prints_full_cut() {
             .unwrap();
         assert_eq!(job[k + 3] & 0x04, 0);
     }
+}
+
+#[test]
+fn printers_add_stores_detected_model() {
+    let e = Env::new();
+    let uri = e.uri();
+    let o = e.run_with(Some("model=76"), &["printers", "add", "p", &uri]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(
+        stdout(&o),
+        "added printer `p`: Brother PT-P710BT (detected, status code 76h)\n"
+    );
+    assert!(stderr(&o).is_empty(), "{}", stderr(&o));
+    let list = stdout(&e.run(&["printers", "list"]));
+    assert!(list.contains("brother-pt-p710bt"), "{list}");
+
+    // An explicit device stays, with a warning naming both models.
+    let o = e.run_with(
+        Some("make=Brother PT-P710BT"),
+        &["printers", "add", "q", &uri, "--device", "brother-pt-p750w"],
+    );
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(
+        stderr(&o).trim(),
+        "[printer warning]: Detected Brother PT-P710BT, configured Brother PT-P750W: printing uses detected model"
+    );
+    assert_eq!(stdout(&o), "added printer `q`: Brother PT-P750W (given)\n");
+}
+
+#[test]
+fn unsupported_model_links_to_issue() {
+    let e = Env::new();
+    let uri = e.uri();
+    let probe = Some("model=7A,make=Brother PT-D800W");
+    let o = e.run_with(probe, &["printers", "add", "p", &uri]);
+    assert_eq!(code(&o), 2);
+    let err = stderr(&o);
+    let mut lines = err.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "[printer error]: Unsupported printer model `Brother PT-D800W` (status code 7Ah)"
+    );
+    let link = lines.next().unwrap();
+    let prefix = concat!(
+        "Request support for this model: ",
+        env!("CARGO_PKG_REPOSITORY"),
+        "/issues/new?title=Support%20printer%20model%20Brother%20PT-D800W&body="
+    );
+    assert!(link.starts_with(prefix), "{link}");
+    assert!(link.contains("7Ah"), "{link}");
+    assert!(!e.path("config/config.toml").exists());
+
+    // A printer added before shows the error on status and refuses jobs.
+    e.add_printer();
+    let o = e.run_with(probe, &["status"]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        stdout(&o).contains("model: unsupported\n"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stderr(&o).contains(prefix), "{}", stderr(&o));
+    let data = e.data(&["Ada"]);
+    let o = e.run_with(probe, &["auto", s(&sample()), "--data", s(&data)]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        stderr(&o).starts_with("[printer error]: Unsupported printer model"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!e.dump().exists());
+}
+
+#[test]
+fn detected_model_overrides_configured_one() {
+    let e = Env::new();
+    e.add_printer();
+    let o = e.run_with(Some("model=76,width=12"), &["status"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stdout(&o)
+            .contains("model: Brother PT-P710BT (status code 76h); high resolution unconfirmed\n"),
+        "{}",
+        stdout(&o)
+    );
+    let mismatch = "[printer warning]: Detected Brother PT-P710BT, configured Brother PT-P750W: printing uses detected model";
+    assert!(stderr(&o).contains(mismatch), "{}", stderr(&o));
+
+    // The PT-P710BT has no half cutter: `auto` prints with full cuts.
+    let data = e.data(&["Ada", "Grace"]);
+    let o = e.run_with(
+        Some("model=76,tape=12:laminated:white:black"),
+        &["auto", s(&sample()), "--data", s(&data)],
+    );
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains(mismatch), "{err}");
+    assert!(
+        err.contains(
+            "[printer warning]: Unsupported half cut on Brother PT-P710BT: full cuts between labels"
+        ),
+        "{err}"
+    );
+    assert!(stdout(&o).contains("printed 2 labels on 12 mm tape"));
+    // Half cut is bit 2 of `ESC i K`; full cut sets auto cut (`ESC i M` 40h).
+    let dump = e.dump_bytes();
+    let k: Vec<u8> = dump
+        .windows(4)
+        .filter(|w| w[..3] == [0x1b, b'i', b'K'])
+        .map(|w| w[3])
+        .collect();
+    assert_eq!(k.len(), 2);
+    assert!(k.iter().all(|b| b & 0x04 == 0), "{k:?}");
+}
+
+#[test]
+fn status_shows_battery_and_extended_error() {
+    let e = Env::new();
+    e.add_printer();
+    // PT-E560BT (7Fh) reports battery and extended error; the fake status
+    // block has both bytes 0: battery "Full" level, no extended error.
+    let o = e.run_with(Some("model=7F"), &["status"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("model: Brother PT-E560BT (status code 7Fh)\n"));
+    assert!(stdout(&o).contains("battery: "), "{}", stdout(&o));
+    assert!(!stdout(&o).contains("extended error"), "{}", stdout(&o));
 }

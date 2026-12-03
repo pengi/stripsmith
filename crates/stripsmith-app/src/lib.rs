@@ -23,6 +23,7 @@ pub mod discover;
 pub mod error;
 pub mod issue;
 pub mod load;
+pub mod model;
 pub mod printing;
 pub mod state;
 pub mod tapes;
@@ -30,7 +31,9 @@ pub mod target;
 pub mod workspace;
 
 pub use check::{RowFacts, ValidateOutcome, check_template, check_template_rows};
-pub use config::{Config, PrinterEntry, add_printer, remove_printer, valid_name};
+pub use config::{
+    AddPrinterOutcome, Config, DeviceChoice, PrinterEntry, add_printer, remove_printer, valid_name,
+};
 pub use data::{Row, parse_sets, read_rows, rows_to_csv, select_rows, write_csv};
 pub use discover::{DiscoveredPrinter, discover};
 pub use error::{AppError, Result};
@@ -38,12 +41,16 @@ pub use issue::{Issue, Note, Warning, has_errors, row_tag};
 pub use load::{
     Loaded, load_template, missing_assets, new_template, profile_for, read_font_dirs, renderer,
 };
+pub use model::{
+    DetectedModel, ModelSource, UnsupportedModel, detect_model, effective_profile,
+    mismatch_warning, percent_encode,
+};
 pub use printing::{
     CheckState, Completion, DetectedTape, FinishAction, FinishOutcome, LoadedTape, PrintInput,
     PrintOptions, PrintOutcome, PrintedJob, StartOutcome, StatusReport, TapeCheck, TapeCheckRow,
     TapeChecks, TapeSetOutcome, TapeSetRequest, TapeSource, confirmed_spec, describe_spec,
-    describe_tape, find_product, finish, loaded_tape, print, start, state_name, status, tape_check,
-    tape_set, tape_show,
+    describe_tape, find_product, finish, half_cut_for, job_warnings, loaded_tape, print, start,
+    state_name, status, tape_check, tape_set, tape_show,
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
 pub use stripsmith_render::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};

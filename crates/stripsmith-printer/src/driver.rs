@@ -122,6 +122,12 @@ impl BrotherPt {
         }
     }
 
+    /// Replaces the profile jobs are encoded with, e.g. by the profile of
+    /// the model the printer reports. The probe keeps its fallback.
+    pub fn set_profile(&mut self, profile: DeviceProfile) {
+        self.profile = profile;
+    }
+
     pub fn set_completion_policy(&mut self, policy: CompletionPolicy) {
         self.completion = policy;
     }

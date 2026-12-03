@@ -243,3 +243,93 @@ fn print_labels_finish_ends_session_in_one_job() {
     // Two print jobs, no finish job.
     assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 2);
 }
+
+#[test]
+fn printer_status_reports_unsupported_model_with_link() {
+    let Some(dump) = child_with_probe(
+        "printer_status_reports_unsupported_model_with_link",
+        "state=idle,model=7A,make=Brother PT-D800W",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump.display());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let h = start(ServerOptions {
+            allow_print: true,
+            printer: Some(uri),
+            ..ServerOptions::default()
+        })
+        .await;
+        let status = h.ok("printer_status", json!({})).await;
+        let model = &status["probe"]["model"];
+        assert_eq!(
+            model["error"],
+            "[printer error]: Unsupported printer model `Brother PT-D800W` (status code 7Ah)"
+        );
+        let url = model["issue_url"].as_str().unwrap();
+        assert!(
+            url.starts_with(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new?title=")),
+            "{url}"
+        );
+        let doc = h.ok("new_template", json!({"tape_width_mm": 12})).await["doc"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let msg = h.err("print_auto", json!({"doc": doc})).await;
+        assert!(
+            msg.starts_with("[printer error]: Unsupported printer model"),
+            "{msg}"
+        );
+        assert!(msg.contains(url), "{msg}");
+    });
+    assert!(!dump.exists());
+}
+
+#[test]
+fn detected_model_without_half_cut_prints_full_cuts() {
+    let Some(dump) = child_with_probe(
+        "detected_model_without_half_cut_prints_full_cuts",
+        "state=idle,model=76,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump.display());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let h = start(ServerOptions {
+            allow_print: true,
+            printer: Some(uri),
+            ..ServerOptions::default()
+        })
+        .await;
+        let status = h.ok("printer_status", json!({})).await;
+        assert_eq!(status["probe"]["model"]["device"], "brother-pt-p710bt");
+        assert_eq!(status["probe"]["model"]["supports_half_cut"], false);
+        let warnings = status["warnings"].to_string();
+        assert!(
+            warnings.contains("Detected Brother PT-P710BT"),
+            "{warnings}"
+        );
+        let doc = h.ok("new_template", json!({"tape_width_mm": 12})).await["doc"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.ok(
+            "apply_commands",
+            json!({"doc": doc, "commands": text_and_rect()}),
+        )
+        .await;
+        let out = h
+            .ok(
+                "print_auto",
+                json!({"doc": doc, "rows": [{"x": "a"}, {"x": "b"}]}),
+            )
+            .await;
+        assert_eq!(out["job"]["labels"], 2);
+        let notes = out["notes"].to_string();
+        assert!(
+            notes.contains("Unsupported half cut on Brother PT-P710BT: full cuts between labels"),
+            "{notes}"
+        );
+    });
+    assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 1);
+}

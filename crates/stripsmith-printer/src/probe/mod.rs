@@ -53,6 +53,8 @@ pub struct ProbeResult {
     /// Tape the status block describes: width, media and colours. Cleared
     /// with `loaded_width_mm` while the printer is stopped or blocked.
     pub loaded_tape: Option<TapeSpec>,
+    /// IPP `printer-make-and-model`, e.g. `Brother PT-P750W`.
+    pub make_and_model: Option<String>,
 }
 
 impl ProbeResult {
@@ -66,7 +68,14 @@ impl ProbeResult {
             source,
             cassette: None,
             loaded_tape: None,
+            make_and_model: None,
         }
+    }
+
+    /// Returns the model code of the status block (byte 4), if one was
+    /// read.
+    pub fn model_code(&self) -> Option<u8> {
+        self.cassette.as_ref().map(|c| c.model.code)
     }
 
     /// Clears `loaded_width_mm` and `loaded_tape` when the printer is

@@ -75,12 +75,13 @@ pub enum Cmd {
 pub enum PrintersCmd {
     /// Lists configured printers.
     List,
-    /// Adds a printer.
+    /// Adds a printer. Probes it and stores the model it reports; an
+    /// unreachable printer gets the PT-P750W unless `--device` is given.
     Add {
         name: String,
         /// `tcp://host[:port]` or `file:///path`.
         uri: String,
-        /// Device profile id; defaults to the PT-P750W.
+        /// Device profile id; overrides the model the printer reports.
         #[arg(long, value_name = "ID")]
         device: Option<String>,
         /// Makes this the default printer.

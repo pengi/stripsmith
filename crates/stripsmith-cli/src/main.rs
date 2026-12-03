@@ -27,6 +27,9 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::from(1),
         Err(e) => {
             eprintln!("{e}");
+            if let Some(url) = e.issue_url() {
+                eprintln!("Request support for this model: {url}");
+            }
             ExitCode::from(if e.is_refusal() { 1 } else { 2 })
         }
     }

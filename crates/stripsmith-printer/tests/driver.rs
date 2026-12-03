@@ -17,6 +17,7 @@ fn status(state: PrinterState, width: Option<f64>, reasons: &[&str]) -> ProbeRes
         source: ProbeSource::Ipp,
         cassette: None,
         loaded_tape: None,
+        make_and_model: None,
     }
 }
 

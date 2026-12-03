@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use serde::Serialize;
 use stripsmith_model::{
     Color, DeviceProfile, MediaKind, Severity, TapeFamily, TapeMismatch, TapeProduct, TapeSpec,
-    Template, validate, widths_match,
+    Template, device_profile, validate, widths_match,
 };
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{
@@ -21,6 +21,9 @@ use stripsmith_render::{RenderedLabel, Renderer, Resources};
 use crate::data::Row;
 use crate::error::{AppError, Result};
 use crate::issue::{Issue, Note, Warning, row_tag};
+use crate::model::{
+    DetectedModel, UnsupportedModel, detect_model, effective_profile, mismatch_warning,
+};
 use crate::state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session, now_utc};
 use crate::tapes::tape_products;
 use crate::target::{Target, open, resolve};
@@ -117,6 +120,23 @@ fn probe_ready(
     Ok(Some(status))
 }
 
+/// Probes like [`probe_ready`] and switches the driver to the model the
+/// printer reports, warning when it differs from the configured one.
+/// Refuses a model the printer tables lack.
+fn probe_model(
+    printer: &mut BrotherPt,
+    warnings: &mut Vec<Warning>,
+) -> Result<Option<ProbeResult>> {
+    let status = probe_ready(printer, warnings)?;
+    let configured = printer.profile().clone();
+    let profile = effective_profile(&configured, status.as_ref(), warnings)
+        .map_err(AppError::UnsupportedModel)?;
+    if profile.id != configured.id {
+        printer.set_profile(profile);
+    }
+    Ok(status)
+}
+
 /// Returns the detected width, warning when the probe cannot tell.
 fn detected_width(status: Option<&ProbeResult>, warnings: &mut Vec<Warning>) -> Option<f64> {
     match status {
@@ -191,8 +211,24 @@ pub struct StatusReport {
     pub state: PrinterStateFile,
     /// Catalogue products that hold the detected tape.
     pub products: Vec<TapeProduct>,
-    /// Catalogue problems and detected/confirmed tape conflicts.
+    /// Model the printer reports; `None` without probe answer or when the
+    /// answer names no model.
+    pub model: Option<std::result::Result<DetectedModel, UnsupportedModel>>,
+    /// Catalogue problems, detected/confirmed tape conflicts and a
+    /// detected model other than the configured one.
     pub warnings: Vec<Warning>,
+}
+
+impl StatusReport {
+    /// Returns the profile printing uses: the detected model's, else the
+    /// configured one. `None` for an unsupported model.
+    pub fn profile(&self) -> Option<DeviceProfile> {
+        match &self.model {
+            Some(Ok(d)) => d.profile(),
+            Some(Err(_)) => None,
+            None => device_profile(&self.target.device),
+        }
+    }
 }
 
 /// Probes the printer and reads its local state without taking the lock.
@@ -202,6 +238,13 @@ pub fn status(printer: Option<&str>) -> Result<StatusReport> {
     let mut driver = open(&target)?;
     let probe = driver.probe();
     let mut warnings = Vec::new();
+    let model = match &probe {
+        Ok(Some(p)) => detect_model(p).transpose(),
+        _ => None,
+    };
+    if let Some(Ok(d)) = &model {
+        warnings.extend(mismatch_warning(driver.profile(), d));
+    }
     let mut products = Vec::new();
     if let Ok(Some(tape)) = probe
         .as_ref()
@@ -221,6 +264,7 @@ pub fn status(printer: Option<&str>) -> Result<StatusReport> {
         probe,
         state,
         products,
+        model,
         warnings,
     })
 }
@@ -407,7 +451,7 @@ pub fn start(printer: Option<&str>) -> Result<StartOutcome> {
         return Ok(out);
     }
     let mut driver = open(&target)?;
-    let status = probe_ready(&mut driver, &mut out.warnings)?;
+    let status = probe_model(&mut driver, &mut out.warnings)?;
     let detected = detected_width(status.as_ref(), &mut out.warnings);
     check_chain_swap(&mut state, status.as_ref(), &mut out.warnings);
     let detected_tape = status.as_ref().and_then(|s| s.loaded_tape.clone());
@@ -469,7 +513,7 @@ pub fn finish(printer: Option<&str>, defer: bool) -> Result<FinishOutcome> {
     let mut action = FinishAction::Nothing;
     if state.chain_open && !defer {
         let mut driver = open(&target)?;
-        let status = probe_ready(&mut driver, &mut warnings)?;
+        let status = probe_model(&mut driver, &mut warnings)?;
         detected_width(status.as_ref(), &mut warnings);
         check_chain_swap(&mut state, status.as_ref(), &mut warnings);
         if let (true, Some(width)) = (state.chain_open, state.chain_tape_width_mm) {
@@ -945,10 +989,11 @@ fn prepare(
         return Err(AppError::Data("Missing data rows".to_owned()));
     }
     let template = input.template.into_owned();
-    let profile = printer.profile().clone();
 
     let mut warnings = Vec::new();
-    let status = probe_ready(printer, &mut warnings)?;
+    let status = probe_model(printer, &mut warnings)?;
+    // After the probe: the detected model's geometry renders the labels.
+    let profile = printer.profile().clone();
     let resolved = loaded_tape(
         &template,
         status.as_ref(),
@@ -1000,6 +1045,51 @@ fn prepare(
         media,
         status,
     }))
+}
+
+/// Returns whether a job half-cuts between labels: the template asks for
+/// it, the media takes it, `no_half_cut` is off and the model has a half
+/// cutter. Warns when only the model stands in the way, so a template
+/// made for another printer still prints, with full cuts.
+pub fn half_cut_for(
+    template: &Template,
+    media: &MediaKind,
+    profile: &DeviceProfile,
+    no_half_cut: bool,
+    warnings: &mut Vec<Warning>,
+) -> bool {
+    let wanted = template.half_cut && media.supports_half_cut() && !no_half_cut;
+    if wanted && !profile.supports_half_cut {
+        warnings.push(Warning::new(
+            "printer",
+            format!(
+                "Unsupported half cut on {}: full cuts between labels",
+                profile.name
+            ),
+        ));
+    }
+    wanted && profile.supports_half_cut
+}
+
+/// Returns the printer warnings a job on the `loaded` tape carries before
+/// any label is encoded: unconfirmed values of the model that apply to the
+/// tape and cut (see [`stripsmith_printer::brother::job::job_warnings`]).
+/// Options the model refuses give none here; printing reports them.
+pub fn job_warnings(profile: &DeviceProfile, loaded: &LoadedTape, half_cut: bool) -> Vec<Warning> {
+    let opts = JobOptions {
+        cut: if half_cut {
+            CutMode::HalfCut
+        } else {
+            CutMode::FullCut
+        },
+        media: loaded.media.clone(),
+        ..JobOptions::new(loaded.spec.width_mm)
+    };
+    stripsmith_printer::brother::job::job_warnings(profile, &opts)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| Warning::new("printer", w))
+        .collect()
 }
 
 /// Prints all rows as one job, one label per row. In a session the job
@@ -1063,7 +1153,13 @@ pub fn print<'a>(
             )
         })
         .collect();
-    let half_cut = p.template.half_cut && p.loaded.media.supports_half_cut() && !opts.no_half_cut;
+    let half_cut = half_cut_for(
+        &p.template,
+        &p.loaded.media,
+        driver.profile(),
+        opts.no_half_cut,
+        &mut warnings,
+    );
     // `auto` and `finish` chain all pages but the last, which feeds and cuts
     // after itself: a separate finish page would come out as a loose blank
     // piece.
@@ -1122,4 +1218,62 @@ pub fn print<'a>(
             ended_session,
         }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stripsmith_model::{PT_P750W_ID, device_profile};
+
+    #[test]
+    fn half_cut_follows_the_model() {
+        let mut t = crate::load::new_template("t", 12.0);
+        t.half_cut = true;
+        let lam = MediaKind::Laminated;
+        let p750w = device_profile(PT_P750W_ID).unwrap();
+        let p710 = device_profile("brother-pt-p710bt").unwrap();
+        let mut w = Vec::new();
+        assert!(half_cut_for(&t, &lam, &p750w, false, &mut w));
+        assert!(w.is_empty());
+        assert!(!half_cut_for(&t, &lam, &p710, false, &mut w));
+        assert_eq!(
+            w.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "[printer warning]: Unsupported half cut on Brother PT-P710BT: full cuts between labels"
+            ]
+        );
+        // Not asked for: no warning.
+        let mut w = Vec::new();
+        assert!(!half_cut_for(&t, &lam, &p710, true, &mut w));
+        assert!(!half_cut_for(
+            &t,
+            &MediaKind::HeatShrink,
+            &p710,
+            false,
+            &mut w
+        ));
+        t.half_cut = false;
+        assert!(!half_cut_for(&t, &lam, &p710, false, &mut w));
+        assert!(w.is_empty());
+    }
+
+    #[test]
+    fn job_warnings_preview_profile_warnings() {
+        let loaded = LoadedTape {
+            spec: TapeSpec::laminated(12.0, Color::White, Color::Black),
+            source: TapeSource::Detected,
+            media: Some(MediaKind::Laminated),
+        };
+        let e310 = device_profile("brother-pt-e310bt").unwrap();
+        assert_eq!(
+            job_warnings(&e310, &loaded, true)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["[printer warning]: Unconfirmed half cut on Brother PT-E310BT"]
+        );
+        assert!(job_warnings(&e310, &loaded, false).is_empty());
+        let p750w = device_profile(PT_P750W_ID).unwrap();
+        assert!(job_warnings(&p750w, &loaded, true).is_empty());
+    }
 }

@@ -4,11 +4,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use stripsmith_model::{PT_P750W_ID, device_profile};
+use stripsmith_model::{DeviceProfile, PT_P750W_ID, device_profile};
+use stripsmith_printer::{Error as PrinterError, Printer, ProbeResult};
 
 use crate::error::AppError;
+use crate::issue::Warning;
+use crate::model::{DetectedModel, detect_model, mismatch_warning};
 use crate::state::{config_dir, write_atomic};
-use crate::target::parse_uri;
+use crate::target::{Target, open, parse_uri};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +26,8 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct PrinterEntry {
     pub uri: String,
-    /// Device profile id; the P750W when absent.
+    /// Device profile id: the detected model when the printer was added,
+    /// or the user's choice; the P750W when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
 }
@@ -67,39 +71,151 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Adds a printer to the configuration. The first printer becomes the
-/// default, so later commands work without naming one.
+/// How [`add_printer`] picks the device profile of a printer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceChoice {
+    /// Stores the model the printer reports; `fallback` (default: the
+    /// PT-P750W) when it reports none or cannot be reached.
+    Detect { fallback: Option<String> },
+    /// Stores this profile id; warns when the printer reports another
+    /// model.
+    Fixed(String),
+}
+
+impl DeviceChoice {
+    /// Returns the profile id stored when detection gives none.
+    fn manual(&self) -> &str {
+        match self {
+            Self::Detect { fallback } => fallback.as_deref().unwrap_or(PT_P750W_ID),
+            Self::Fixed(id) => id,
+        }
+    }
+}
+
+/// Result of [`add_printer`].
+#[derive(Debug, Clone, Serialize)]
+pub struct AddPrinterOutcome {
+    pub name: String,
+    /// Stored device profile id.
+    pub device: String,
+    /// Model the printer reported; `None` when unreachable, without status
+    /// channel (`file://`) or silent about its model.
+    pub detected: Option<DetectedModel>,
+    pub warnings: Vec<Warning>,
+}
+
+/// Adds a printer to the configuration. Probes it first (see
+/// [`DeviceChoice`]); a printer that reports a model the printer tables
+/// lack is refused with [`AppError::UnsupportedModel`]. The first printer
+/// becomes the default, so later commands work without naming one.
 pub fn add_printer(
     name: &str,
     uri: &str,
-    device: Option<&str>,
+    choice: &DeviceChoice,
     make_default: bool,
-) -> Result<(), AppError> {
+) -> Result<AddPrinterOutcome, AppError> {
     if !valid_name(name) {
         return Err(AppError::Config(format!(
             "Invalid printer name `{name}`, expected letters, digits, `-`, `_` or `.`"
         )));
     }
-    parse_uri(uri)?;
-    let device = device.unwrap_or(PT_P750W_ID).to_owned();
-    if device_profile(&device).is_none() {
-        return Err(AppError::Config(format!("Unknown device `{device}`")));
+    let parsed = parse_uri(uri)?;
+    let manual = choice.manual();
+    let Some(manual_profile) = device_profile(manual) else {
+        return Err(AppError::Config(format!("Unknown device `{manual}`")));
+    };
+    let duplicate = |config: &Config| {
+        config
+            .printers
+            .contains_key(name)
+            .then(|| AppError::Config(format!("Duplicate printer `{name}`")))
+    };
+    // Checked before the probe too, which can take seconds.
+    if let Some(e) = duplicate(&Config::load()?) {
+        return Err(e);
     }
+    let target = Target {
+        name: name.to_owned(),
+        uri: parsed,
+        device: manual_profile.id.clone(),
+    };
+    let probe = open(&target)?.probe();
+    let (device, detected, warnings) = pick_device(choice, &manual_profile, probe)?;
     let mut config = Config::load()?;
-    if config.printers.contains_key(name) {
-        return Err(AppError::Config(format!("Duplicate printer `{name}`")));
+    if let Some(e) = duplicate(&config) {
+        return Err(e);
     }
     config.printers.insert(
         name.to_owned(),
         PrinterEntry {
             uri: uri.to_owned(),
-            device: Some(device),
+            device: Some(device.clone()),
         },
     );
     if make_default || config.default_printer.is_none() {
         config.default_printer = Some(name.to_owned());
     }
-    config.save()
+    config.save()?;
+    Ok(AddPrinterOutcome {
+        name: name.to_owned(),
+        device,
+        detected,
+        warnings,
+    })
+}
+
+/// Returns the profile id to store, the detected model and the warnings,
+/// from the probe answer of a printer being added. `manual`: the profile
+/// of [`DeviceChoice::manual`].
+fn pick_device(
+    choice: &DeviceChoice,
+    manual: &DeviceProfile,
+    probe: Result<Option<ProbeResult>, PrinterError>,
+) -> Result<(String, Option<DetectedModel>, Vec<Warning>), AppError> {
+    let mut warnings = Vec::new();
+    let cannot = |why: &str| {
+        Warning::new(
+            "printer",
+            format!("Cannot detect printer model: {why}, using {}", manual.name),
+        )
+    };
+    let detected = match probe {
+        Ok(Some(probe)) => match detect_model(&probe) {
+            Ok(Some(d)) => Some(d),
+            Ok(None) => {
+                warnings.push(cannot("printer reports none"));
+                None
+            }
+            Err(m) => return Err(AppError::UnsupportedModel(m)),
+        },
+        Ok(None) => {
+            if matches!(choice, DeviceChoice::Detect { .. }) {
+                warnings.push(cannot("no status channel"));
+            }
+            None
+        }
+        Err(e) => {
+            warnings.push(cannot(strip_code(&e.to_string())));
+            None
+        }
+    };
+    let device = match (choice, &detected) {
+        (DeviceChoice::Detect { .. }, Some(d)) => d.device.clone(),
+        (DeviceChoice::Fixed(_), Some(d)) => {
+            warnings.extend(mismatch_warning(manual, d));
+            manual.id.clone()
+        }
+        (_, None) => manual.id.clone(),
+    };
+    Ok((device, detected, warnings))
+}
+
+/// Removes a leading `[error code]: ` for nesting one message in another.
+fn strip_code(msg: &str) -> &str {
+    match msg.strip_prefix('[').and_then(|m| m.split_once("]: ")) {
+        Some((_, rest)) => rest,
+        None => msg,
+    }
 }
 
 /// Removes a printer; it stops being the default.
@@ -126,5 +242,67 @@ mod tests {
         assert!(!valid_name(".hidden"));
         assert!(!valid_name("a/b"));
         assert!(!valid_name("a b"));
+    }
+
+    fn named(make: &str) -> Result<Option<ProbeResult>, PrinterError> {
+        let mut p = ProbeResult::new(
+            stripsmith_printer::PrinterState::Idle,
+            stripsmith_printer::ProbeSource::Ipp,
+        );
+        p.make_and_model = Some(make.to_owned());
+        Ok(Some(p))
+    }
+
+    #[test]
+    fn added_printer_takes_detected_model() {
+        let p750w = device_profile(PT_P750W_ID).unwrap();
+        let detect = DeviceChoice::Detect { fallback: None };
+        let (device, detected, warnings) =
+            pick_device(&detect, &p750w, named("Brother PT-P710BT")).unwrap();
+        assert_eq!(device, "brother-pt-p710bt");
+        assert_eq!(detected.unwrap().device, "brother-pt-p710bt");
+        assert!(warnings.is_empty());
+
+        // An explicit choice stays, with a warning naming both models.
+        let fixed = DeviceChoice::Fixed(PT_P750W_ID.to_owned());
+        let (device, _, warnings) =
+            pick_device(&fixed, &p750w, named("Brother PT-P710BT")).unwrap();
+        assert_eq!(device, PT_P750W_ID);
+        assert_eq!(
+            warnings[0].message,
+            "Detected Brother PT-P710BT, configured Brother PT-P750W: printing uses detected model"
+        );
+
+        let e = pick_device(&detect, &p750w, named("Brother PT-D800W")).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "[printer error]: Unsupported printer model `Brother PT-D800W`"
+        );
+        assert!(e.issue_url().is_some());
+    }
+
+    #[test]
+    fn unreachable_printer_keeps_manual_choice() {
+        let h500 = device_profile("brother-pt-h500").unwrap();
+        let detect = DeviceChoice::Detect {
+            fallback: Some(h500.id.clone()),
+        };
+        let unreachable = Err(PrinterError::Unreachable {
+            host: "printer.local".to_owned(),
+            timeout: std::time::Duration::from_secs(5),
+        });
+        let (device, detected, warnings) = pick_device(&detect, &h500, unreachable).unwrap();
+        assert_eq!((device.as_str(), detected), ("brother-pt-h500", None));
+        assert_eq!(
+            warnings[0].to_string(),
+            "[printer warning]: Cannot detect printer model: Cannot reach printer at printer.local: \
+             no answer within 5 s (asleep or off), using Brother PT-H500"
+        );
+        let (device, _, warnings) = pick_device(&detect, &h500, Ok(None)).unwrap();
+        assert_eq!(device, "brother-pt-h500");
+        assert_eq!(
+            warnings[0].message,
+            "Cannot detect printer model: no status channel, using Brother PT-H500"
+        );
     }
 }

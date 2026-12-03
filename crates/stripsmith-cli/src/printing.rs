@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use stripsmith_app::{
-    AppError, Config, DetectedTape, FinishAction, PrintInput, PrintOptions, TapeSetRequest,
-    Warning, describe_spec, describe_tape, load_template, parse_sets, read_rows, renderer,
-    select_rows, state_name,
+    AppError, Config, DetectedModel, DetectedTape, DeviceChoice, FinishAction, ModelSource,
+    PrintInput, PrintOptions, TapeSetRequest, Warning, describe_spec, describe_tape, load_template,
+    parse_sets, read_rows, renderer, select_rows, state_name,
 };
-use stripsmith_model::{Color, MediaKind, Severity};
+use stripsmith_model::{Color, MediaKind, ProfileWarning, Severity, device_profile};
 use stripsmith_printer::ProbeSource;
 use stripsmith_printer::error::{Mm, describe_reasons};
 
@@ -51,7 +51,22 @@ pub fn printers(cmd: PrintersCmd) -> Result<(), AppError> {
             uri,
             device,
             default,
-        } => stripsmith_app::add_printer(&name, &uri, device.as_deref(), default),
+        } => {
+            let choice = match device {
+                Some(id) => DeviceChoice::Fixed(id),
+                None => DeviceChoice::Detect { fallback: None },
+            };
+            let out = stripsmith_app::add_printer(&name, &uri, &choice, default)?;
+            print_warnings(&out.warnings);
+            let how = match &out.detected {
+                Some(d) if d.device == out.device => format!("detected, {}", source_text(d)),
+                _ if matches!(choice, DeviceChoice::Fixed(_)) => "given".to_owned(),
+                _ => "not detected".to_owned(),
+            };
+            let name = device_profile(&out.device).map_or(out.device.clone(), |p| p.name);
+            println!("added printer `{}`: {name} ({how})", out.name);
+            Ok(())
+        }
         PrintersCmd::Remove { name } => stripsmith_app::remove_printer(&name),
         PrintersCmd::Discover { timeout } => {
             if !timeout.is_finite() || timeout <= 0.0 {
@@ -75,6 +90,27 @@ pub fn printers(cmd: PrintersCmd) -> Result<(), AppError> {
 }
 
 // ---- status and tape ---------------------------------------------------
+
+/// Returns `status code 68h` or `IPP make-and-model`.
+fn source_text(d: &DetectedModel) -> String {
+    match (d.source, d.status_code) {
+        (ModelSource::StatusBlock, Some(code)) => format!("status code {code:02X}h"),
+        _ => "IPP make-and-model".to_owned(),
+    }
+}
+
+/// Returns `half cut unconfirmed, …` for the profile warnings of a model.
+fn model_notes(d: &DetectedModel) -> String {
+    d.warnings
+        .iter()
+        .map(|w| match w {
+            ProfileWarning::HighResUnconfirmed => "high resolution unconfirmed",
+            ProfileWarning::HalfCutUnconfirmed => "half cut unconfirmed",
+            ProfileWarning::PinOrientationUnverified => "print position across tape unverified",
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 pub fn status(ctx: &Ctx) -> Result<(), AppError> {
     let report = stripsmith_app::status(ctx.printer)?;
@@ -116,7 +152,27 @@ pub fn status(ctx: &Ctx) -> Result<(), AppError> {
                 None if s.cassette.is_some() => println!("detected tape: none"),
                 None => println!("detected tape: unknown (no status block)"),
             }
+            match &report.model {
+                Some(Ok(d)) => {
+                    let notes = model_notes(d);
+                    let notes = if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {notes}")
+                    };
+                    println!("model: {} ({}){notes}", d.name, source_text(d));
+                }
+                // The returned error names the model and the support link.
+                Some(Err(_)) => println!("model: unsupported"),
+                None => println!("model: unknown (not reported)"),
+            }
             if let Some(c) = &s.cassette {
+                if let Some(b) = c.battery {
+                    println!("battery: {b}");
+                }
+                if let Some(e) = c.extended_error {
+                    println!("extended error: {e}");
+                }
                 println!("status block: {}", c.summary());
             }
         }
@@ -141,7 +197,11 @@ pub fn status(ctx: &Ctx) -> Result<(), AppError> {
         ),
         None => println!("session: none"),
     }
-    report.probe.map(|_| ()).map_err(AppError::from)
+    report.probe.map_err(AppError::from)?;
+    match report.model {
+        Some(Err(m)) => Err(AppError::UnsupportedModel(m)),
+        _ => Ok(()),
+    }
 }
 
 fn parse_enum<T: serde::de::DeserializeOwned>(flag: &str, value: &str) -> Result<T, AppError> {

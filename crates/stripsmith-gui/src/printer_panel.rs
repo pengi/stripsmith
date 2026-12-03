@@ -10,8 +10,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    Config, FinishAction, PrinterStateFile, Session, TapeChecks, TapeSource, describe_spec,
-    tape_check,
+    AppError, Config, FinishAction, PrinterStateFile, Session, TapeChecks, TapeSource,
+    UnsupportedModel, describe_spec, tape_check,
 };
 use stripsmith_model::{DeviceProfile, TapeProduct, TapeSpec, Template, device_profile};
 use stripsmith_printer::error::{Mm, describe_reasons};
@@ -87,6 +87,18 @@ pub struct Summary {
     /// The printer serves no status block: the user confirms the tape.
     pub needs_confirmation: bool,
     pub session: Option<SessionInfo>,
+    /// Model the printer reports, e.g. `Brother PT-P750W (status code
+    /// 68h)`; `None` when it reports none.
+    pub model: Option<String>,
+    /// Battery level, where the model reports one.
+    pub battery: Option<String>,
+    /// Extended error of the status block, where set.
+    pub extended_error: Option<String>,
+    /// Link that requests support for an unsupported model.
+    pub issue_url: Option<String>,
+    /// Status warnings: a detected model other than the configured one,
+    /// tape conflicts, `[code warning]: Headline`.
+    pub warnings: Vec<String>,
 }
 
 impl Summary {
@@ -102,6 +114,11 @@ impl Summary {
             checks: None,
             needs_confirmation: false,
             session: None,
+            model: None,
+            battery: None,
+            extended_error: None,
+            issue_url: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -177,8 +194,19 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
         Some(p) => state_text(p),
         None => ("No status channel".to_owned(), Level::Neutral),
     };
-    let profile: Option<DeviceProfile> =
-        device_profile(&report.target.device).or_else(|| device_profile(&t.device));
+    let cassette = probe.and_then(|p| p.cassette.as_ref());
+    let model = match &report.model {
+        Some(Ok(d)) => Some(d.describe()),
+        Some(Err(m)) => {
+            let mut s = Summary::plain(Level::Error, "Unsupported model");
+            s.detail = Some(AppError::UnsupportedModel(m.clone()).to_string());
+            s.issue_url = m.issue_url();
+            s.session = session;
+            return s;
+        }
+        None => None,
+    };
+    let profile: Option<DeviceProfile> = report.profile().or_else(|| device_profile(&t.device));
     let mut summary = Summary {
         level,
         state_level: level,
@@ -190,6 +218,13 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
         checks: None,
         needs_confirmation: probe.is_none_or(|p| p.loaded_tape.is_none()),
         session,
+        model,
+        battery: cassette.and_then(|c| c.battery).map(|b| b.to_string()),
+        extended_error: cassette
+            .and_then(|c| c.extended_error)
+            .map(|e| e.to_string()),
+        issue_url: None,
+        warnings: report.warnings.iter().map(ToString::to_string).collect(),
     };
     if level == Level::Error {
         // A stopped printer reports no reliable tape.
@@ -374,7 +409,8 @@ impl PrinterPanel {
         {
             self.add = None;
             self.reload_config();
-            self.select(Some(added));
+            self.message = Some(added.message);
+            self.select(Some(added.name));
         }
         if let Some(d) = &mut self.confirm
             && let Some(result) = d.poll()
@@ -408,9 +444,18 @@ impl PrinterPanel {
             .and_then(Option::as_ref)
     }
 
-    /// Returns the device profile of the selected printer.
+    /// Returns the device profile printing uses on the selected printer:
+    /// the model of the last status, else the configured one.
     pub fn profile(&self) -> Option<DeviceProfile> {
         let name = self.selected.as_ref()?;
+        if let Some(report) = self
+            .status
+            .as_ref()
+            .filter(|u| &u.printer == name)
+            .and_then(|u| u.result.as_ref().ok())
+        {
+            return report.profile();
+        }
         let device = self
             .config
             .printers
@@ -418,6 +463,17 @@ impl PrinterPanel {
             .and_then(|p| p.device.clone())
             .unwrap_or_else(|| stripsmith_model::PT_P750W_ID.to_owned());
         device_profile(&device)
+    }
+
+    /// Returns the unsupported model the last status of the selected
+    /// printer reports.
+    pub fn unsupported_model(&self) -> Option<&UnsupportedModel> {
+        self.status
+            .as_ref()
+            .filter(|u| self.selected.as_ref() == Some(&u.printer))
+            .and_then(|u| u.result.as_ref().ok())
+            .and_then(|r| r.model.as_ref())
+            .and_then(|m| m.as_ref().err())
     }
 
     /// Returns whether a session is open on the selected printer.
@@ -603,7 +659,29 @@ fn details(
                 ui.end_row();
                 if let Some(d) = &summary.detail {
                     ui.label("");
-                    ui.add(egui::Label::new(RichText::new(d).small().color(p.text_weak)).wrap());
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(d).small().color(p.text_weak)).wrap(),
+                        );
+                        if let Some(url) = &summary.issue_url {
+                            crate::printer_dialogs::issue_link(ui, url);
+                        }
+                    });
+                    ui.end_row();
+                }
+                if let Some(m) = &summary.model {
+                    ui.label(RichText::new("Model").color(p.text_weak));
+                    ui.add(egui::Label::new(m).wrap());
+                    ui.end_row();
+                }
+                if let Some(b) = &summary.battery {
+                    ui.label(RichText::new("Battery").color(p.text_weak));
+                    ui.label(b);
+                    ui.end_row();
+                }
+                if let Some(e) = &summary.extended_error {
+                    ui.label(RichText::new("Error").color(p.text_weak));
+                    ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
                     ui.end_row();
                 }
                 ui.label(RichText::new("Loaded").color(p.text_weak));
@@ -617,6 +695,9 @@ fn details(
                 ui.add(egui::Label::new(describe_spec(&editor.template().tape)).wrap());
                 ui.end_row();
             });
+        for w in &summary.warnings {
+            ui.add(egui::Label::new(RichText::new(w).small().color(p.warn)).wrap());
+        }
         ui.add_space(4.0);
         if let Some(c) = &summary.checks
             && summary.tape_match != TapeMatch::Unknown
@@ -889,6 +970,7 @@ mod tests {
                 probe: Ok(probe),
                 state: PrinterStateFile::default(),
                 products: Vec::new(),
+                model: None,
                 warnings: Vec::new(),
             }),
             at: Instant::now(),

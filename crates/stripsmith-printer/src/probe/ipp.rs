@@ -51,12 +51,13 @@ const TAG_MEMBER_NAME: u8 = 0x4A;
 
 /// Attributes the status probe asks for. Asking for these instead of `all`
 /// keeps the printer's name and network identifiers out of the reply.
-pub const STATUS_ATTRIBUTES: [&str; 5] = [
+pub const STATUS_ATTRIBUTES: [&str; 6] = [
     "printer-state",
     "printer-state-reasons",
     "printer-state-message",
     "media-ready",
     "media-col-ready",
+    "printer-make-and-model",
 ];
 
 fn err(what: impl fmt::Display) -> Error {
@@ -452,6 +453,12 @@ pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
         .map(|x| f64::from(x) / 100.0);
     let loaded_width_mm =
         col_width.or_else(|| media_name.as_deref().and_then(width_from_media_name));
+    let make_and_model = resp
+        .first("printer-make-and-model")
+        .and_then(IppValue::as_text)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Ok(ProbeResult {
         state,
         reasons,
@@ -460,6 +467,7 @@ pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
         source: ProbeSource::Ipp,
         cassette: None,
         loaded_tape: None,
+        make_and_model,
     }
     .without_width_if_blocked())
 }
@@ -716,10 +724,21 @@ mod tests {
         // Stopped: the width is not trusted.
         assert_eq!(st.loaded_width_mm, None);
         assert_eq!(st.media_name.as_deref(), Some("roll_current_12x0mm"));
+        assert_eq!(st.make_and_model, None);
         assert_eq!(
             resp.first("media-col-ready").unwrap().to_string(),
             "{media-size={x-dimension=1200}}"
         );
+    }
+
+    #[test]
+    fn reads_make_and_model() {
+        let mut a = Vec::new();
+        push_attr(&mut a, TAG_ENUM, "printer-state", &3i32.to_be_bytes());
+        push_attr(&mut a, 0x41, "printer-make-and-model", b"Brother PT-P750W");
+        let resp = decode_response(&response(&a)).unwrap();
+        let st = status_from_response(&resp).unwrap();
+        assert_eq!(st.make_and_model.as_deref(), Some("Brother PT-P750W"));
     }
 
     #[test]

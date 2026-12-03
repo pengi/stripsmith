@@ -39,6 +39,10 @@ pub enum AppError {
     /// The document changed since the client read it; nothing applied.
     #[error("[conflict error]: Expected revision {expected}, document at revision {actual}")]
     Conflict { expected: u64, actual: u64 },
+    /// The printer reports a model the printer tables lack; nothing was
+    /// sent. [`AppError::issue_url`] links to a support request.
+    #[error("[printer error]: {0}")]
+    UnsupportedModel(crate::model::UnsupportedModel),
     #[error(transparent)]
     Printer(#[from] stripsmith_printer::Error),
     #[error(transparent)]
@@ -68,6 +72,15 @@ impl AppError {
     /// error.
     pub fn is_overridable(&self) -> bool {
         matches!(self, Self::TapeUnconfirmed(_))
+    }
+
+    /// Returns the link that opens a GitHub issue asking for support of an
+    /// unsupported printer model.
+    pub fn issue_url(&self) -> Option<String> {
+        match self {
+            Self::UnsupportedModel(m) => m.issue_url(),
+            _ => None,
+        }
     }
 
     pub fn usage(msg: impl Into<String>) -> Self {

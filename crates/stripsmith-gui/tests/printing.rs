@@ -60,7 +60,14 @@ fn dump_path(dir: &Path) -> PathBuf {
 /// status arrived.
 fn setup(dir: &Path, rows: usize) -> Harness<'static, StripsmithApp> {
     let uri = format!("file://{}", dump_path(dir).display());
-    stripsmith_app::add_printer(PRINTER, &uri, None, true).unwrap();
+    let detect = stripsmith_app::DeviceChoice::Detect { fallback: None };
+    stripsmith_app::add_printer(PRINTER, &uri, &detect, true).unwrap();
+    app_with_rows(rows)
+}
+
+/// Returns the app with the template and rows of [`setup`] for the
+/// printer already configured.
+fn app_with_rows(rows: usize) -> Harness<'static, StripsmithApp> {
     let mut h = harness_printers(None, ThemePreference::Light);
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(vec![
@@ -463,4 +470,72 @@ fn confirm_tape_dialog_sets_loaded_tape() {
         .tape
         .unwrap();
     assert_eq!((tape.width_mm, tape.tape_color), (12.0, Color::White));
+}
+
+#[test]
+fn detected_model_disables_half_cut() {
+    let Some(dir) = in_child(
+        "detected_model_disables_half_cut",
+        "state=idle,model=76,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 2);
+    let s = summary(&h);
+    assert_eq!(
+        s.model.as_deref(),
+        Some("Brother PT-P710BT (status code 76h)")
+    );
+    // Added while the printer reported its model: no mismatch.
+    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+    assert_eq!(
+        h.state().printers.profile().unwrap().id,
+        "brother-pt-p710bt"
+    );
+    open_print_dialog(&mut h);
+    assert!(radio_selected(&h, "Full cut"), "half cut forced off");
+    assert!(
+        h.get_by_role_and_label(Role::RadioButton, "Half cut")
+            .accesskit_node()
+            .is_disabled()
+    );
+    print_and_wait(&mut h);
+    let report = h.state().print.report.clone().unwrap();
+    assert!(matches!(report.result, JobResult::Printed(_)), "{report:?}");
+    let dump = std::fs::read(dump_path(&dir)).unwrap();
+    assert!(advanced_modes(&dump).iter().all(|b| b & 0x04 == 0));
+}
+
+#[test]
+fn unsupported_model_blocks_printing_with_link() {
+    let Some(dir) = in_child(
+        "unsupported_model_blocks_printing_with_link",
+        "state=idle,model=7A,make=Brother PT-D800W",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump_path(&dir).display());
+    let detect = stripsmith_app::DeviceChoice::Detect { fallback: None };
+    let err = stripsmith_app::add_printer(PRINTER, &uri, &detect, true).unwrap_err();
+    assert!(err.issue_url().is_some());
+    // Configured before the printer reported its model.
+    let mut config = stripsmith_app::Config::default();
+    config.printers.insert(
+        PRINTER.to_owned(),
+        stripsmith_app::PrinterEntry { uri, device: None },
+    );
+    config.default_printer = Some(PRINTER.to_owned());
+    config.save().unwrap();
+    let mut h = app_with_rows(1);
+    let s = summary(&h);
+    assert_eq!(s.state, "Unsupported model");
+    assert!(s.issue_url.is_some());
+    open_print_dialog(&mut h);
+    h.get_by_label_contains("Unsupported printer model `Brother PT-D800W`");
+    h.get_by_label_contains("Request support for this model");
+    assert!(
+        h.get_by_role_and_label(Role::Button, "Print")
+            .accesskit_node()
+            .is_disabled()
+    );
 }

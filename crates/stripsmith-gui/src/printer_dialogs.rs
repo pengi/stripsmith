@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use eframe::egui::{self, Id, Modal, RichText, TextEdit};
 use egui_phosphor::regular as icon;
-use stripsmith_app::{DiscoveredPrinter, TapeSetRequest, describe_tape, valid_name};
-use stripsmith_model::{PT_P750W_ID, TapeSpec, device_profiles};
+use stripsmith_app::{
+    AddPrinterOutcome, DeviceChoice, DiscoveredPrinter, TapeSetRequest, describe_tape, valid_name,
+};
+use stripsmith_model::{PT_P750W_ID, TapeSpec, device_profile, device_profiles};
 use stripsmith_printer::error::Mm;
 
 use crate::files::{dialog_frame, primary_button, secondary_button};
@@ -19,19 +21,40 @@ use crate::theme;
 /// Browse time of the "Discover" button.
 const DISCOVER_TIME: Duration = Duration::from_secs(3);
 
+/// Failed add: library message and, for an unsupported model, the link
+/// that requests support for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddError {
+    pub message: String,
+    pub issue_url: Option<String>,
+}
+
+/// Printer added by the dialog: its name and the text for the panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Added {
+    pub name: String,
+    /// `Added printer `p`: Brother PT-P750W (detected)` and the warnings.
+    pub message: String,
+}
+
 /// State of the "Add printer" dialog.
 pub struct AddPrinterDialog {
     pub name: String,
     pub uri: String,
-    /// Device profile id.
+    /// Device profile id: the override, or the fallback while `detect` is
+    /// on.
     pub device: String,
+    /// Probe the printer and store the model it reports; `device` applies
+    /// when it cannot be reached.
+    pub detect: bool,
     pub make_default: bool,
     /// Library message of a failed add or discovery.
-    pub error: Option<String>,
+    pub error: Option<AddError>,
     discover: Option<Task<Result<Vec<DiscoveredPrinter>, String>>>,
     /// Printers of the last discovery.
     pub found: Option<Vec<DiscoveredPrinter>>,
-    added: Option<String>,
+    adding: Option<Task<Result<Added, AddError>>>,
+    added: Option<Added>,
 }
 
 impl Default for AddPrinterDialog {
@@ -40,27 +63,41 @@ impl Default for AddPrinterDialog {
             name: String::new(),
             uri: String::new(),
             device: PT_P750W_ID.to_owned(),
+            detect: true,
             make_default: false,
             error: None,
             discover: None,
             found: None,
+            adding: None,
             added: None,
         }
     }
 }
 
 impl AddPrinterDialog {
-    /// Collects a finished discovery; returns the name of the printer once
-    /// it was added.
-    pub fn poll(&mut self) -> Option<String> {
+    /// Collects a finished discovery or add; returns the printer once it
+    /// was added.
+    pub fn poll(&mut self) -> Option<Added> {
         if let Some(result) = self.discover.as_ref().and_then(Task::poll) {
             self.discover = None;
             match result.and_then(|r| r) {
                 Ok(found) => self.found = Some(found),
+                Err(e) => self.error = Some(AddError::plain(e)),
+            }
+        }
+        if let Some(result) = self.adding.as_ref().and_then(Task::poll) {
+            self.adding = None;
+            match result.map_err(AddError::plain).and_then(|r| r) {
+                Ok(added) => self.added = Some(added),
                 Err(e) => self.error = Some(e),
             }
         }
         self.added.take()
+    }
+
+    /// Returns whether an add is probing the printer.
+    pub fn busy(&self) -> bool {
+        self.adding.is_some()
     }
 
     fn pick(&mut self, p: &DiscoveredPrinter) {
@@ -70,18 +107,56 @@ impl AddPrinterDialog {
         }
     }
 
-    fn add(&mut self) {
-        let name = self.name.trim();
-        match stripsmith_app::add_printer(
-            name,
-            self.uri.trim(),
-            Some(&self.device),
-            self.make_default,
-        ) {
-            Ok(()) => self.added = Some(name.to_owned()),
-            Err(e) => self.error = Some(e.to_string()),
+    /// Adds the printer in the background: probing a sleeping printer
+    /// takes seconds.
+    fn add(&mut self, ctx: &egui::Context) {
+        let name = self.name.trim().to_owned();
+        let uri = self.uri.trim().to_owned();
+        let choice = if self.detect {
+            DeviceChoice::Detect {
+                fallback: Some(self.device.clone()),
+            }
+        } else {
+            DeviceChoice::Fixed(self.device.clone())
+        };
+        let make_default = self.make_default;
+        self.adding = Some(Task::spawn(ctx, "Adding printer", move || {
+            stripsmith_app::add_printer(&name, &uri, &choice, make_default)
+                .map(|out| Added {
+                    message: added_text(&out),
+                    name: out.name,
+                })
+                .map_err(|e| AddError {
+                    message: e.to_string(),
+                    issue_url: e.issue_url(),
+                })
+        }));
+    }
+}
+
+impl AddError {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            issue_url: None,
         }
     }
+}
+
+/// Returns `Added printer `p`: Brother PT-P750W (detected)` followed by the
+/// warnings, one per line.
+pub fn added_text(out: &AddPrinterOutcome) -> String {
+    let name = device_profile(&out.device).map_or(out.device.clone(), |p| p.name);
+    let how = match &out.detected {
+        Some(d) if d.device == out.device => "detected",
+        _ => "not detected",
+    };
+    let mut msg = format!("Added printer `{}`: {name} ({how})", out.name);
+    for w in &out.warnings {
+        msg.push('\n');
+        msg.push_str(&w.to_string());
+    }
+    msg
 }
 
 /// Derives a configuration name from an mDNS instance name: portable
@@ -224,7 +299,14 @@ fn add_dialog(ctx: &egui::Context, d: &mut AddPrinterDialog) -> bool {
                         "tcp://host[:port] for network printers, file:///path.bin for a byte dump",
                     );
                     ui.end_row();
-                    let label = ui.label("Device").id;
+                    ui.label("");
+                    ui.checkbox(&mut d.detect, "Detect model").on_hover_text(
+                        "Probe the printer and store the model it reports; the device below applies when the printer cannot be reached",
+                    );
+                    ui.end_row();
+                    let label = ui
+                        .label(if d.detect { "Fallback device" } else { "Device" })
+                        .id;
                     let profiles = device_profiles();
                     let current = profiles
                         .iter()
@@ -293,25 +375,32 @@ fn add_dialog(ctx: &egui::Context, d: &mut AddPrinterDialog) -> bool {
             }
             if let Some(e) = &d.error {
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
+                error_with_link(ui, &e.message, e.issue_url.as_deref());
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                let ready = !d.name.trim().is_empty() && !d.uri.trim().is_empty();
+                let busy = d.busy();
+                let ready = !busy && !d.name.trim().is_empty() && !d.uri.trim().is_empty();
                 if ui
                     .add_enabled_ui(ready, |ui| primary_button(ui, "Add"))
                     .inner
                     .clicked()
                 {
                     d.error = None;
-                    d.add();
+                    d.add(ctx);
                 }
                 if secondary_button(ui, "Cancel").clicked() {
                     close = true;
                 }
+                if busy {
+                    ui.spinner();
+                    ui.label(RichText::new("Probing printer…").color(p.text_weak));
+                }
             });
         });
-    close || modal.should_close()
+    // A running add still writes the configuration; the dialog stays to
+    // collect its result.
+    (close || modal.should_close()) && !d.busy()
 }
 
 /// Returns whether the dialog closed without confirming.
@@ -418,6 +507,26 @@ fn confirm_dialog(
         });
     });
     close || modal.should_close()
+}
+
+/// Shows an error message; with `issue_url`, a link below it that opens a
+/// GitHub issue requesting support for the printer model.
+pub fn error_with_link(ui: &mut egui::Ui, message: &str, issue_url: Option<&str>) {
+    let p = theme::current(ui);
+    ui.add(egui::Label::new(RichText::new(message).color(p.error_text)).wrap());
+    if let Some(url) = issue_url {
+        issue_link(ui, url);
+    }
+}
+
+/// Shows the link that opens a prefilled GitHub issue requesting support
+/// for an unsupported printer model.
+pub fn issue_link(ui: &mut egui::Ui, url: &str) {
+    ui.add(egui::Hyperlink::from_label_and_url(
+        format!("{}  Request support for this model", icon::GITHUB_LOGO),
+        url,
+    ))
+    .on_hover_text("Opens a prefilled GitHub issue in the browser");
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use rmcp::{schemars, tool, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stripsmith_app::{
-    PrintOptions, Row, TapeSetRequest, finish, start, state_name, status, tape_set,
+    AppError, PrintOptions, Row, TapeSetRequest, finish, start, state_name, status, tape_set,
 };
 use stripsmith_model::{Color, MediaKind, Severity};
 
@@ -50,7 +50,10 @@ pub struct PrintParams {
     rows: Option<Vec<Row>>,
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
-    /// Full cuts between labels instead of half cuts.
+    /// Full cuts between labels instead of half cuts. Models without a
+    /// half cutter (printer_status `probe.model.supports_half_cut` false)
+    /// always cut fully; the result then warns if the template asked for
+    /// half cuts.
     full_cut: Option<bool>,
     /// Print on the loaded tape although an enforced tape type or colour
     /// differs or is unconfirmed (`tape_attribute_mismatch`). Default
@@ -72,6 +75,8 @@ pub struct AutoParams {
     rows: Option<Vec<Row>>,
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
+    /// Full cuts between labels instead of half cuts; see print_labels.
+    full_cut: Option<bool>,
     /// Print on the loaded tape although an enforced tape type or colour
     /// differs or is unconfirmed (`tape_attribute_mismatch`). Default
     /// false. Ask the user before setting it. A different print width
@@ -136,7 +141,7 @@ fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
 impl StripsmithServer {
     #[tool(
         title = "Read printer status",
-        description = "Probes the printer and returns its state, reasons, the detected tape (width, media and colours from the printer's status block, with matching product codes), the tape confirmed with set_loaded_tape, and the session state. Contacts the printer.",
+        description = "Probes the printer and returns its state, reasons, the detected model (`probe.model`: profile id, name, `supports_half_cut`, unconfirmed values; printing uses it over the configured `device`, with a warning when they differ; an unsupported model gives `error` and `issue_url`, a link to show the user), battery level and extended error where the model reports them, the detected tape (width, media and colours from the printer's status block, with matching product codes), the tape confirmed with set_loaded_tape, and the session state. Contacts the printer.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -146,6 +151,14 @@ impl StripsmithServer {
     fn printer_status(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
         reply((|| -> Res<Value> {
             let report = status(self.printer(&p.printer).as_deref())?;
+            let model = match &report.model {
+                Some(Ok(d)) => json!(d),
+                Some(Err(m)) => json!({
+                    "error": AppError::UnsupportedModel(m.clone()).to_string(),
+                    "issue_url": m.issue_url(),
+                }),
+                None => Value::Null,
+            };
             let probe = match &report.probe {
                 Ok(Some(s)) => json!({
                     "state": state_name(s.state),
@@ -153,6 +166,13 @@ impl StripsmithServer {
                     "loaded_width_mm": s.loaded_width_mm,
                     "detected_tape": s.loaded_tape,
                     "detected_products": report.products.iter().map(|p| &p.code).collect::<Vec<_>>(),
+                    "model": model,
+                    "battery": s.cassette.as_ref().and_then(|c| c.battery).map(|b| b.to_string()),
+                    "extended_error": s
+                        .cassette
+                        .as_ref()
+                        .and_then(|c| c.extended_error)
+                        .map(|e| e.to_string()),
                     "status_block": s.cassette.as_ref().map(|c| c.summary()),
                     "media_name": s.media_name,
                     "source": format!("{:?}", s.source).to_lowercase(),
@@ -212,7 +232,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Print labels",
-        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. The last label stays in the printer for the next job; with `finish` true the job ends with a feed and cut and ends the session (no extra blank piece; `job.ended_session` holds the final counters). Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. Check render_preview and validate first.",
+        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. The last label stays in the printer for the next job; with `finish` true the job ends with a feed and cut and ends the session (no extra blank piece; `job.ended_session` holds the final counters). Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. An unsupported printer model refuses with a support link to show the user. Printing uses the model the printer reports; `notes` warn about a differing configured model and unconfirmed values of the model (half cut, print position): pass them on to the user. Check render_preview and validate first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -259,6 +279,7 @@ impl StripsmithServer {
     fn print_auto(&self, Parameters(p): Parameters<AutoParams>) -> CallToolResult {
         let opts = PrintOptions {
             auto: true,
+            no_half_cut: p.full_cut.unwrap_or(false),
             allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
             ..PrintOptions::default()
         };

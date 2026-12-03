@@ -598,6 +598,7 @@ pub fn status_from_response_for(
         source: ProbeSource::Snmp,
         cassette: None,
         loaded_tape: None,
+        make_and_model: None,
     }
     .with_cassette_for(status_block_from_response(resp).ok().flatten(), fallback))
 }

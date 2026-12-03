@@ -448,6 +448,16 @@ fn prepare(
     })
 }
 
+/// Returns the warnings that a job with `opts` carries from the profile
+/// and the options alone, before any label: unconfirmed values of the
+/// model (half cut, high resolution, pin orientation) and media without a
+/// printer code. Fails where [`encode_job`] fails on the options.
+pub fn job_warnings(profile: &DeviceProfile, opts: &JobOptions) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    setup(profile, opts, &mut warnings)?;
+    Ok(warnings)
+}
+
 /// Encodes one job with one page per label.
 pub fn encode_job(
     profile: &DeviceProfile,
@@ -540,6 +550,34 @@ mod tests {
             .into_iter()
             .filter(|t| t.contains("ESC i d") || t.contains("ESC i z"))
             .collect()
+    }
+
+    #[test]
+    fn job_warnings_name_unconfirmed_values() {
+        let half = JobOptions {
+            cut: CutMode::HalfCut,
+            ..JobOptions::new(12.0)
+        };
+        assert!(job_warnings(&pt_p750w(), &half).unwrap().is_empty());
+        let e310 = device_profile("brother-pt-e310bt").unwrap();
+        assert_eq!(
+            job_warnings(&e310, &half).unwrap(),
+            ["Unconfirmed half cut on Brother PT-E310BT"]
+        );
+        assert!(
+            job_warnings(&e310, &JobOptions::new(12.0))
+                .unwrap()
+                .is_empty()
+        );
+        let p950 = device_profile("brother-pt-p950nw").unwrap();
+        let w = job_warnings(&p950, &JobOptions::new(12.0)).unwrap();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].starts_with("Unverified print position across tape on Brother PT-P950NW"));
+        let h500 = device_profile("brother-pt-h500").unwrap();
+        assert_eq!(
+            job_warnings(&h500, &half).unwrap_err().to_string(),
+            "[job error]: Cannot half cut on Brother PT-H500"
+        );
     }
 
     #[test]

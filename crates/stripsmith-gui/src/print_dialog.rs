@@ -12,7 +12,7 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
     Completion, PrintOptions, PrintOutcome, PrintSnapshot, PrinterStore, Row, StartOutcome,
-    TapeCheck, tape_check,
+    TapeCheck, job_warnings, tape_check,
 };
 use stripsmith_model::{Severity, Template};
 use stripsmith_printer::error::Mm;
@@ -20,6 +20,7 @@ use stripsmith_render::PreviewOptions;
 
 use crate::data_panel::{bound_data, missing_fields, row_hash};
 use crate::files::{dialog_frame, primary_button, secondary_button};
+use crate::printer_dialogs::error_with_link;
 use crate::printer_panel::PrinterPanel;
 use crate::state::Editor;
 use crate::task::Task;
@@ -76,6 +77,8 @@ pub struct JobReport {
     /// Warnings and issues, `[code]: Headline`, in the order they arose.
     pub notes: Vec<String>,
     pub result: JobResult,
+    /// Link that requests support for an unsupported printer model.
+    pub issue_url: Option<String>,
 }
 
 struct PreviewLabel {
@@ -157,6 +160,7 @@ impl PrintDialog {
         let report = result.unwrap_or_else(|e| JobReport {
             notes: Vec::new(),
             result: JobResult::Failed(e),
+            issue_url: None,
         });
         if let JobResult::Failed(e) = &report.result {
             errors.push(e.clone());
@@ -186,8 +190,8 @@ pub fn half_cut_blocker(
     profile: Option<&stripsmith_model::DeviceProfile>,
     loaded_media: Option<&stripsmith_model::MediaKind>,
 ) -> Option<String> {
-    if profile.is_some_and(|p| !p.supports_half_cut) {
-        return Some("The printer cannot half cut".to_owned());
+    if let Some(p) = profile.filter(|p| !p.supports_half_cut) {
+        return Some(format!("{} has no half cutter: full cuts only", p.name));
     }
     let media = loaded_media.unwrap_or(&t.tape.media);
     if !media.supports_half_cut() {
@@ -245,6 +249,7 @@ pub fn run_job(
     let fail = |notes: Vec<String>, e: stripsmith_app::AppError| JobReport {
         notes,
         result: JobResult::Failed(e.to_string()),
+        issue_url: e.issue_url(),
     };
     let mut opts = PrintOptions {
         device: None,
@@ -274,6 +279,7 @@ pub fn run_job(
         return JobReport {
             notes,
             result: JobResult::Refused,
+            issue_url: None,
         };
     }
     let mut text = printed_text(&out, chain == ChainPrinting::Enabled);
@@ -286,6 +292,7 @@ pub fn run_job(
     JobReport {
         notes,
         result: JobResult::Printed(text),
+        issue_url: None,
     }
 }
 
@@ -530,6 +537,18 @@ pub fn show(
         }
         _ => None,
     };
+    let unsupported = panel.unsupported_model().cloned();
+    // Unconfirmed values of the model that apply to this job.
+    let model_warnings = match (&check, profile.as_ref()) {
+        (Some(c), Some(prof)) => c.loaded.as_ref().map_or_else(
+            |_| Vec::new(),
+            |l| {
+                let half = d.cut == CutChoice::HalfCut && blocker.is_none();
+                job_warnings(prof, l, half)
+            },
+        ),
+        _ => Vec::new(),
+    };
     let needs_override = check.as_ref().is_some_and(TapeCheck::needs_override);
     if !needs_override {
         // A tick must not carry over to a later, different mismatch.
@@ -652,6 +671,12 @@ pub fn show(
         ui.add_space(6.0);
         theme::section_heading(ui, "Tape check");
         match &check {
+            _ if unsupported.is_some() => {
+                if let Some(m) = &unsupported {
+                    let e = stripsmith_app::AppError::UnsupportedModel(m.clone());
+                    error_with_link(ui, &e.to_string(), e.issue_url().as_deref());
+                }
+            }
             None if panel.selected.is_none() => {
                 ui.label(RichText::new("No printer selected: add one in the printer menu").color(p.warn));
             }
@@ -671,6 +696,9 @@ pub fn show(
                         tape_legend::show(ui, &c.checks);
                     });
                 });
+                for w in &model_warnings {
+                    ui.add(egui::Label::new(RichText::new(w.to_string()).small().color(p.warn)).wrap());
+                }
                 if needs_override {
                     ui.checkbox(&mut d.allow_mismatch, "Print on loaded tape anyway")
                         .on_hover_text("Prints although the tape type or colour differs from the template");
@@ -699,7 +727,7 @@ pub fn show(
                     ui.label(RichText::new("Refused, nothing printed: fix the issues below").color(p.error_text));
                 }
                 JobResult::Failed(e) => {
-                    ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
+                    error_with_link(ui, e, r.issue_url.as_deref());
                 }
             }
             for n in &r.notes {
@@ -710,6 +738,7 @@ pub fn show(
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             let can_print = panel.selected.is_some()
+                && unsupported.is_none()
                 && d.job.is_none()
                 && n > 0
                 && !refused
