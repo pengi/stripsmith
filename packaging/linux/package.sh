@@ -113,7 +113,7 @@ for f in $formats; do
                 install -d "$stage/share/icons/hicolor/${n}x$n/apps"
                 install -m 644 "assets/icon/stripsmith-$n.png" "$stage/share/icons/hicolor/${n}x$n/apps/stripsmith.png"
             done
-            cp -r "$docdir" "$stage/share/doc/stripsmith"
+            cp -R "$docdir" "$stage/share/doc/stripsmith"
             chmod -R u=rwX,go=rX "$stage/share/doc/stripsmith"
             tar -C "target/stripsmith-tar" --owner=0 --group=0 --numeric-owner --sort=name \
                 -czf "dist/$name.tar.gz" "$name"
