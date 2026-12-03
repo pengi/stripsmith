@@ -301,6 +301,56 @@ fn finish_defer_then_start_reports_chain_and_auto_clears_it() {
 }
 
 #[test]
+fn print_finish_ends_session_without_finish_page() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    let data = e.data(&["Ada", "Grace"]);
+
+    // Without a session there is nothing to finish.
+    let o = e.run(&["print", s(&tpl), "--finish"]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[session error]: Missing session for printer `p750w`: nothing to finish, use `stripsmith auto`"
+    );
+    assert!(e.dump_bytes().is_empty());
+
+    e.run(&["start"]);
+    assert_eq!(code(&e.run(&["print", s(&tpl)])), 0);
+    let o = e.run(&["print", s(&tpl), "--data", s(&data), "--finish"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("printed 2 labels on 12 mm tape, then fed and cut"),
+        "{out}"
+    );
+    assert!(
+        out.contains("session finished: 3 labels in 2 jobs"),
+        "{out}"
+    );
+
+    let st = e.state_json();
+    assert_eq!(st["chain_open"], false);
+    assert!(st["session"].is_null());
+    let dump = e.dump_bytes();
+    let js = jobs(&dump);
+    assert_eq!(js.len(), 2, "no finish job");
+    assert_eq!(pages(js[1]), 2);
+    // Chain printing on after the first page, off after the last.
+    let modes: Vec<u8> = js[1]
+        .windows(4)
+        .filter(|w| w[..3] == [0x1b, b'i', b'K'])
+        .map(|w| w[3])
+        .collect();
+    assert_eq!(modes, [HALF_CUT, CHAIN_OFF | HALF_CUT]);
+
+    // `auto` takes no `--finish`.
+    let o = e.run(&["auto", s(&tpl), "--finish"]);
+    assert_eq!(code(&o), 2);
+}
+
+#[test]
 fn finish_without_chain_sends_nothing() {
     let e = Env::new();
     e.add_printer();

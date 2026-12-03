@@ -98,9 +98,14 @@ fails with `[mcp error]`): `printer_status` (state, reasons and the tape
 detected from the printer's status block), `set_loaded_tape {product?, width_mm?, media?,
 tape_color?, text_color?}` (fallback when no status block is served),
 `start_session`,
-`print_labels {doc, rows?, printer?, full_cut?, allow_tape_mismatch?}`,
-`finish_session {printer?, defer?}`, `print_auto {doc, rows?, printer?,
-allow_tape_mismatch?}`. A loaded tape with another print width refuses the
+`print_labels {doc, rows?, printer?, full_cut?, allow_tape_mismatch?,
+finish?}`, `finish_session {printer?, defer?}`, `print_auto {doc, rows?,
+printer?, allow_tape_mismatch?}`. In a session each job leaves its last
+label in the printer for the next job; `print_labels` with `finish` true
+ends the job with a feed and cut and ends the session, with no extra blank
+piece (`job.ended_session` holds the final counters). `finish_session`
+cuts a waiting label with a blank finish page, which comes out as a loose
+blank piece. A loaded tape with another print width refuses the
 job; a different enforced tape type or colour (`tape_attribute_mismatch`,
 a warning) refuses it unless `allow_tape_mismatch` is true, which the
 client sets only after asking the user.

@@ -57,6 +57,10 @@ pub struct PrintParams {
     /// false. Ask the user before setting it. A different print width
     /// still refuses.
     allow_tape_mismatch: Option<bool>,
+    /// End the session after this job: its last label feeds and cuts, with
+    /// no extra blank piece, so finish_session is not needed. Default false:
+    /// the last label stays in the printer for the next job.
+    finish: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -193,7 +197,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Start print session",
-        description = "Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with finish_session. Returns the detected tape and warnings.",
+        description = "Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with print_labels `finish` on the last job, or with finish_session. Returns the detected tape and warnings.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -208,7 +212,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Print labels",
-        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. Check render_preview and validate first.",
+        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. The last label stays in the printer for the next job; with `finish` true the job ends with a feed and cut and ends the session (no extra blank piece; `job.ended_session` holds the final counters). Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. Check render_preview and validate first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -219,6 +223,7 @@ impl StripsmithServer {
         let opts = PrintOptions {
             no_half_cut: p.full_cut.unwrap_or(false),
             allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
+            finish: p.finish.unwrap_or(false),
             ..PrintOptions::default()
         };
         print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer).as_deref(), &opts))
@@ -226,7 +231,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Finish print session",
-        description = "Ends the print session. Feeds and cuts the last chained label unless `defer` is true, which leaves it in the printer for the next job.",
+        description = "Ends the print session. Feeds and cuts the last chained label with a blank finish page unless `defer` is true, which leaves it in the printer for the next job. To end the session with a last print, pass `finish` to print_labels instead: no blank piece.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

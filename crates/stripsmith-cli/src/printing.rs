@@ -261,13 +261,15 @@ pub fn finish(ctx: &Ctx, defer: bool) -> Result<(), AppError> {
 // ---- print / auto ------------------------------------------------------
 
 /// Prints all rows as one job. `auto` ends the job with the printer's own
-/// feed and cut and needs no session; otherwise the label stays chained.
-/// Returns `Ok(false)` when template issues refused the job.
-pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool) -> Result<bool, AppError> {
+/// feed and cut and needs no session; `finish` does the same in the session
+/// and ends it; otherwise the label stays chained. Returns `Ok(false)` when
+/// template issues refused the job.
+pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool, finish: bool) -> Result<bool, AppError> {
     let opts = PrintOptions {
         device: args.input.device.clone(),
         no_half_cut: args.no_half_cut,
         auto,
+        finish,
         allow_tape_mismatch: args.allow_tape_mismatch,
     };
     let mut renderer = renderer(ctx.no_system_fonts);
@@ -314,5 +316,11 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool) -> Result<bool, AppError> 
             stripsmith_app::Completion::Unconfirmed => "unconfirmed",
         }
     );
+    if let Some(s) = &job.ended_session {
+        println!(
+            "session finished: {} labels in {} jobs",
+            s.labels_printed, s.jobs
+        );
+    }
     Ok(true)
 }

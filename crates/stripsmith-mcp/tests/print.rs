@@ -190,3 +190,56 @@ fn allow_tape_mismatch_overrides_colour_not_width() {
         assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 2);
     });
 }
+
+#[test]
+fn print_labels_finish_ends_session_in_one_job() {
+    let Some(dump) = child_with_probe(
+        "print_labels_finish_ends_session_in_one_job",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump.display());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let h = start(ServerOptions {
+            allow_print: true,
+            printer: Some(uri),
+            ..ServerOptions::default()
+        })
+        .await;
+        let doc = h.ok("new_template", json!({"tape_width_mm": 12})).await["doc"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.ok(
+            "apply_commands",
+            json!({"doc": doc, "commands": text_and_rect()}),
+        )
+        .await;
+
+        // Nothing to finish without a session.
+        let msg = h
+            .err("print_labels", json!({"doc": doc, "finish": true}))
+            .await;
+        assert!(msg.starts_with("[session error]: Missing session"), "{msg}");
+
+        h.ok("start_session", json!({})).await;
+        let out = h.ok("print_labels", json!({"doc": doc})).await;
+        assert!(out["job"]["ended_session"].is_null());
+        let out = h
+            .ok(
+                "print_labels",
+                json!({"doc": doc, "rows": [{"x": "a"}, {"x": "b"}], "finish": true}),
+            )
+            .await;
+        assert_eq!(out["job"]["finished"], true);
+        assert_eq!(out["job"]["ended_session"]["labels_printed"], 3);
+        assert_eq!(out["job"]["ended_session"]["jobs"], 2);
+
+        let status = h.ok("printer_status", json!({})).await;
+        assert!(status["state"]["session"].is_null());
+        assert_eq!(status["state"]["chain_open"], false);
+    });
+    // Two print jobs, no finish job.
+    assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 2);
+}

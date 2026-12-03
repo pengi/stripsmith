@@ -57,9 +57,10 @@ pub enum Cmd {
     Tapes(TapesCmd),
     /// Starts a print session.
     Start,
-    /// Prints labels in the active session.
-    Print(PrintArgs),
-    /// Ends the session and cuts the last label.
+    /// Prints labels in the active session; the last label stays in the
+    /// printer until the next job or `finish`, unless `--finish` is given.
+    Print(SessionPrintArgs),
+    /// Ends the session and cuts the last label with a blank finish page.
     Finish {
         /// Leaves the last label in the printer; the next job pushes it out.
         #[arg(long)]
@@ -131,6 +132,16 @@ pub enum TapesCmd {
         #[arg(long, value_name = "TEXT")]
         search: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct SessionPrintArgs {
+    #[command(flatten)]
+    pub print: PrintArgs,
+    /// Ends the session after this job: its last label feeds and cuts, with
+    /// no blank finish page.
+    #[arg(long)]
+    pub finish: bool,
 }
 
 #[derive(Debug, Args)]

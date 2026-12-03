@@ -295,3 +295,80 @@ fn tube_with_tape_print_width_is_overridable() {
     );
     assert!(!bytes.windows(4).any(|w| w == [0x1b, b'i', b'K', 0x04]));
 }
+
+#[test]
+fn finish_option_prints_and_ends_session_without_finish_page() {
+    let Some(dump) = tape_child(
+        "finish_option_prints_and_ends_session_without_finish_page",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump.display());
+    let printer = Some(uri.as_str());
+    let mut ws = Workspace::new(WorkspaceOptions {
+        system_fonts: false,
+        font_dirs: Vec::new(),
+    })
+    .unwrap();
+    let id = rect_document(&mut ws, 12.0);
+    let fin = PrintOptions {
+        finish: true,
+        ..PrintOptions::default()
+    };
+    let auto = PrintOptions {
+        auto: true,
+        ..PrintOptions::default()
+    };
+
+    // `finish` needs a session.
+    let err = ws.print(&id, printer, &[], &fin).unwrap_err().to_string();
+    assert!(
+        err.starts_with("[session error]: Missing session for printer")
+            && err.ends_with("nothing to finish, use `stripsmith auto`"),
+        "{err}"
+    );
+    assert!(!dump.exists(), "nothing sent");
+
+    start(printer).unwrap();
+    // `auto` refuses an open session.
+    let err = ws.print(&id, printer, &[], &auto).unwrap_err().to_string();
+    assert!(err.starts_with("[session error]: Session active"), "{err}");
+
+    let out = ws
+        .print(&id, printer, &[], &PrintOptions::default())
+        .unwrap();
+    let job = out.job.unwrap();
+    assert!(!job.finished && job.ended_session.is_none());
+
+    // The label left waiting is pushed out by the first page; the last
+    // page feeds and cuts and the session ends.
+    let rows: Vec<_> = (0..2)
+        .map(|_| json!({}).as_object().unwrap().clone())
+        .collect();
+    let out = ws.print(&id, printer, &rows, &fin).unwrap();
+    let job = out.job.expect("printed");
+    assert!(job.finished);
+    assert_eq!(job.labels, 2);
+    let ended = job.ended_session.expect("session ended");
+    assert_eq!((ended.labels_printed, ended.jobs), (3, 2));
+
+    let bytes = std::fs::read(&dump).unwrap();
+    assert_eq!(count_jobs(&bytes), 2, "no finish job");
+    let last = &bytes[last_job_start(&bytes)..];
+    let modes: Vec<u8> = last
+        .windows(4)
+        .filter(|w| w[..3] == [0x1b, b'i', b'K'])
+        .map(|w| w[3])
+        .collect();
+    // ESC i K bit 08h: no chain printing, on the last page only.
+    assert_eq!(modes, [0x04, 0x0C], "{modes:x?}");
+
+    let state = stripsmith_app::PrinterStore::unlocked(&sanitized(&uri))
+        .load()
+        .unwrap();
+    assert!(state.session.is_none());
+    assert!(!state.chain_open && state.chain_tape_width_mm.is_none());
+    let err = finish(printer, false).unwrap_err().to_string();
+    assert!(err.starts_with("[session error]: Missing session"), "{err}");
+}

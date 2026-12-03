@@ -43,9 +43,9 @@ pub fn run(cli: Cli) -> Result<bool, AppError> {
         Cmd::Tape(c) => printing::tape(&ctx, c).map(|()| true),
         Cmd::Tapes(c) => printing::tapes(c).map(|()| true),
         Cmd::Start => printing::start(&ctx).map(|()| true),
-        Cmd::Print(a) => printing::print(&ctx, &a, false),
+        Cmd::Print(a) => printing::print(&ctx, &a.print, false, a.finish),
         Cmd::Finish { defer } => printing::finish(&ctx, defer).map(|()| true),
-        Cmd::Auto(a) => printing::print(&ctx, &a, true),
+        Cmd::Auto(a) => printing::print(&ctx, &a, true, false),
     }
 }
 

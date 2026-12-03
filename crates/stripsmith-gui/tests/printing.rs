@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
 use common::*;
-use eframe::egui::accesskit::Role;
+use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{Key, Modifiers, ThemePreference};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use stripsmith_app::{PrinterStore, Row};
 use stripsmith_gui::StripsmithApp;
-use stripsmith_gui::print_dialog::{JobResult, PrintMode, run_job};
+use stripsmith_gui::print_dialog::{ChainPrinting, JobResult, run_job};
 use stripsmith_gui::printer_panel::{TapeMatch, evaluate};
 use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, Frame, TapeSpec, TextProps};
 
@@ -114,6 +114,32 @@ fn open_print_dialog(h: &mut Harness<'_, StripsmithApp>) {
     assert!(h.state().print.open, "Ctrl+P opens the print dialog");
 }
 
+/// Returns whether the radio button `label` is selected.
+fn radio_selected(h: &Harness<'_, StripsmithApp>, label: &str) -> bool {
+    h.get_by_role_and_label(Role::RadioButton, label)
+        .accesskit_node()
+        .toggled()
+        == Some(Toggled::True)
+}
+
+/// Returns the first `ESC i K` argument of each page of a job: bit 08h
+/// set means no chain printing after that page.
+fn advanced_modes(job: &[u8]) -> Vec<u8> {
+    job.windows(4)
+        .filter(|w| w[..3] == [0x1b, b'i', b'K'])
+        .map(|w| w[3])
+        .collect()
+}
+
+/// Returns the offset of the last job start in a dump.
+fn last_job_start(dump: &[u8]) -> usize {
+    let mut marker = vec![0u8; 100];
+    marker.extend([0x1b, b'@']);
+    dump.windows(marker.len())
+        .rposition(|w| w == marker.as_slice())
+        .unwrap()
+}
+
 fn print_and_wait(h: &mut Harness<'_, StripsmithApp>) {
     h.get_by_role_and_label(Role::Button, "Print").click();
     h.step();
@@ -196,7 +222,16 @@ fn print_and_cut_sends_one_job() {
     };
     let mut h = setup(&dir, 3);
     open_print_dialog(&mut h);
-    assert_eq!(h.state().print.mode, PrintMode::PrintAndCut);
+    assert_eq!(h.state().print.chain, ChainPrinting::Disabled);
+    h.get_by_label("Chain printing");
+    assert!(
+        radio_selected(&h, "Disabled"),
+        "chain printing off by default"
+    );
+    assert!(!radio_selected(&h, "Enabled"));
+    assert!(radio_selected(&h, "Half cut"));
+    h.get_by_label_contains("Half cut keeps the labels on one backing");
+    h.get_by_label_contains("Default: disabled.");
     h.get_by_label_contains("Ready: 12 mm laminated");
     for row in ["Width ok", "Type ok", "Colour ok"] {
         h.get_by_label_contains(row);
@@ -219,16 +254,17 @@ fn print_and_cut_sends_one_job() {
 }
 
 #[test]
-fn keep_in_printer_leaves_session_until_finish() {
+fn chain_printing_leaves_session_until_finish() {
     let Some(dir) = in_child(
-        "keep_in_printer_leaves_session_until_finish",
+        "chain_printing_leaves_session_until_finish",
         "state=idle,tape=12:laminated:white:black",
     ) else {
         return;
     };
     let mut h = setup(&dir, 3);
     open_print_dialog(&mut h);
-    h.get_by_label("Keep in printer").click();
+    h.get_by_role_and_label(Role::RadioButton, "Enabled")
+        .click();
     h.run();
     print_and_wait(&mut h);
     let report = h.state().print.report.clone().unwrap();
@@ -264,6 +300,55 @@ fn keep_in_printer_leaves_session_until_finish() {
 }
 
 #[test]
+fn chain_printing_disabled_in_session_ends_it_without_finish_page() {
+    let Some(dir) = in_child(
+        "chain_printing_disabled_in_session_ends_it_without_finish_page",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 3);
+    open_print_dialog(&mut h);
+    h.get_by_role_and_label(Role::RadioButton, "Enabled")
+        .click();
+    h.run();
+    print_and_wait(&mut h);
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    h.run();
+    wait_for(&mut h, "session in status", |a| a.printers.session_open());
+
+    // An open session preselects chain printing; disabling it ends the
+    // session with this job.
+    open_print_dialog(&mut h);
+    assert!(radio_selected(&h, "Enabled"));
+    h.get_by_role_and_label(Role::RadioButton, "Disabled")
+        .click();
+    h.run();
+    h.get_by_label_contains("The open session ends after this print.");
+    print_and_wait(&mut h);
+    let report = h.state().print.report.clone().unwrap();
+    assert_eq!(
+        report.result,
+        JobResult::Printed(
+            "Printed 3 labels on 12 mm tape, then fed and cut (completion unconfirmed); \
+             session finished, 6 labels in 2 jobs"
+                .into()
+        ),
+        "{report:?}"
+    );
+    // Two print jobs, no finish page: the second job's last page ends
+    // chain printing, its first pages chain.
+    let dump = std::fs::read(dump_path(&dir)).unwrap();
+    assert_eq!(count_jobs(&dump), 2);
+    let modes = advanced_modes(&dump[last_job_start(&dump)..]);
+    assert_eq!(modes.len(), 3, "{modes:x?}");
+    assert!(modes[..2].iter().all(|m| m & 0x08 == 0), "{modes:x?}");
+    assert_ne!(modes[2] & 0x08, 0, "{modes:x?}");
+    let state = PrinterStore::unlocked(PRINTER).load().unwrap();
+    assert!(state.session.is_none() && !state.chain_open);
+}
+
+#[test]
 fn refused_print_shows_mismatch_and_sends_nothing() {
     let Some(dir) = in_child(
         "refused_print_shows_mismatch_and_sends_nothing",
@@ -290,7 +375,7 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
     let editor = &h.state().editor;
     let rows = vec![(1, editor.data.rows[0].clone())];
     let snapshot = editor.ws().print_snapshot(&editor.doc, rows).unwrap();
-    let report = run_job(PRINTER, snapshot, true, PrintMode::PrintAndCut, true);
+    let report = run_job(PRINTER, snapshot, true, ChainPrinting::Disabled, true);
     assert_eq!(report.result, JobResult::Refused);
     assert!(
         report

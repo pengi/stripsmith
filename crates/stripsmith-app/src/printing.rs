@@ -858,6 +858,9 @@ pub struct PrintOptions {
     pub no_half_cut: bool,
     /// Prints outside a session and ends the job with feed and cut.
     pub auto: bool,
+    /// Prints in the open session, ends the job with feed and cut and ends
+    /// the session; no finish page follows. Needs a session.
+    pub finish: bool,
     /// Prints on the loaded tape although an enforced media or colour
     /// differs (`tape_attribute_mismatch`) or the colours are unconfirmed.
     /// Width and tube versus flat tape still refuse.
@@ -877,12 +880,14 @@ pub enum Completion {
 /// Job sent by [`print`].
 #[derive(Debug, Clone, Serialize)]
 pub struct PrintedJob {
-    /// Whether the job ended with feed and cut (`auto`): the last label is
-    /// cut off.
+    /// Whether the job ended with feed and cut (`auto` or `finish`): the
+    /// last label is cut off.
     pub finished: bool,
     pub labels: usize,
     pub tape_width_mm: f64,
     pub completion: Completion,
+    /// The session this job ended (`finish`), counters including the job.
+    pub ended_session: Option<Session>,
 }
 
 /// Result of [`print`].
@@ -998,6 +1003,8 @@ fn prepare(
 /// Prints all rows as one job, one label per row. In a session the job
 /// chains, so its last label waits in the printer; with `opts.auto` the job
 /// needs no session and its last page feeds and cuts, with no finish page.
+/// With `opts.finish` the job prints in the session, its last page feeds
+/// and cuts, and the session ends.
 ///
 /// `input` runs after the session check and before the printer probe, so a
 /// missing session is reported before any template or data error.
@@ -1010,9 +1017,15 @@ pub fn print<'a>(
     let target = resolve(printer, opts.device.as_deref())?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
-    match (&state.session, opts.auto) {
-        (None, false) => return Err(session_missing(&target.name)),
-        (Some(_), true) => {
+    match (&state.session, opts.auto, opts.finish) {
+        (None, _, true) => {
+            return Err(AppError::Session(format!(
+                "Missing session for printer `{}`: nothing to finish, use `stripsmith auto`",
+                target.name
+            )));
+        }
+        (None, false, false) => return Err(session_missing(&target.name)),
+        (Some(_), true, _) => {
             return Err(AppError::Session(format!(
                 "Session active for printer `{}`: use `stripsmith print`",
                 target.name
@@ -1049,11 +1062,13 @@ pub fn print<'a>(
         })
         .collect();
     let half_cut = p.template.half_cut && p.loaded.media.supports_half_cut() && !opts.no_half_cut;
-    // `auto` chains all pages but the last, which feeds and full-cuts after
-    // itself: a separate finish page would come out as a loose blank piece.
+    // `auto` and `finish` chain all pages but the last, which feeds and cuts
+    // after itself: a separate finish page would come out as a loose blank
+    // piece.
+    let feed_and_cut = opts.auto || opts.finish;
     let job = JobOptions {
         chain: true,
-        feed_and_cut: opts.auto,
+        feed_and_cut,
         cut: if half_cut {
             CutMode::HalfCut
         } else {
@@ -1066,9 +1081,11 @@ pub fn print<'a>(
         // (HS 23.6 mm for a 24 mm template).
         tape_width_mm: p.loaded.width_mm,
     };
+    // A failed send returns before the save: the chain and the session stay
+    // as they were, so a retry or `finish` still sees the waiting label.
     let report = driver.print(&labels, &job)?;
     warnings.extend(report.warnings.iter().map(|w| Warning::new("printer", w)));
-    if opts.auto {
+    if feed_and_cut {
         // The job pushed out any label left by an earlier chain and cut
         // after its own last label.
         state.chain_open = false;
@@ -1078,23 +1095,29 @@ pub fn print<'a>(
         state.chain_open = true;
         state.chain_tape_width_mm = Some(p.loaded.width_mm);
         state.chain_media = p.media.clone();
-        if let Some(s) = &mut state.session {
-            s.labels_printed += report.pages as u64;
-            s.jobs += 1;
-        }
     }
+    if let Some(s) = &mut state.session {
+        s.labels_printed += report.pages as u64;
+        s.jobs += 1;
+    }
+    let ended_session = if opts.finish {
+        state.session.take()
+    } else {
+        None
+    };
     push_warnings(&mut notes, warnings);
     store.save(&state)?;
     Ok(PrintOutcome {
         notes,
         job: Some(PrintedJob {
-            finished: opts.auto,
+            finished: feed_and_cut,
             labels: report.pages,
             tape_width_mm: p.loaded.width_mm,
             completion: match report.completion {
                 stripsmith_printer::Completion::Confirmed => Completion::Confirmed,
                 stripsmith_printer::Completion::Unconfirmed => Completion::Unconfirmed,
             },
+            ended_session,
         }),
     })
 }

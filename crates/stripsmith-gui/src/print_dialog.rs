@@ -1,5 +1,5 @@
-//! Print dialog: rows to print, preview strip, cut mode, session mode, tape
-//! check and the print job on a background thread.
+//! Print dialog: rows to print, preview strip, cut mode, chain printing,
+//! tape check and the print job on a background thread.
 //!
 //! Nothing is sent before the user presses Print. The job prints a
 //! snapshot of the document (`Workspace::print_snapshot`), so the shared
@@ -49,14 +49,14 @@ pub enum CutChoice {
     FullCut,
 }
 
-/// What happens after the last label.
+/// Chain printing: what happens after the last label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrintMode {
-    /// Session: the last label waits in the printer, so the next print
-    /// continues without lead waste.
-    KeepInPrinter,
-    /// Feeds and cuts after the last label.
-    PrintAndCut,
+pub enum ChainPrinting {
+    /// Feeds and cuts after the last label; ends an open session.
+    Disabled,
+    /// Session: the last label stays partly in the printer, so the next
+    /// print continues without lead waste.
+    Enabled,
 }
 
 /// Outcome of a print job.
@@ -97,7 +97,7 @@ pub struct PrintDialog {
     pub from: usize,
     pub to: usize,
     pub cut: CutChoice,
-    pub mode: PrintMode,
+    pub chain: ChainPrinting,
     /// "Print on loaded tape anyway": overrides a type or colour mismatch.
     /// Cleared on each opening.
     pub allow_mismatch: bool,
@@ -117,7 +117,7 @@ impl Default for PrintDialog {
             from: 1,
             to: 1,
             cut: CutChoice::HalfCut,
-            mode: PrintMode::PrintAndCut,
+            chain: ChainPrinting::Disabled,
             allow_mismatch: false,
             job: None,
             report: None,
@@ -128,13 +128,13 @@ impl Default for PrintDialog {
 }
 
 impl PrintDialog {
-    /// Opens the dialog; keeps the session mode when a session is open.
+    /// Opens the dialog; preselects chain printing when a session is open.
     pub fn show_dialog(&mut self, session_open: bool, rows: usize) {
         self.open = true;
         self.report = None;
         self.allow_mismatch = false;
         if session_open {
-            self.mode = PrintMode::KeepInPrinter;
+            self.chain = ChainPrinting::Enabled;
         }
         if rows != self.rows_seen {
             self.rows_seen = rows;
@@ -229,15 +229,16 @@ fn start_notes(out: &StartOutcome, notes: &mut Vec<String>) {
     }
 }
 
-/// Runs the job: "Keep in printer" opens a session if needed and prints
-/// chained; "Print and cut" prints one job ending with feed and cut, or,
-/// inside an open session, prints chained and finishes the session.
-/// `allow_mismatch` prints despite a type or colour mismatch.
+/// Runs the job: chain printing enabled opens a session if needed and
+/// prints chained; disabled prints one job ending with feed and cut, and
+/// inside an open session that job also ends the session, so no blank
+/// finish page follows. `allow_mismatch` prints despite a type or colour
+/// mismatch.
 pub fn run_job(
     printer: &str,
     snapshot: PrintSnapshot,
     half_cut: bool,
-    mode: PrintMode,
+    chain: ChainPrinting,
     allow_mismatch: bool,
 ) -> JobReport {
     let mut notes = Vec::new();
@@ -249,18 +250,20 @@ pub fn run_job(
         device: None,
         no_half_cut: !half_cut,
         auto: false,
+        finish: false,
         allow_tape_mismatch: allow_mismatch,
     };
     let session_open = match PrinterStore::unlocked(printer).load() {
         Ok(s) => s.session.is_some(),
         Err(e) => return fail(notes, e),
     };
-    match mode {
-        PrintMode::KeepInPrinter => match stripsmith_app::start(Some(printer)) {
+    match chain {
+        ChainPrinting::Enabled => match stripsmith_app::start(Some(printer)) {
             Ok(out) => start_notes(&out, &mut notes),
             Err(e) => return fail(notes, e),
         },
-        PrintMode::PrintAndCut => opts.auto = !session_open,
+        ChainPrinting::Disabled if session_open => opts.finish = true,
+        ChainPrinting::Disabled => opts.auto = true,
     }
     let out = match snapshot.print(Some(printer), &opts) {
         Ok(out) => out,
@@ -273,18 +276,12 @@ pub fn run_job(
             result: JobResult::Refused,
         };
     }
-    let mut text = printed_text(&out, mode == PrintMode::KeepInPrinter);
-    if mode == PrintMode::PrintAndCut && session_open {
-        match stripsmith_app::finish(Some(printer), false) {
-            Ok(fin) => {
-                notes.extend(fin.warnings.iter().map(ToString::to_string));
-                text.push_str(&format!(
-                    "; session finished, {} labels in {} jobs, last label fed and cut",
-                    fin.session.labels_printed, fin.session.jobs
-                ));
-            }
-            Err(e) => return fail(notes, e),
-        }
+    let mut text = printed_text(&out, chain == ChainPrinting::Enabled);
+    if let Some(s) = out.job.as_ref().and_then(|j| j.ended_session.as_ref()) {
+        text.push_str(&format!(
+            "; session finished, {} labels in {} jobs",
+            s.labels_printed, s.jobs
+        ));
     }
     JobReport {
         notes,
@@ -318,13 +315,13 @@ fn start_job(
         }
     };
     let n = snapshot.rows.len();
-    let mode = d.mode;
+    let chain = d.chain;
     let allow = d.allow_mismatch;
     d.report = None;
     d.job = Some(Task::spawn(
         ctx,
         format!("Printing {n} label{}", if n == 1 { "" } else { "s" }),
-        move || run_job(&printer, snapshot, half_cut, mode, allow),
+        move || run_job(&printer, snapshot, half_cut, chain, allow),
     ));
 }
 
@@ -414,7 +411,7 @@ fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, half: bool) {
                         ui,
                         &p,
                         if last { false } else { half },
-                        !last || d.mode == PrintMode::PrintAndCut,
+                        !last || d.chain == ChainPrinting::Disabled,
                     );
                 }
                 if total > preview.labels.len() {
@@ -424,7 +421,7 @@ fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, half: bool) {
                             .color(p.text_weak),
                     );
                 }
-                if d.mode == PrintMode::KeepInPrinter {
+                if d.chain == ChainPrinting::Enabled {
                     ui.add_space(6.0);
                     ui.label(RichText::new(icon::ARROW_LINE_RIGHT).color(p.text_weak))
                         .on_hover_text("Last label stays in the printer");
@@ -601,36 +598,39 @@ pub fn show(
                 ui.end_row();
 
                 ui.label(RichText::new("Cut").color(p.text_weak));
-                ui.horizontal(|ui| {
-                    if blocker.is_some() {
-                        d.cut = CutChoice::FullCut;
-                    }
-                    ui.add_enabled_ui(blocker.is_none(), |ui| {
-                        ui.radio_value(&mut d.cut, CutChoice::HalfCut, "Half cut strip")
-                            .on_hover_text("Half cuts between labels: one strip, labels peel off one by one")
-                            .on_disabled_hover_text(blocker.clone().unwrap_or_default());
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        if blocker.is_some() {
+                            d.cut = CutChoice::FullCut;
+                        }
+                        ui.add_enabled_ui(blocker.is_none(), |ui| {
+                            ui.radio_value(&mut d.cut, CutChoice::HalfCut, "Half cut")
+                                .on_hover_text("Half cuts between labels: the labels stay on one backing and peel off one by one")
+                                .on_disabled_hover_text(blocker.clone().unwrap_or_default());
+                        });
+                        ui.radio_value(&mut d.cut, CutChoice::FullCut, "Full cut")
+                            .on_hover_text("Full cuts between labels: each label its own piece, at least 24.5 mm long");
                     });
-                    ui.radio_value(&mut d.cut, CutChoice::FullCut, "Full cut")
-                        .on_hover_text("Each label its own piece, at least 24.5 mm long");
+                    ui.label(
+                        RichText::new("Half cut keeps the labels on one backing; full cut separates them.")
+                            .small()
+                            .color(p.text_weak),
+                    );
                 });
                 ui.end_row();
 
-                ui.label(RichText::new("After printing").color(p.text_weak));
+                ui.label(RichText::new("Chain printing").color(p.text_weak));
                 ui.vertical(|ui| {
-                    ui.radio_value(&mut d.mode, PrintMode::KeepInPrinter, "Keep in printer");
-                    ui.label(
-                        RichText::new(
-                            "Opens a session if none is open. The last label waits in the printer; the next print continues without lead waste. Finish the session to cut it.",
-                        )
-                        .small()
-                        .color(p.text_weak),
-                    );
-                    ui.radio_value(&mut d.mode, PrintMode::PrintAndCut, "Print and cut");
-                    let text = if panel.session_open() {
-                        "Feeds and cuts after the last label and finishes the open session."
-                    } else {
-                        "Feeds and cuts after the last label."
-                    };
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut d.chain, ChainPrinting::Disabled, "Disabled")
+                            .on_hover_text("Feeds and cuts after the last label");
+                        ui.radio_value(&mut d.chain, ChainPrinting::Enabled, "Enabled")
+                            .on_hover_text("Opens a session if none is open; the last label stays in the printer");
+                    });
+                    let mut text = "Default: disabled. Enabled keeps the last label partly in the printer, so the next print continues without lead waste; finish the session to cut it.".to_owned();
+                    if panel.session_open() && d.chain == ChainPrinting::Disabled {
+                        text.push_str(" The open session ends after this print.");
+                    }
                     ui.label(RichText::new(text).small().color(p.text_weak));
                 });
                 ui.end_row();
