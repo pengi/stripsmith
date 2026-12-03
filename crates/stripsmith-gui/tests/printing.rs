@@ -22,6 +22,7 @@ use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::print_dialog::{ChainPrinting, JobResult, run_job};
 use stripsmith_gui::printer_panel::{TapeMatch, evaluate};
 use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, Frame, TapeSpec, TextProps};
+use stripsmith_printer::PrinterUri;
 
 const CHILD: &str = "STRIPSMITH_GUI_TEST_CHILD";
 const PRINTER: &str = "dump";
@@ -59,7 +60,10 @@ fn dump_path(dir: &Path) -> PathBuf {
 /// template of one text field and `rows` data rows, after the first
 /// status arrived.
 fn setup(dir: &Path, rows: usize) -> Harness<'static, StripsmithApp> {
-    let uri = format!("file://{}", dump_path(dir).display());
+    let uri = PrinterUri::File {
+        path: dump_path(dir),
+    }
+    .to_string();
     let detect = stripsmith_app::DeviceChoice::Detect { fallback: None };
     stripsmith_app::add_printer(PRINTER, &uri, &detect, true).unwrap();
     app_with_rows(rows)
@@ -514,7 +518,10 @@ fn unsupported_model_blocks_printing_with_link() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump_path(&dir).display());
+    let uri = PrinterUri::File {
+        path: dump_path(&dir),
+    }
+    .to_string();
     let detect = stripsmith_app::DeviceChoice::Detect { fallback: None };
     let err = stripsmith_app::add_printer(PRINTER, &uri, &detect, true).unwrap_err();
     assert!(err.issue_url().is_some());

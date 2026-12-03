@@ -12,6 +12,7 @@ use std::process::Command as Process;
 use common::start;
 use serde_json::json;
 use stripsmith_mcp::ServerOptions;
+use stripsmith_printer::PrinterUri;
 
 const CHILD: &str = "STRIPSMITH_TEST_CHILD";
 
@@ -47,7 +48,10 @@ fn products_and_detected_tape() {
         return;
     }
     let dir = std::env::var_os(CHILD).unwrap();
-    let uri = format!("file://{}", Path::new(&dir).join("dump.bin").display());
+    let uri = PrinterUri::File {
+        path: Path::new(&dir).join("dump.bin"),
+    }
+    .to_string();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         // Read-only: available without --allow-print.
         let h = start(ServerOptions::default()).await;

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use stripsmith_model::pt_p750w;
-use stripsmith_printer::JobOptions;
 use stripsmith_printer::brother::job::encode_finish;
+use stripsmith_printer::{JobOptions, PrinterUri};
 use tempfile::TempDir;
 
 fn root() -> PathBuf {
@@ -42,7 +42,7 @@ impl Env {
     }
 
     fn uri(&self) -> String {
-        format!("file://{}", self.dump().display())
+        PrinterUri::File { path: self.dump() }.to_string()
     }
 
     fn run_with(&self, probe: Option<&str>, args: &[&str]) -> Output {

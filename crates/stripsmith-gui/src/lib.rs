@@ -66,21 +66,27 @@ pub fn renderer_from_env() -> Result<eframe::Renderer, String> {
     }
 }
 
-/// Renderer used unless [`RENDERER_ENV`] says otherwise. Apple deprecated
-/// OpenGL, so macOS uses wgpu on Metal; elsewhere glow needs only OpenGL
-/// 3 (or ES), which every desktop driver and Mesa llvmpipe under Xvfb
-/// provide.
-#[cfg(target_os = "macos")]
-pub const DEFAULT_RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
-/// Renderer used unless [`RENDERER_ENV`] says otherwise. Apple deprecated
-/// OpenGL, so macOS uses wgpu on Metal; elsewhere glow needs only OpenGL
-/// 3 (or ES), which every desktop driver and Mesa llvmpipe under Xvfb
-/// provide.
-#[cfg(not(target_os = "macos"))]
+/// Renderer used unless [`RENDERER_ENV`] says otherwise. Linux uses glow,
+/// which needs only OpenGL 3 (or ES), as every desktop driver and Mesa
+/// llvmpipe under Xvfb provide. Apple deprecated OpenGL, so macOS uses
+/// wgpu on Metal. Windows uses wgpu on DX12 or Vulkan: OpenGL drivers over
+/// Remote Desktop and in virtual machines are often missing or limited to
+/// OpenGL 1.1, while DX12 falls back to the WARP software rasteriser.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub const DEFAULT_RENDERER: eframe::Renderer = eframe::Renderer::Glow;
+/// Renderer used unless [`RENDERER_ENV`] says otherwise. Linux uses glow,
+/// which needs only OpenGL 3 (or ES), as every desktop driver and Mesa
+/// llvmpipe under Xvfb provide. Apple deprecated OpenGL, so macOS uses
+/// wgpu on Metal. Windows uses wgpu on DX12 or Vulkan: OpenGL drivers over
+/// Remote Desktop and in virtual machines are often missing or limited to
+/// OpenGL 1.1, while DX12 falls back to the WARP software rasteriser.
+#[cfg(any(target_os = "macos", windows))]
+pub const DEFAULT_RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
 
 /// Returns the window and taskbar icon. Desktop environments that use the
-/// installed `stripsmith.desktop` entry take its themed icon instead.
+/// installed `stripsmith.desktop` entry take its themed icon instead; on
+/// Windows, Explorer and the Start menu show the icon resource embedded by
+/// `build.rs`.
 fn window_icon() -> std::sync::Arc<eframe::egui::IconData> {
     let png = include_bytes!("../../../assets/icon/stripsmith-256.png");
     std::sync::Arc::new(

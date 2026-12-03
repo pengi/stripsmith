@@ -159,7 +159,7 @@ fn snapshot(theme: ThemePreference, name: &str) {
     click(&mut h, pos, Modifiers::NONE);
     h.remove_cursor();
     h.run();
-    h.snapshot(name);
+    common::snapshot(&mut h, name);
 }
 
 #[test]

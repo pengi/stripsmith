@@ -10,8 +10,8 @@ use std::process::Command as Process;
 use serde_json::json;
 use stripsmith_app::{FinishAction, PrintOptions, Workspace, WorkspaceOptions, finish, start};
 use stripsmith_model::{Command, ElementKind, Frame, RectProps, pt_p750w};
-use stripsmith_printer::JobOptions;
 use stripsmith_printer::brother::job::encode_finish;
+use stripsmith_printer::{JobOptions, PrinterUri};
 
 const CHILD: &str = "STRIPSMITH_TEST_CHILD";
 
@@ -48,7 +48,7 @@ fn print_open_document_to_file_printer() {
     }
     let dir = std::env::var_os(CHILD).unwrap();
     let dump = Path::new(&dir).join("dump.bin");
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     let printer = Some(uri.as_str());
 
     let fonts =
@@ -222,7 +222,7 @@ fn tape_attribute_mismatch_needs_override() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     let printer = Some(uri.as_str());
     let mut ws = Workspace::new(WorkspaceOptions {
         system_fonts: false,
@@ -269,7 +269,7 @@ fn tube_with_tape_print_width_is_overridable() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     let printer = Some(uri.as_str());
     let mut ws = Workspace::new(WorkspaceOptions {
         system_fonts: false,
@@ -304,7 +304,7 @@ fn finish_option_prints_and_ends_session_without_finish_page() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     let printer = Some(uri.as_str());
     let mut ws = Workspace::new(WorkspaceOptions {
         system_fonts: false,

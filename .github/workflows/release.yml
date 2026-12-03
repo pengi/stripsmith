@@ -57,7 +57,6 @@ jobs:
   #   { id: linux-aarch64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb rpm tar" }
   #   { id: linux-riscv64, runner: ubuntu-22.04, target: riscv64gc-unknown-linux-gnu, formats: "deb rpm tar" } (cross linker)
   #   { id: macos-aarch64, runner: macos-14, target: aarch64-apple-darwin, formats: "dmg" }
-  #   { id: windows-x86_64, runner: windows-2022, target: x86_64-pc-windows-msvc, formats: "msi zip" }
   build:
     needs: version
     strategy:
@@ -70,11 +69,17 @@ jobs:
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             formats: deb rpm tar
+          # MSVC build; the MSI installs per machine into Program Files.
+          - id: windows-x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            formats: msi zip
     runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
       FORMATS: ${{ matrix.formats }}
+    # On Windows runners `bash` is Git Bash, which brings perl.
     defaults:
       run:
         shell: bash
@@ -89,11 +94,21 @@ jobs:
         with:
           key: ${{ matrix.id }}
 
+      # WiX v5 is a .NET tool; the runner's .NET SDKs are newer than the
+      # runtime it targets, so DOTNET_ROLL_FORWARD lets it run on them.
       - name: Install packaging tools
+        env:
+          DOTNET_ROLL_FORWARD: Major
         run: |
           cargo install --locked cargo-about@0.9.3 --features cli
           if [[ $RUNNER_OS == Linux ]]; then
             cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+          elif [[ $RUNNER_OS == Windows ]]; then
+            dotnet tool install --global wix --version 5.0.2
+            tools=$(cygpath -u "$USERPROFILE")/.dotnet/tools
+            cygpath -w "$tools" >> "$GITHUB_PATH"
+            "$tools/wix" extension add --global WixToolset.UI.wixext/5.0.2
+            "$tools/wix" --version
           fi
 
       # Every crate inherits [workspace.package] version; Cargo.lock records
@@ -117,6 +132,13 @@ jobs:
       - name: Package
         if: runner.os == 'Linux'
         run: packaging/linux/package.sh "$FORMATS" "$VERSION" "$TARGET"
+
+      - name: Package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: ./packaging/windows/package.ps1 "$env:FORMATS" "$env:VERSION" "$env:TARGET"
 
       - uses: actions/upload-artifact@v7
         with:

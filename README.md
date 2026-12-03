@@ -33,6 +33,8 @@ tar xzf stripsmith-<version>-linux-x86_64.tar.gz
 
 Supported systems: x86_64 Linux with glibc 2.35 or later (Ubuntu 22.04, Linux Mint 21, Debian 12, Fedora 36 and newer).
 
+Windows (x86_64, Windows 10 or later): run `stripsmith-<version>-windows-x86_64.msi`, which installs for all users into Program Files, adds **stripsmith** to the Start menu, opens `.strip` files in the editor and puts `stripsmith` and `stripsmith-mcp` on `PATH`. Without administrator rights, extract `stripsmith-<version>-windows-x86_64.zip` and run the executables from there. The builds are not signed: SmartScreen blocks the first start until **More info** → **Run anyway** is chosen.
+
 ## Quick start
 
 Start the editor from the application menu or with `stripsmith-gui`. To open the example label with its data rows, run `stripsmith-gui examples/pantry.strip` and load `examples/pantry.csv` with **Load data...**.

@@ -1,4 +1,7 @@
 //! Printer connection URIs: `tcp://host[:port]`, `file:///path`.
+//!
+//! On Windows a `file://` URI names a drive path as `file:///C:/dir/out.bin`
+//! (RFC 8089, appendix E.2) and a UNC path as `file:////server/share/out.bin`.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -39,7 +42,8 @@ impl FromStr for PrinterUri {
     type Err = Error;
 
     /// Parses `tcp://host[:port]` (IPv6 hosts in brackets) and
-    /// `file:///absolute/path`. `usb://` is reserved for the USB transport.
+    /// `file:///absolute/path` (`file:///C:/path` on Windows). `usb://` is
+    /// reserved for the USB transport.
     fn from_str(s: &str) -> Result<Self, Error> {
         let (scheme, rest) = s
             .split_once("://")
@@ -53,12 +57,66 @@ impl FromStr for PrinterUri {
                     return Err(invalid(s, "expected file:///absolute/path"));
                 }
                 Ok(Self::File {
-                    path: PathBuf::from(rest),
+                    path: file_path(rest),
                 })
             }
             "usb" => Err(Error::UnsupportedScheme("usb".to_owned())),
             other => Err(Error::UnsupportedScheme(other.to_owned())),
         }
+    }
+}
+
+/// Returns the path of a `file://` URI from the part after `file://`, which
+/// starts with `/`.
+#[cfg(not(windows))]
+fn file_path(rest: &str) -> PathBuf {
+    PathBuf::from(rest)
+}
+
+/// Returns the path of a `file://` URI from the part after `file://`, which
+/// starts with `/`: `/C:/dir` becomes `C:\dir`, `//server/share` becomes
+/// `\\server\share`, and `/dir` stays rooted on the current drive.
+#[cfg(windows)]
+fn file_path(rest: &str) -> PathBuf {
+    let rest = match rest.strip_prefix('/') {
+        Some(p) if has_drive(p) => p,
+        _ => rest,
+    };
+    PathBuf::from(rest.replace('/', "\\"))
+}
+
+/// Tells whether `s` starts with a drive letter and colon, followed by a
+/// separator or nothing.
+#[cfg(windows)]
+fn has_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b.get(2), None | Some(b'/' | b'\\'))
+}
+
+/// Writes `path` as the part of a `file://` URI after `file://`.
+#[cfg(not(windows))]
+fn fmt_file_path(f: &mut fmt::Formatter<'_>, path: &std::path::Path) -> fmt::Result {
+    write!(f, "{}", path.display())
+}
+
+/// Writes `path` as the part of a `file://` URI after `file://`, with `/`
+/// separators and a `/` before the drive letter. The verbatim prefix `\\?\`
+/// of a canonicalized drive path is dropped.
+#[cfg(windows)]
+fn fmt_file_path(f: &mut fmt::Formatter<'_>, path: &std::path::Path) -> fmt::Result {
+    let s = path.to_string_lossy();
+    let s = match s.strip_prefix(r"\\?\") {
+        Some(p) if has_drive(p) => p,
+        _ => &s,
+    };
+    let s = s.replace('\\', "/");
+    if has_drive(&s) {
+        write!(f, "/{s}")
+    } else {
+        write!(f, "{s}")
     }
 }
 
@@ -106,7 +164,10 @@ impl fmt::Display for PrinterUri {
         match self {
             Self::Tcp { host, port } if host.contains(':') => write!(f, "tcp://[{host}]:{port}"),
             Self::Tcp { host, port } => write!(f, "tcp://{host}:{port}"),
-            Self::File { path } => write!(f, "file://{}", path.display()),
+            Self::File { path } => {
+                f.write_str("file://")?;
+                fmt_file_path(f, path)
+            }
         }
     }
 }
@@ -147,6 +208,57 @@ mod tests {
         for uri in [tcp("::1", 1), tcp("h", 9100), f] {
             assert_eq!(uri.to_string().parse::<PrinterUri>().unwrap(), uri);
         }
+    }
+
+    #[test]
+    fn file_uri_of_temp_path_round_trips() {
+        let path = std::env::temp_dir().join("dir with space").join("out.bin");
+        let uri = PrinterUri::File { path: path.clone() };
+        let s = uri.to_string();
+        assert!(s.starts_with("file:///"), "{s}");
+        assert!(!s.contains('\\'), "{s}");
+        assert_eq!(s.parse::<PrinterUri>().unwrap(), PrinterUri::File { path });
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_file_paths_stay_verbatim() {
+        let f: PrinterUri = "file:///C:/dir/out.bin".parse().unwrap();
+        assert_eq!(
+            f,
+            PrinterUri::File {
+                path: "/C:/dir/out.bin".into()
+            }
+        );
+        assert_eq!(f.to_string(), "file:///C:/dir/out.bin");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_paths() {
+        let cases = [
+            ("file:///C:/dir/out.bin", r"C:\dir\out.bin"),
+            ("file:///d:/out.bin", r"d:\out.bin"),
+            ("file:////server/share/out.bin", r"\\server\share\out.bin"),
+            ("file:///dir/out.bin", r"\dir\out.bin"),
+        ];
+        for (s, path) in cases {
+            let uri: PrinterUri = s.parse().unwrap();
+            let want = PrinterUri::File { path: path.into() };
+            assert_eq!(uri, want, "{s}");
+            if let PrinterUri::File { path: p } = &uri {
+                assert_eq!(p.as_os_str(), path, "{s}");
+            }
+            assert_eq!(want.to_string(), s);
+        }
+        let backslash = PrinterUri::File {
+            path: r"C:\dir\out.bin".into(),
+        };
+        assert_eq!(backslash.to_string(), "file:///C:/dir/out.bin");
+        let verbatim = PrinterUri::File {
+            path: r"\\?\C:\dir\out.bin".into(),
+        };
+        assert_eq!(verbatim.to_string(), "file:///C:/dir/out.bin");
     }
 
     #[test]

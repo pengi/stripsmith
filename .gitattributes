@@ -1,0 +1,17 @@
+# Text files keep LF in every checkout, Windows included: golden files and
+# fixtures are compared byte for byte, and include_str! embeds them as they
+# are on disk.
+* text=auto eol=lf
+
+# Binary fixtures, golden files and assets: no line-ending conversion, no
+# textual diff or merge.
+*.bin binary
+*.ico binary
+*.otf binary
+*.pdf binary
+*.png binary
+*.strip binary
+*.ttf binary
+*.woff binary
+*.woff2 binary
+*.zip binary

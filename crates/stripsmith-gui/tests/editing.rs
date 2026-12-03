@@ -389,7 +389,7 @@ fn snapshot_selected(theme: ThemePreference, id: &str, name: &str) {
     h.state_mut().editor.selection = vec![id.to_owned()];
     h.remove_cursor();
     h.run();
-    h.snapshot(name);
+    common::snapshot(&mut h, name);
 }
 
 #[test]

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  MSI installer of stripsmith, built with WiX Toolset v5 by
+  packaging/windows/package.ps1, which passes:
+    Version         semantic version, shown in the description
+    ProductVersion  numeric MSI version major.minor.patch
+    StageDir        staged files: the three executables, LICENSE.txt,
+                    THIRD-PARTY-LICENSES.html, README.md, licenses/
+    IconFile        assets/icon/stripsmith.ico
+    LicenseRtf      LICENSE converted to RTF for the licence dialog
+  and a generated fragment with the component group `Documents`.
+
+  Per-machine install into Program Files: the file association and the
+  PATH entry are machine-wide, and the installer asks for elevation once.
+  The zip package covers installs without administrator rights.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <!-- UpgradeCode identifies the product across versions; never change it. -->
+  <Package Name="stripsmith"
+           Manufacturer="Max Sikström"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="11AC5D6B-88BB-4856-B77B-BC2685E206D7"
+           Scope="perMachine"
+           Language="1033"
+           Codepage="1252">
+    <!-- Pre-releases share the numeric version of their release
+         (0.1.0-rc.1 and 0.1.0 are both 0.1.0), so an equal version
+         replaces the installed one instead of installing beside it. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of stripsmith is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="stripsmith.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="stripsmith.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/pengi/stripsmith" />
+    <Property Id="ARPCOMMENTS" Value="stripsmith $(var.Version)" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="stripsmith">
+        <Directory Id="LICENSESFOLDER" Name="licenses" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="stripsmith">
+      <ComponentGroupRef Id="Binaries" />
+      <ComponentGroupRef Id="Documents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="Binaries" Directory="INSTALLFOLDER">
+      <Component Id="Gui">
+        <File Id="GuiExe" Source="$(var.StageDir)\stripsmith-gui.exe" KeyPath="yes">
+          <!-- The shortcut and the file type take their icon from the
+               resource embedded in the executable. -->
+          <Shortcut Id="GuiShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="stripsmith"
+                    Description="Label editor for Brother P-touch printers"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="no" />
+        </File>
+        <!-- Open command: "<INSTALLFOLDER>\stripsmith-gui.exe" "%1" -->
+        <ProgId Id="stripsmith.Template"
+                Description="stripsmith label template"
+                Icon="GuiExe"
+                IconIndex="0"
+                Advertise="no">
+          <Extension Id="strip" ContentType="application/vnd.stripsmith.template+zip">
+            <Verb Id="open" Command="Open" TargetFile="GuiExe" Argument="&quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+      </Component>
+      <Component Id="Cli">
+        <File Id="CliExe" Source="$(var.StageDir)\stripsmith.exe" KeyPath="yes" />
+        <!-- Puts stripsmith and stripsmith-mcp on the system PATH for new
+             terminals; uninstall removes the entry. -->
+        <Environment Id="PathEntry"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Part="last"
+                     Action="set"
+                     System="yes"
+                     Permanent="no" />
+      </Component>
+      <Component Id="Mcp">
+        <File Id="McpExe" Source="$(var.StageDir)\stripsmith-mcp.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

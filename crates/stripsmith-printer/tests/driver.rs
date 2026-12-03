@@ -5,7 +5,7 @@ use std::time::Duration;
 use stripsmith_model::{Bitmap, Color, MediaKind, pt_p750w};
 use stripsmith_printer::{
     BrotherPt, Completion, CompletionPolicy, Error, FakeProbe, JobOptions, Label, MemoryTransport,
-    Printer, PrinterState, ProbeResult, ProbeSource, TcpConnector, TcpOptions,
+    Printer, PrinterState, PrinterUri, ProbeResult, ProbeSource, TcpConnector, TcpOptions,
 };
 
 fn status(state: PrinterState, width: Option<f64>, reasons: &[&str]) -> ProbeResult {
@@ -291,7 +291,7 @@ fn file_uri_dumps_session() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("session.bin");
     let _ = std::fs::remove_file(&path);
-    let uri = format!("file://{}", path.display()).parse().unwrap();
+    let uri = PrinterUri::File { path: path.clone() };
     let mut p = BrotherPt::new(&uri, pt_p750w());
     assert!(p.probe().unwrap().is_none());
     let b = label_9mm();

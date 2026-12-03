@@ -101,7 +101,7 @@ fn snapshot_font_selector_light() {
     open_font_selector(&mut h);
     h.remove_cursor();
     h.run();
-    h.snapshot("font_selector_light");
+    common::snapshot(&mut h, "font_selector_light");
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn snapshot_font_selector_dark() {
     h.run();
     h.remove_cursor();
     h.run();
-    h.snapshot("font_selector_dark");
+    common::snapshot(&mut h, "font_selector_dark");
 }
 
 fn products() -> ProductsState {
@@ -187,7 +187,7 @@ fn snapshot_product_picker_dark() {
     h.run();
     h.remove_cursor();
     h.run();
-    h.snapshot("product_picker_dark");
+    common::snapshot(&mut h, "product_picker_dark");
 }
 
 /// Returns the sample app with a required field `dept` without default
@@ -303,7 +303,7 @@ fn snapshot_data_panel_dark() {
     }
     h.remove_cursor();
     h.run();
-    h.snapshot("data_panel_dark");
+    common::snapshot(&mut h, "data_panel_dark");
 }
 
 #[test]

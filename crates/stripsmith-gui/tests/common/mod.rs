@@ -81,6 +81,18 @@ fn harness_opts(
     h
 }
 
+/// Compares the rendered window with `tests/snapshots/<name>.png`.
+///
+/// The snapshots come from lavapipe (Mesa) on Linux. Other rasterisers,
+/// such as WARP on the Windows CI runner, differ in antialiasing and font
+/// coverage, so other platforms skip the comparison and keep only the
+/// assertions of the test.
+pub fn snapshot(h: &mut Harness<'_, StripsmithApp>, name: &str) {
+    if cfg!(target_os = "linux") {
+        h.snapshot(name);
+    }
+}
+
 /// Returns the app with the sample bundle open.
 pub fn harness(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     harness_with(

@@ -12,6 +12,7 @@ use std::process::Command as Process;
 use common::{start, text_and_rect};
 use serde_json::json;
 use stripsmith_mcp::ServerOptions;
+use stripsmith_printer::PrinterUri;
 
 const CHILD: &str = "STRIPSMITH_TEST_CHILD";
 
@@ -44,7 +45,7 @@ fn session_print_writes_three_jobs() {
     }
     let dir = std::env::var_os(CHILD).unwrap();
     let dump = Path::new(&dir).join("dump.bin");
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let h = start(ServerOptions {
             allow_print: true,
@@ -119,7 +120,7 @@ fn allow_tape_mismatch_overrides_colour_not_width() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let h = start(ServerOptions {
             allow_print: true,
@@ -199,7 +200,7 @@ fn print_labels_finish_ends_session_in_one_job() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let h = start(ServerOptions {
             allow_print: true,
@@ -252,7 +253,7 @@ fn printer_status_reports_unsupported_model_with_link() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let h = start(ServerOptions {
             allow_print: true,
@@ -293,7 +294,7 @@ fn detected_model_without_half_cut_prints_full_cuts() {
     ) else {
         return;
     };
-    let uri = format!("file://{}", dump.display());
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let h = start(ServerOptions {
             allow_print: true,

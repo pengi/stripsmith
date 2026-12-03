@@ -369,7 +369,7 @@ mod tests {
         c.open().unwrap().send(b"one").unwrap();
         c.open().unwrap().send(b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"onetwo");
-        assert_eq!(c.describe(), format!("file://{}", path.display()));
+        assert_eq!(c.describe(), PrinterUri::File { path }.to_string());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
