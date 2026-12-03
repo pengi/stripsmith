@@ -53,6 +53,20 @@ pub fn reply<T: Serialize>(outcome: Res<T>) -> CallToolResult {
     }
 }
 
+/// Maps a tool outcome to a result carrying `value` both as
+/// `structuredContent` and, for clients without structured output, as JSON
+/// text.
+pub fn reply_structured<T: Serialize>(outcome: Res<T>) -> CallToolResult {
+    let built = outcome.and_then(|value| {
+        let value = serde_json::to_value(&value)
+            .map_err(|e| ToolError::Mcp(format!("Cannot serialize result: {e}")))?;
+        let mut result = CallToolResult::success(vec![json_content(&value)?]);
+        result.structured_content = Some(value);
+        Ok(result)
+    });
+    built.unwrap_or_else(|e| error_result(&e))
+}
+
 /// Maps a tool outcome that already holds content blocks.
 pub fn reply_blocks(outcome: Res<Vec<ContentBlock>>) -> CallToolResult {
     match outcome {

@@ -6,12 +6,13 @@
 
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use stripsmith_model::Severity;
 use stripsmith_render::{RenderError, RenderIssue};
 
 /// Template problem found by validation or rendering.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Issue {
     pub severity: Severity,
     /// Origin: `validation`, `render`, `bind`, `bundle`, or the error code

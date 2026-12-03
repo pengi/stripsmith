@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_bundle::{Bundle, load_template_json};
@@ -39,7 +40,9 @@ pub const EDITOR_ALIAS: &str = "editor";
 
 /// Identifier of an open document, e.g. `doc-1`. Ids are not reused within
 /// a workspace.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct DocId(String);
 
@@ -113,7 +116,7 @@ impl OpenDocument {
 }
 
 /// Summary of an open document for listings.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct DocumentInfo {
     pub id: DocId,
     pub name: String,
@@ -151,7 +154,7 @@ pub struct ApplyOptions {
 }
 
 /// Printable area of a document's tape.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct LayoutFacts {
     /// Height of the printable area across the tape, in mm.
     pub printable_height_mm: f64,

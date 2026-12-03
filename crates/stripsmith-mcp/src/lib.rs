@@ -47,17 +47,30 @@ pub struct ServerOptions {
 const INSTRUCTIONS: &str = "\
 Designs and prints labels for Brother P-touch tape printers. Units are mm. \
 Coordinates: x runs along the tape, y across it, from the top-left of the \
-printable area. \
+printable area; new_template, get_template and render_preview report its \
+height (`layout`). \
 Workflow: open_template or new_template returns a document id; change it \
 with apply_commands (one undo step per call; get_schema `command` lists \
 every command); call render_preview to look at the result and fix issues; \
 save_template writes it. Elements are text, barcode, qr, image, rect and \
 line; text can use `{{ field }}` placeholders filled from `data`. \
+Templates hold layout and fields only: data rows come with each call \
+(`data`, `rows`) or from CSV/JSON files the user keeps. This is by design; \
+do not suggest storing rows in a template. \
 list_tape_products gives the tape of a cassette by order code (e.g. TZe-241). \
-A document listed with `pinned: true` is open in the stripsmith editor \
-window: the user sees every change live and undoes it there; it cannot \
-be closed. \
-Printer tools exist only when the server runs with --allow-print; they \
+Editor window: the document listed with `pinned: true` is open in the \
+stripsmith editor, and the id `editor` names it in every tool. The user \
+sees each change live and undoes it there; it cannot be closed. Its \
+`selection` lists the element ids the user selected, so \"this\" or \"the \
+selected\" refers to them. show_in_editor (when available) puts a new or \
+opened document into the window. Pass `expected_revision` from the last \
+read to apply_commands so the user's edits are not overwritten, and give \
+each change a short `label` for the user's undo history. \
+QR size: `quiet_zone` (blank modules inside the frame, 0-4) and \
+`module_dots` (fixed dots per module) on qr elements; render_preview \
+`elements` reports the resulting modules, dots per module and size. \
+Printer tools exist only when printing is allowed (`stripsmith-mcp \
+--allow-print`, or \"Allow AI to print\" in the editor settings); they \
 consume tape, so confirm with the user before printing.";
 
 /// Server handler exposing the stripsmith tools.
@@ -69,9 +82,13 @@ pub struct StripsmithServer {
 }
 
 /// Returns a server over `workspace`. Printer tools are registered only
-/// when `options.allow_print` is set.
+/// when `options.allow_print` is set, `show_in_editor` only when
+/// `options.host_editor` is.
 pub fn server(workspace: SharedWorkspace, options: ServerOptions) -> StripsmithServer {
     let mut tool_router = StripsmithServer::document_router();
+    if options.host_editor {
+        tool_router += StripsmithServer::editor_router();
+    }
     if options.allow_print {
         tool_router += StripsmithServer::print_router();
     }

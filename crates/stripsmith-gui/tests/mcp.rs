@@ -92,8 +92,8 @@ fn ai_edits_arrive_in_the_editor() {
     assert!(!names.iter().any(|n| n == "print_labels"), "{names:?}");
 
     let docs = rt.block_on(call(&client, "list_documents", json!({})));
-    assert_eq!(docs[0]["id"], doc);
-    assert_eq!(docs[0]["pinned"], true);
+    assert_eq!(docs["documents"][0]["id"], doc);
+    assert_eq!(docs["documents"][0]["pinned"], true);
 
     let commands = json!([{"op": "add_element", "kind": {"type": "rect"},
                            "frame": {"x": 1, "y": 1, "w": 5, "h": 5}}]);

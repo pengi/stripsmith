@@ -4,16 +4,23 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use rmcp::handler::server::tool::schema_for_output;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{schemars, tool, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use stripsmith_app::{AppError, PreviewRequest, Row};
-use stripsmith_model::{Command, TapeSpec, Template, command_schema, template_schema};
+use stripsmith_app::{
+    AppError, ApplyOptions, DocumentInfo, ElementFacts, Issue, LayoutFacts, PreviewRequest, Row,
+    ValidateOutcome,
+};
+use stripsmith_model::{Command, TapeProduct, TapeSpec, Template, command_schema, template_schema};
 
 use crate::StripsmithServer;
-use crate::util::{Res, ToolError, confine, json_content, reply, reply_blocks};
+use crate::util::{Res, ToolError, confine, json_content, reply, reply_blocks, reply_structured};
+
+/// Undo label of an edit without its own label.
+const AI_EDIT_LABEL: &str = "AI edit";
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct OpenParams {
@@ -31,7 +38,8 @@ pub struct NewParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct SaveParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
     /// Target path. `.strip` writes a ZIP bundle, `.json` a bare template
     /// (only without assets or fonts), anything else a bundle directory.
@@ -41,7 +49,8 @@ pub struct SaveParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct DocParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
 }
 
@@ -67,16 +76,25 @@ pub enum SchemaKind {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ApplyParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
     /// Commands applied in order as one undo step. All or nothing: if one
     /// fails, the template stays unchanged.
     commands: Vec<Command>,
+    /// Short description of the change, e.g. `add name text`; the user's
+    /// undo history shows it as `AI: <label>`.
+    label: Option<String>,
+    /// Refuses the change unless the document is at this revision (from
+    /// list_documents, get_template or the last apply_commands), so edits
+    /// the user made meanwhile are not overwritten.
+    expected_revision: Option<u64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct AddAssetParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
     /// Path inside the bundle, `assets/<name>`, e.g. `assets/logo.png`.
     /// Image elements refer to it by this path.
@@ -100,7 +118,8 @@ pub struct TapeProductsParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct PreviewParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
     /// Values for the template's fields, `{field: value}`. Fields without
     /// a value use their default.
@@ -113,7 +132,8 @@ pub struct PreviewParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct ValidateParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
     /// Data rows, one label each, `[{field: value}]`. Without rows, one
     /// row of field defaults is checked.
@@ -154,9 +174,69 @@ fn template_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Output of `list_documents`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct DocumentList {
+    /// Open documents in opening order.
+    documents: Vec<DocumentInfo>,
+}
+
+/// Output of `list_tape_products`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct TapeProductList {
+    products: Vec<TapeProduct>,
+}
+
+/// Output of `list_fonts`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct FontList {
+    families: Vec<FontFamily>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct FontFamily {
+    /// Name for a text element's `font.family`.
+    family: String,
+    faces: Vec<FontFace>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct FontFace {
+    /// CSS weight, 100 to 900.
+    weight: u16,
+    italic: bool,
+    /// The font licence allows embed_fonts to copy it into a document.
+    embeddable: bool,
+}
+
+/// Output of `render_preview` besides the image. Sent as text only: some
+/// clients show only `structuredContent` when present and would drop the
+/// image.
+#[derive(Serialize)]
+pub struct PreviewInfo {
+    /// Label length along the tape in mm.
+    length_mm: f64,
+    width_px: u32,
+    height_px: u32,
+    issues: Vec<Issue>,
+    /// Printable area of the document's tape.
+    layout: LayoutFacts,
+    /// Resolved sizes of text, barcode and QR elements.
+    elements: Vec<ElementFacts>,
+}
+
+/// Returns `object` with `key` set to `value` when there is one.
+fn with_opt<T: Serialize>(mut object: Value, key: &str, value: Option<T>) -> Value {
+    if let Some(v) = value {
+        object[key] = json!(v);
+    }
+    object
+}
+
 #[tool_router(router = document_router, vis = "pub(crate)")]
 impl StripsmithServer {
     #[tool(
+        title = "Open label template",
         description = "Opens a label template and returns its document id plus a summary (name, tape, length, fields, element ids and types). Accepts a .strip file, a bundle directory or a bare .json template.",
         annotations(
             read_only_hint = false,
@@ -175,7 +255,8 @@ impl StripsmithServer {
     }
 
     #[tool(
-        description = "Creates an empty, unsaved template for laminated tape of the given width and returns its document id. Add content with apply_commands.",
+        title = "Create label template",
+        description = "Creates an empty, unsaved template for laminated tape of the given width and returns its document id and the printable area (`layout`: printable_height_mm, printable_dots, dpi). Add content with apply_commands.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -190,18 +271,22 @@ impl StripsmithServer {
                     p.tape_width_mm
                 )));
             }
-            let id = self
-                .lock()
-                .new_document(p.tape_width_mm, p.name.as_deref().unwrap_or("untitled"));
-            Ok(json!({ "doc": id }))
+            let mut ws = self.lock();
+            let id = ws.new_document(p.tape_width_mm, p.name.as_deref().unwrap_or("untitled"));
+            // A width the device does not support has no printable area;
+            // validate reports the width.
+            let layout = ws.layout(&id).ok();
+            Ok(with_opt(json!({ "doc": id }), "layout", layout))
         })())
     }
 
     #[tool(
+        title = "Save label template",
         description = "Saves a document. Without `path` it writes to the path the document was opened from or last saved to. `.strip` writes a ZIP bundle, `.json` a bare template (only without assets or fonts), any other path a bundle directory. Returns the path written.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
+            idempotent_hint = true,
             open_world_hint = false
         )
     )]
@@ -218,10 +303,12 @@ impl StripsmithServer {
     }
 
     #[tool(
-        description = "Closes a document and discards unsaved changes.",
+        title = "Close label document",
+        description = "Closes a document and discards unsaved changes. Refuses the document in the editor window.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
+            idempotent_hint = true,
             open_world_hint = false
         )
     )]
@@ -233,16 +320,21 @@ impl StripsmithServer {
     }
 
     #[tool(
-        description = "Lists open documents with id, name, path, dirty flag, revision and undo/redo availability.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        title = "List open label documents",
+        description = "Lists open documents with id, name, path, dirty flag, revision, undo/redo availability and the labels of the next undo and redo steps. The document in the editor window has `pinned: true` and `selection`, the element ids the user selected there.",
+        output_schema = schema_for_output::<DocumentList>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn list_documents(&self) -> CallToolResult {
-        reply(Ok::<_, ToolError>(self.lock().list()))
+        reply_structured(Ok(DocumentList {
+            documents: self.lock().list(),
+        }))
     }
 
     #[tool(
+        title = "List label templates in folder",
         description = "Lists templates in a directory (not recursive): .strip files, bundle directories with a manifest.json, and .json templates. Returns path and kind (`strip`, `bundle`, `json`).",
-        annotations(read_only_hint = true, open_world_hint = false)
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn list_templates(&self, Parameters(p): Parameters<ListTemplatesParams>) -> CallToolResult {
         reply((|| -> Res<_> {
@@ -264,19 +356,30 @@ impl StripsmithServer {
     }
 
     #[tool(
-        description = "Returns the document's template as JSON, in the file format described by get_schema `template`.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        title = "Read label template",
+        description = "Returns the document's id (`doc`), `revision`, `template` as JSON in the file format described by get_schema `template`, and the printable area (`layout`: printable_height_mm, printable_dots, dpi, and content_length_mm for a fixed length). For the document in the editor window also `selection`, the element ids the user selected there.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn get_template(&self, Parameters(p): Parameters<DocParams>) -> CallToolResult {
         reply((|| -> Res<_> {
             let ws = self.lock();
-            Ok(ws.template(&Self::doc_id(&p.doc))?.clone())
+            let id = ws.resolve(&Self::doc_id(&p.doc))?;
+            let doc = &ws.document(&id)?.document;
+            let out = json!({
+                "doc": id,
+                "revision": doc.revision(),
+                "template": doc.template,
+            });
+            let out = with_opt(out, "layout", ws.layout(&id).ok());
+            let selection = (ws.editor() == Some(&id)).then(|| ws.editor_selection());
+            Ok(with_opt(out, "selection", selection))
         })())
     }
 
     #[tool(
+        title = "Get template or command schema",
         description = "Returns a JSON Schema: `template` for the template file format, `command` for the commands accepted by apply_commands.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn get_schema(&self, Parameters(p): Parameters<SchemaParams>) -> CallToolResult {
         reply(Ok::<_, ToolError>(match p.which {
@@ -286,7 +389,8 @@ impl StripsmithServer {
     }
 
     #[tool(
-        description = "Applies commands to a document as one undo step; all or nothing. Returns new_element_ids, validation issues and the new revision. Each command is an object with an `op`. Examples: \
+        title = "Edit label template",
+        description = "Applies commands to a document as one undo step; all or nothing. `label` names the step in the user's undo history; `expected_revision` refuses the change when the document is at another revision. Returns new_element_ids, validation issues and the new revision. Each command is an object with an `op`. Examples: \
 {\"op\":\"add_element\",\"kind\":{\"type\":\"text\",\"content\":\"Hello {{ name }}\",\"size\":{\"mode\":\"points\",\"pt\":14}},\"frame\":{\"x\":0,\"y\":0,\"w\":30,\"h\":8}} \
 adds a text element (kinds: text, barcode, qr, image, rect, line; `{{ field }}` placeholders need an add_field command); \
 {\"op\":\"set_frame\",\"id\":\"text-1\",\"frame\":{\"x\":2,\"y\":1,\"w\":40,\"h\":6,\"rotation\":\"r0\"}} \
@@ -301,9 +405,19 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
     )]
     fn apply_commands(&self, Parameters(p): Parameters<ApplyParams>) -> CallToolResult {
         reply((|| -> Res<_> {
-            let id = Self::doc_id(&p.doc);
+            // Agent edits are always labelled, so the user can tell them
+            // from their own in the undo history.
+            let label = match p.label.as_deref().map(str::trim) {
+                Some(l) if !l.is_empty() => format!("AI: {l}"),
+                _ => AI_EDIT_LABEL.to_owned(),
+            };
+            let options = ApplyOptions {
+                label: Some(label),
+                expected_revision: p.expected_revision,
+            };
             let mut ws = self.lock();
-            let outcome = ws.apply(&id, p.commands)?;
+            let id = ws.resolve(&Self::doc_id(&p.doc))?;
+            let outcome = ws.apply_with(&id, p.commands, options)?;
             let revision = ws.document(&id)?.document.revision();
             Ok(json!({
                 "new_element_ids": outcome.new_element_ids,
@@ -314,6 +428,7 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
     }
 
     #[tool(
+        title = "Undo label edit",
         description = "Reverts the last undo step of a document. Returns `changed` (false when there was nothing to undo).",
         annotations(
             read_only_hint = false,
@@ -329,6 +444,7 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
     }
 
     #[tool(
+        title = "Redo label edit",
         description = "Re-applies the last undone step of a document. Returns `changed` (false when there was nothing to redo).",
         annotations(
             read_only_hint = false,
@@ -344,6 +460,7 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
     }
 
     #[tool(
+        title = "Add image to label document",
         description = "Copies a local image file into the document under `bundle_path` (`assets/<name>`), replacing an asset of that path. Image elements refer to the asset by `bundle_path`. Not an undo step.",
         annotations(
             read_only_hint = false,
@@ -363,39 +480,50 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
     }
 
     #[tool(
+        title = "List fonts",
         description = "Lists available font families with their faces (weight, italic, whether embedding is allowed). Use a family name in a text element's `font.family`.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        output_schema = schema_for_output::<FontList>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn list_fonts(&self, Parameters(p): Parameters<FontsParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
+        reply_structured((|| -> Res<_> {
             let families = self.lock().fonts(p.search.as_deref(), None)?;
-            Ok(families
-                .into_iter()
-                .map(|f| {
-                    json!({
-                        "family": f.family,
-                        "faces": f.faces.iter().map(|face| json!({
-                            "weight": face.weight,
-                            "italic": face.italic,
-                            "embeddable": face.embedding.allows_embedding(),
-                        })).collect::<Vec<_>>(),
+            Ok(FontList {
+                families: families
+                    .into_iter()
+                    .map(|f| FontFamily {
+                        faces: f
+                            .faces
+                            .iter()
+                            .map(|face| FontFace {
+                                weight: face.weight,
+                                italic: face.italic,
+                                embeddable: face.embedding.allows_embedding(),
+                            })
+                            .collect(),
+                        family: f.family,
                     })
-                })
-                .collect::<Vec<_>>())
+                    .collect(),
+            })
         })())
     }
 
     #[tool(
+        title = "List tape products",
         description = "Lists tape products by order code (built-in P-touch tape list plus the user's tapes.toml): code, family, width_mm, media, tape_color, text_color, variant (strong_adhesive, security), length_m. Search matches code, width, media and colours. Use a product's values as a template's target tape. Does not contact the printer.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        output_schema = schema_for_output::<TapeProductList>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn list_tape_products(&self, Parameters(p): Parameters<TapeProductsParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
-            Ok(stripsmith_app::list_tapes(p.search.as_deref())?)
+        reply_structured((|| -> Res<_> {
+            Ok(TapeProductList {
+                products: stripsmith_app::list_tapes(p.search.as_deref())?,
+            })
         })())
     }
 
     #[tool(
+        title = "Embed fonts in label document",
         description = "Copies the font files of the faces the document's text elements use into the document, so it prints the same on other computers. Returns embedded files, families skipped because their licence forbids embedding, and unresolved families. Not an undo step.",
         annotations(
             read_only_hint = false,
@@ -410,8 +538,9 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
     }
 
     #[tool(
-        description = "Renders the label as a PNG image (image content) and returns, as text, its length_mm, pixel size and render issues (e.g. text that does not fit). `data` binds template fields. Look at the image after edits.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        title = "Render label preview",
+        description = "Renders the label as a PNG image (image content) and returns its length_mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`) and the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm; barcode bar_dots, width_mm, min_frame_mm). `data` binds template fields. Look at the image after edits.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {
         reply_blocks((|| -> Res<_> {
@@ -424,30 +553,57 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
             let out = self
                 .lock()
                 .render_preview(&Self::doc_id(&p.doc), &data, request)?;
-            let text = json_content(&json!({
-                "length_mm": out.length_mm,
-                "width_px": out.width,
-                "height_px": out.height,
-                "issues": out.issues,
-            }))?;
-            Ok(vec![
-                ContentBlock::image(STANDARD.encode(&out.png), "image/png"),
-                text,
-            ])
+            let image = ContentBlock::image(STANDARD.encode(&out.png), "image/png");
+            let info = PreviewInfo {
+                length_mm: out.length_mm,
+                width_px: out.width,
+                height_px: out.height,
+                issues: out.issues,
+                layout: out.layout,
+                elements: out.facts,
+            };
+            Ok(vec![image, json_content(&info)?])
         })())
     }
 
     #[tool(
-        description = "Checks a document: template validation against the device and optional loaded `tape`, missing assets, and a render of each data row. Returns issues with severity, code, element id and row.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        title = "Check label template",
+        description = "Checks a document: template validation against the device and optional loaded `tape`, missing assets, and a render of each data row. Returns `issues` (severity, code, element id, row) and, per data row that rendered, the resolved element sizes (`rows[].elements`, as in render_preview).",
+        output_schema = schema_for_output::<ValidateOutcome>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn validate(&self, Parameters(p): Parameters<ValidateParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
+        reply_structured((|| -> Res<_> {
             let rows = p.data.unwrap_or_default();
             Ok(self
                 .lock()
-                .validate(&Self::doc_id(&p.doc), &rows, p.tape.as_ref())?
-                .issues)
+                .validate(&Self::doc_id(&p.doc), &rows, p.tape.as_ref())?)
+        })())
+    }
+}
+
+/// Tools of a host with an editor window; registered with
+/// [`crate::ServerOptions::host_editor`].
+#[tool_router(router = editor_router, vis = "pub(crate)")]
+impl StripsmithServer {
+    #[tool(
+        title = "Show document in editor window",
+        description = "Moves the document into the user's editor window, e.g. after new_template or open_template; it becomes the `editor` document. Refused while the window's document has unsaved changes: ask the user to save or discard them. The previous (saved) document closes. Returns the document now shown (`editor`) and the closed one (`closed`).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn show_in_editor(&self, Parameters(p): Parameters<DocParams>) -> CallToolResult {
+        reply((|| -> Res<_> {
+            let mut ws = self.lock();
+            let previous = ws.editor().cloned();
+            let target = ws.resolve(&Self::doc_id(&p.doc))?;
+            ws.show_in_editor(&target)?;
+            let closed = previous.filter(|prev| *prev != target);
+            Ok(with_opt(json!({ "editor": target }), "closed", closed))
         })())
     }
 }

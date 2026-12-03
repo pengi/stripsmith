@@ -1,5 +1,6 @@
 //! Template checks shared by `validate` front ends and printing.
 
+use schemars::JsonSchema;
 use serde::Serialize;
 use stripsmith_model::{DeviceProfile, TapeSpec, Template, validate};
 use stripsmith_render::{ElementFacts, Renderer, Resources};
@@ -8,7 +9,7 @@ use crate::data::Row;
 use crate::issue::{Issue, row_tag};
 
 /// Result of [`check_template_rows`].
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
 pub struct ValidateOutcome {
     pub issues: Vec<Issue>,
     /// Resolved element sizes per data row that rendered.
@@ -16,7 +17,7 @@ pub struct ValidateOutcome {
 }
 
 /// Resolved element sizes of one data row.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct RowFacts {
     /// 1-based data row.
     pub row: usize,

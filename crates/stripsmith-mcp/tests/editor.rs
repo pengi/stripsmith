@@ -1,0 +1,315 @@
+//! Editor document, labelled edits, conflicts, `show_in_editor` and
+//! protocol metadata, over streamable HTTP like the GUI host serves them.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{RoleClient, ServiceExt};
+use serde_json::{Value, json};
+use stripsmith_app::{DocId, Workspace, WorkspaceOptions};
+use stripsmith_mcp::{HttpEndpoint, ServerOptions, SharedWorkspace, serve_http};
+
+struct Host {
+    ws: SharedWorkspace,
+    /// Editor document of the workspace.
+    doc: DocId,
+    endpoint: HttpEndpoint,
+    client: RunningService<RoleClient, ()>,
+}
+
+/// Serves a workspace whose editor shows an empty 12 mm document, on an
+/// ephemeral port.
+async fn host(options: ServerOptions) -> Host {
+    let fonts =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../stripsmith-render/tests/fixtures/fonts");
+    let mut ws = Workspace::new(WorkspaceOptions {
+        system_fonts: false,
+        font_dirs: vec![fonts],
+    })
+    .unwrap();
+    let doc = ws.new_document(12.0, "host");
+    ws.set_editor(Some(doc.clone())).unwrap();
+    let ws = Arc::new(Mutex::new(ws));
+    let endpoint = serve_http(ws.clone(), options, "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let transport = StreamableHttpClientTransport::from_uri(endpoint.url());
+    let client = ().serve(transport).await.unwrap();
+    Host {
+        ws,
+        doc,
+        endpoint,
+        client,
+    }
+}
+
+impl Host {
+    async fn call(&self, name: &str, args: Value) -> CallToolResult {
+        let params = CallToolRequestParams::new(name.to_owned())
+            .with_arguments(args.as_object().cloned().unwrap_or_default());
+        self.client.call_tool(params).await.unwrap()
+    }
+
+    async fn ok(&self, name: &str, args: Value) -> Value {
+        let r = self.call(name, args).await;
+        assert_ne!(r.is_error, Some(true), "{name}: {}", text(&r));
+        serde_json::from_str(&text(&r)).unwrap()
+    }
+
+    async fn err(&self, name: &str, args: Value) -> String {
+        let r = self.call(name, args).await;
+        assert_eq!(r.is_error, Some(true), "{name} succeeded: {}", text(&r));
+        text(&r)
+    }
+
+    async fn tools(&self) -> Vec<rmcp::model::Tool> {
+        self.client.peer().list_all_tools().await.unwrap()
+    }
+
+    async fn editor_info(&self) -> Value {
+        let list = self.ok("list_documents", json!({})).await;
+        list["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["pinned"] == true)
+            .cloned()
+            .expect("editor document listed")
+    }
+
+    async fn stop(self) {
+        let _ = self.client.cancel().await;
+        self.endpoint.shutdown().await;
+    }
+}
+
+fn text(r: &CallToolResult) -> String {
+    r.content
+        .iter()
+        .find_map(ContentBlock::as_text)
+        .map(|t| t.text.clone())
+        .unwrap_or_default()
+}
+
+fn rect(x: f64) -> Value {
+    json!({"op": "add_element", "kind": {"type": "rect"},
+           "frame": {"x": x, "y": 0, "w": 5, "h": 5}})
+}
+
+fn with_editor() -> ServerOptions {
+    ServerOptions {
+        host_editor: true,
+        ..ServerOptions::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editor_alias_labels_and_conflicts() {
+    let h = host(with_editor()).await;
+
+    let applied = h
+        .ok(
+            "apply_commands",
+            json!({"doc": "editor", "commands": [rect(0.0)], "label": "add box"}),
+        )
+        .await;
+    assert_eq!(applied["revision"], 1);
+    let info = h.editor_info().await;
+    assert_eq!(info["id"], h.doc.as_str());
+    assert_eq!(info["undo_label"], "AI: add box");
+
+    h.ok(
+        "apply_commands",
+        json!({"doc": "editor", "commands": [rect(6.0)], "label": "  "}),
+    )
+    .await;
+    assert_eq!(h.editor_info().await["undo_label"], "AI edit");
+
+    // The user edited meanwhile: the agent read revision 0.
+    let msg = h
+        .err(
+            "apply_commands",
+            json!({"doc": "editor", "commands": [rect(12.0)], "expected_revision": 0}),
+        )
+        .await;
+    assert_eq!(
+        msg,
+        "[conflict error]: Expected revision 0, document at revision 2"
+    );
+    assert_eq!(
+        h.ws.lock()
+            .unwrap()
+            .template(&h.doc)
+            .unwrap()
+            .elements
+            .len(),
+        2
+    );
+    let applied = h
+        .ok(
+            "apply_commands",
+            json!({"doc": h.doc.as_str(), "commands": [rect(12.0)], "expected_revision": 2}),
+        )
+        .await;
+    assert_eq!(applied["revision"], 3);
+
+    // The host publishes the user's selection.
+    h.ws.lock()
+        .unwrap()
+        .set_editor_selection(vec!["rect-2".to_owned()]);
+    assert_eq!(h.editor_info().await["selection"], json!(["rect-2"]));
+    let t = h.ok("get_template", json!({"doc": "editor"})).await;
+    assert_eq!(t["doc"], h.doc.as_str());
+    assert_eq!(t["revision"], 3);
+    assert_eq!(t["selection"], json!(["rect-2"]));
+    assert_eq!(t["template"]["elements"].as_array().unwrap().len(), 3);
+    assert!(t["layout"]["printable_dots"].as_u64().unwrap() > 0);
+
+    let msg = h.err("get_template", json!({"doc": "doc-99"})).await;
+    assert_eq!(
+        msg,
+        format!(
+            "[workspace error]: Unknown document `doc-99`, editor shows `{}`",
+            h.doc
+        )
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn show_in_editor_needs_host_editor() {
+    let h = host(ServerOptions::default()).await;
+    assert!(!h.tools().await.iter().any(|t| t.name == "show_in_editor"));
+    h.stop().await;
+
+    let h = host(with_editor()).await;
+    let tools = h.tools().await;
+    let tool = tools.iter().find(|t| t.name == "show_in_editor").unwrap();
+    let ann = tool.annotations.as_ref().unwrap();
+    assert_eq!(ann.idempotent_hint, Some(true));
+    assert_eq!(ann.read_only_hint, Some(false));
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn show_in_editor_refuses_unsaved_editor_document() {
+    let h = host(with_editor()).await;
+    let dir = tempfile::tempdir().unwrap();
+    h.ok(
+        "apply_commands",
+        json!({"doc": "editor", "commands": [rect(0.0)]}),
+    )
+    .await;
+    let new = h.ok("new_template", json!({"tape_width_mm": 9})).await;
+    assert!(new["layout"]["printable_height_mm"].as_f64().unwrap() > 0.0);
+    let new = new["doc"].as_str().unwrap().to_owned();
+
+    let msg = h.err("show_in_editor", json!({"doc": new})).await;
+    assert_eq!(
+        msg,
+        "[workspace error]: Editor document has unsaved changes: ask the user to save or discard them"
+    );
+    assert_eq!(h.ws.lock().unwrap().editor(), Some(&h.doc));
+
+    // The user saves; the switch goes through and the old document closes.
+    h.ws.lock()
+        .unwrap()
+        .save(&h.doc, Some(&dir.path().join("host.strip")))
+        .unwrap();
+    let shown = h.ok("show_in_editor", json!({"doc": new})).await;
+    assert_eq!(shown, json!({"editor": new, "closed": h.doc.as_str()}));
+    assert_eq!(
+        h.ws.lock().unwrap().editor(),
+        Some(&DocId::from(new.as_str()))
+    );
+    let list = h.ok("list_documents", json!({})).await;
+    let docs = list["documents"].as_array().unwrap();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["id"], new);
+    assert_eq!(docs[0]["pinned"], true);
+    assert_eq!(docs[0]["selection"], json!([]));
+
+    // Showing the editor document again changes nothing.
+    let again = h.ok("show_in_editor", json!({"doc": "editor"})).await;
+    assert_eq!(again, json!({"editor": new}));
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tools_have_titles_and_structured_output() {
+    let h = host(ServerOptions {
+        allow_print: true,
+        host_editor: true,
+        ..ServerOptions::default()
+    })
+    .await;
+    let tools = h.tools().await;
+    for t in &tools {
+        assert!(
+            t.title.as_deref().is_some_and(|s| !s.is_empty()),
+            "{} has no title",
+            t.name
+        );
+    }
+    let mut structured: Vec<&str> = tools
+        .iter()
+        .filter(|t| t.output_schema.is_some())
+        .map(|t| t.name.as_ref())
+        .collect();
+    structured.sort_unstable();
+    assert_eq!(
+        structured,
+        [
+            "list_documents",
+            "list_fonts",
+            "list_tape_products",
+            "validate"
+        ]
+    );
+    let undo = tools.iter().find(|t| t.name == "undo").unwrap();
+    assert_eq!(undo.title.as_deref(), Some("Undo label edit"));
+    let idempotent = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.annotations.as_ref())
+            .and_then(|a| a.idempotent_hint)
+    };
+    for name in ["get_template", "save_template", "close_template"] {
+        assert_eq!(idempotent(name), Some(true), "{name}");
+    }
+    assert_eq!(idempotent("apply_commands"), None);
+
+    h.ok(
+        "apply_commands",
+        json!({"doc": "editor", "commands": [rect(0.0)]}),
+    )
+    .await;
+    for (name, args) in [
+        ("list_documents", json!({})),
+        ("list_fonts", json!({"search": "dejavu"})),
+        ("list_tape_products", json!({"search": "TZe-241"})),
+        ("validate", json!({"doc": "editor"})),
+    ] {
+        let r = h.call(name, args).await;
+        assert_ne!(r.is_error, Some(true), "{name}: {}", text(&r));
+        let parsed: Value = serde_json::from_str(&text(&r)).unwrap();
+        assert!(parsed.is_object(), "{name}");
+        assert_eq!(r.structured_content.as_ref(), Some(&parsed), "{name}");
+    }
+
+    // Content only, so clients that prefer structuredContent keep the image.
+    let preview = h
+        .call("render_preview", json!({"doc": "editor", "scale": 1}))
+        .await;
+    assert_ne!(preview.is_error, Some(true), "{}", text(&preview));
+    assert!(preview.structured_content.is_none());
+    assert!(preview.content[0].as_image().is_some());
+    let info: Value = serde_json::from_str(&text(&preview)).unwrap();
+    assert!(info["layout"].is_object());
+    assert_eq!(info["elements"], json!([]));
+    h.stop().await;
+}

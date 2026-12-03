@@ -1,9 +1,10 @@
 //! Resolved sizes of rendered elements, for editors and agents.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Sizes an element resolved to in one render.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ElementFacts {
     pub element_id: String,
     #[serde(flatten)]
@@ -12,7 +13,7 @@ pub struct ElementFacts {
 
 /// Facts per element type; serialized with a `type` tag like
 /// [`stripsmith_model::ElementKind`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FactsKind {
     Text(TextFacts),
@@ -21,14 +22,14 @@ pub enum FactsKind {
 }
 
 /// Font size a text element rendered at.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextFacts {
     /// Size in points: the fixed size, or the size `fit_frame` chose.
     pub size_pt: f64,
 }
 
 /// Layout of a QR code.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QrFacts {
     /// Modules per side of the symbol, without quiet zone.
     pub modules: usize,
@@ -41,7 +42,7 @@ pub struct QrFacts {
 }
 
 /// Layout of a 1D barcode.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BarcodeFacts {
     /// Modules including both quiet zones.
     pub modules: usize,

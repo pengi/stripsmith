@@ -42,7 +42,8 @@ pub struct TapeParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct PrintParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
     /// Data rows, one label each, `[{field: value}]`. Without rows, one
     /// label with field defaults.
@@ -55,7 +56,8 @@ pub struct PrintParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct AutoParams {
-    /// Document id.
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
     doc: String,
     /// Data rows, one label each. Without rows, one label with defaults.
     rows: Option<Vec<Row>>,
@@ -117,6 +119,7 @@ fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
 #[tool_router(router = print_router, vis = "pub(crate)")]
 impl StripsmithServer {
     #[tool(
+        title = "Read printer status",
         description = "Probes the printer and returns its state, reasons, the detected tape (width, media and colours from the printer's status block, with matching product codes), the tape confirmed with set_loaded_tape, and the session state. Contacts the printer.",
         annotations(
             read_only_hint = false,
@@ -153,10 +156,12 @@ impl StripsmithServer {
     }
 
     #[tool(
+        title = "Confirm loaded tape",
         description = "Confirms which tape is loaded (width, media, colours, or a catalogue `product`). Needed only when the printer serves no status block (printer_status `detected_tape` null); a detected tape takes precedence. Print jobs are refused when the loaded tape does not satisfy the template. Refuses a width that differs from the detected one.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
+            idempotent_hint = true,
             open_world_hint = true
         )
     )]
@@ -175,6 +180,7 @@ impl StripsmithServer {
     }
 
     #[tool(
+        title = "Start print session",
         description = "Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with finish_session. Returns the detected tape and warnings.",
         annotations(
             read_only_hint = false,
@@ -187,6 +193,7 @@ impl StripsmithServer {
     }
 
     #[tool(
+        title = "Print labels",
         description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. Refuses on error-severity issues or when the confirmed tape does not satisfy the template. Check render_preview and validate first.",
         annotations(
             read_only_hint = false,
@@ -203,6 +210,7 @@ impl StripsmithServer {
     }
 
     #[tool(
+        title = "Finish print session",
         description = "Ends the print session. Feeds and cuts the last chained label unless `defer` is true, which leaves it in the printer for the next job.",
         annotations(
             read_only_hint = false,
@@ -217,6 +225,7 @@ impl StripsmithServer {
     }
 
     #[tool(
+        title = "Print labels as single job",
         description = "PRINTS physical labels and uses tape: a single job without a session, ending with feed and cut. Use for one-off labels; refused while a session is active. Same checks as print_labels.",
         annotations(
             read_only_hint = false,

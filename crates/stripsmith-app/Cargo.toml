@@ -12,6 +12,7 @@ stripsmith-printer = { path = "../stripsmith-printer" }
 csv = "1.4.0"
 directories = "6.0.0"
 mdns-sd = "0.22.1"
+schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"

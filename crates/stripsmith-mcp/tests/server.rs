@@ -100,6 +100,13 @@ async fn design_preview_save_open_roundtrip() {
     let info: Value = serde_json::from_str(&text(&r)).unwrap();
     assert!(info["length_mm"].as_f64().unwrap() > 0.0);
     assert_eq!(info["width_px"], decoded.width());
+    assert!(r.structured_content.is_none());
+    assert_eq!(info["layout"]["dpi"], 180);
+    assert!(info["layout"]["printable_height_mm"].as_f64().unwrap() > 0.0);
+    let text_facts = &info["elements"][0];
+    assert_eq!(text_facts["element_id"], "text-1");
+    assert_eq!(text_facts["type"], "text");
+    assert!(text_facts["size_pt"].as_f64().unwrap() > 0.0);
 
     let path = dir.path().join("t.strip");
     let saved = h
@@ -114,13 +121,17 @@ async fn design_preview_save_open_roundtrip() {
     assert_ne!(doc2, doc);
     let a = h.ok("get_template", json!({"doc": doc})).await;
     let b = h.ok("get_template", json!({"doc": doc2})).await;
-    assert_eq!(a, b);
+    assert_eq!(a["template"], b["template"]);
+    assert_eq!(a["doc"], doc);
+    assert_eq!(a["revision"], 2);
+    assert_eq!(b["revision"], 0);
+    assert_eq!(a["layout"]["dpi"], 180);
+    assert!(a.get("selection").is_none());
 
     let listed = h.ok("list_templates", json!({"dir": dir.path()})).await;
     assert_eq!(listed[0]["kind"], "strip");
     assert_eq!(
-        h.ok("list_documents", json!({}))
-            .await
+        h.ok("list_documents", json!({})).await["documents"]
             .as_array()
             .unwrap()
             .len(),
@@ -128,8 +139,7 @@ async fn design_preview_save_open_roundtrip() {
     );
     h.ok("close_template", json!({"doc": doc2})).await;
     assert_eq!(
-        h.ok("list_documents", json!({}))
-            .await
+        h.ok("list_documents", json!({})).await["documents"]
             .as_array()
             .unwrap()
             .len(),
@@ -137,7 +147,9 @@ async fn design_preview_save_open_roundtrip() {
     );
 
     let valid = h.ok("validate", json!({"doc": doc})).await;
-    assert!(valid.is_array());
+    assert!(valid["issues"].is_array());
+    assert_eq!(valid["rows"][0]["row"], 1);
+    assert_eq!(valid["rows"][0]["elements"][0]["element_id"], "text-1");
     assert_eq!(h.ok("undo", json!({"doc": doc})).await["changed"], true);
     assert_eq!(h.ok("redo", json!({"doc": doc})).await["changed"], true);
     assert!(
@@ -151,7 +163,7 @@ async fn design_preview_save_open_roundtrip() {
             .is_object()
     );
     let fonts = h.ok("list_fonts", json!({"search": "dejavu"})).await;
-    assert!(!fonts.as_array().unwrap().is_empty());
+    assert!(!fonts["families"].as_array().unwrap().is_empty());
     let embed = h.ok("embed_fonts", json!({"doc": doc})).await;
     assert_eq!(embed["embedded"].as_array().unwrap().len(), 1);
 }

@@ -53,18 +53,18 @@ fn products_and_detected_tape() {
         let h = start(ServerOptions::default()).await;
         let all = h.ok("list_tape_products", json!({})).await;
         // Built-in list (116) plus one user entry.
-        assert_eq!(all.as_array().unwrap().len(), 117);
+        assert_eq!(all["products"].as_array().unwrap().len(), 117);
         let tubes = h
             .ok("list_tape_products", json!({"search": "heat-shrink"}))
             .await;
-        let codes: Vec<_> = tubes
+        let codes: Vec<_> = tubes["products"]
             .as_array()
             .unwrap()
             .iter()
             .map(|p| p["code"].as_str().unwrap())
             .collect();
         assert_eq!(codes.len(), 5);
-        let hse241 = tubes
+        let hse241 = tubes["products"]
             .as_array()
             .unwrap()
             .iter()
