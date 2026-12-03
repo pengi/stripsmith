@@ -104,7 +104,7 @@ pub fn new_template(name: impl Into<String>, tape_width_mm: f64) -> Template {
 
 /// Returns image asset paths that the template references but `assets`
 /// lacks, sorted and deduplicated. References with placeholders resolve only
-/// at render time and are skipped.
+/// at render time and are skipped; empty paths mean no image.
 pub fn missing_assets(template: &Template, assets: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
     let mut missing: Vec<String> = template
         .elements
@@ -113,7 +113,7 @@ pub fn missing_assets(template: &Template, assets: &BTreeMap<String, Vec<u8>>) -
             ElementKind::Image(i) => Some(i.asset.as_str()),
             _ => None,
         })
-        .filter(|a| !a.contains("{{") && !a.contains("{%"))
+        .filter(|a| !a.trim().is_empty() && !a.contains("{{") && !a.contains("{%"))
         .filter(|a| !assets.contains_key(a.strip_prefix("./").unwrap_or(a)))
         .map(str::to_owned)
         .collect();

@@ -631,3 +631,84 @@ fn heat_shrink_templates() {
     assert!((p.printable_height_for(&flat9).unwrap() - 50.0 * 25.4 / 180.0).abs() < 1e-9);
     assert!(p.catalogue_for_width(17.7).any(|c| *c == tube));
 }
+
+#[test]
+fn history_labels_move_between_stacks() {
+    let mut doc = Document::new(sample());
+    doc.execute_labelled(
+        Command::RenameTemplate { name: "A".into() },
+        Some("AI: rename".into()),
+    )
+    .unwrap();
+    doc.execute(Command::RenameTemplate { name: "B".into() })
+        .unwrap();
+    assert_eq!(doc.undo_label(), None);
+    assert!(doc.undo().unwrap());
+    assert_eq!(doc.undo_label(), Some("AI: rename"));
+    assert_eq!(doc.redo_label(), None);
+    assert!(doc.undo().unwrap());
+    assert_eq!(doc.undo_label(), None);
+    assert_eq!(doc.redo_label(), Some("AI: rename"));
+    assert!(doc.redo().unwrap());
+    assert_eq!(doc.undo_label(), Some("AI: rename"));
+    assert_eq!(doc.template.name, "A");
+}
+
+#[test]
+fn qr_size_properties() {
+    // Absent keys take the defaults, which are not written back.
+    let t = sample();
+    let ElementKind::Qr(qr) = &t.elements[1].kind else {
+        panic!("expected qr")
+    };
+    assert_eq!(qr.quiet_zone, QR_STANDARD_QUIET_ZONE);
+    assert_eq!(qr.module_dots, None);
+    let v = to_json(&t);
+    assert!(v["elements"][1]["kind"].get("quiet_zone").is_none());
+
+    let mut t = sample();
+    let cmd = Command::UpdateElement {
+        id: "qr-1".into(),
+        properties: props(json!({"quiet_zone": 2, "module_dots": 3})),
+    };
+    cmd.apply(&mut t).unwrap();
+    let v = to_json(&t);
+    assert_eq!(v["elements"][1]["kind"]["quiet_zone"], 2);
+    assert_eq!(v["elements"][1]["kind"]["module_dots"], 3);
+    assert!(validate(&t, &pt_p750w(), None).is_empty());
+
+    let cmd = Command::UpdateElement {
+        id: "qr-1".into(),
+        properties: props(json!({"quiet_zone": 5, "module_dots": 9})),
+    };
+    cmd.apply(&mut t).unwrap();
+    let issues = validate(&t, &pt_p750w(), None);
+    let messages: Vec<String> = issues.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        messages,
+        [
+            "[validation error]: Invalid quiet zone 5 in `qr-1`, expected 0 to 4 modules",
+            "[validation error]: Invalid module size 9 in `qr-1`, expected 1 to 8 dots",
+        ]
+    );
+    if let ElementKind::Qr(qr) = &mut t.elements[1].kind {
+        qr.quiet_zone = 0;
+        qr.module_dots = Some(0);
+    }
+    assert_eq!(
+        codes(&validate(&t, &pt_p750w(), None)),
+        [IssueCode::InvalidProperty]
+    );
+
+    let schema = serde_json::to_string(&template_schema()).unwrap();
+    assert!(schema.contains("quiet_zone") && schema.contains("module_dots"));
+}
+
+#[test]
+fn symbology_names_and_hints() {
+    assert_eq!(Symbology::Ean13.name(), "EAN-13");
+    assert_eq!(
+        Symbology::Ean13.format_hint(),
+        "12 digits (check digit added) or 13 with check digit"
+    );
+}

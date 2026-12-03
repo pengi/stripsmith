@@ -156,8 +156,8 @@ pub struct Editor {
     /// Workspace shared with the MCP endpoint; lock it with [`lock_ws`]
     /// for single operations only.
     pub workspace: SharedWorkspace,
-    /// The open document; the editor always has exactly one, pinned in the
-    /// workspace so other clients cannot close it.
+    /// The open document; the editor always has exactly one, registered as
+    /// the workspace's editor document so other clients cannot close it.
     pub doc: DocId,
     cache: DocCache,
     /// Selected element ids in selection order.
@@ -188,7 +188,7 @@ impl Editor {
     pub fn new(workspace: SharedWorkspace, doc: DocId) -> Self {
         let cache = {
             let mut ws = lock_ws(&workspace);
-            ws.set_pinned(&doc, true)
+            ws.set_editor(Some(doc.clone()))
                 .expect("editor document is open in the workspace");
             DocCache::read(&ws, &doc)
         };
@@ -339,13 +339,12 @@ impl Editor {
         let old = std::mem::replace(&mut self.doc, doc);
         {
             let mut ws = lock_ws(&self.workspace);
+            ws.set_editor(Some(self.doc.clone()))
+                .expect("editor document is open in the workspace");
             if old != self.doc {
                 // Discarding is intended: callers asked about unsaved changes.
-                let _ = ws.set_pinned(&old, false);
                 let _ = ws.close(&old);
             }
-            ws.set_pinned(&self.doc, true)
-                .expect("editor document is open in the workspace");
             self.cache = DocCache::read(&ws, &self.doc);
         }
         self.selection.clear();

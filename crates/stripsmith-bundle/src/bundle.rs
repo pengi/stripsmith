@@ -183,12 +183,13 @@ impl Bundle {
 
     /// Returns image asset paths that the template references but the bundle
     /// lacks, sorted and deduplicated. References containing placeholders are
-    /// skipped because they resolve only at render time.
+    /// skipped because they resolve only at render time; empty paths mean no
+    /// image.
     pub fn missing_assets(&self) -> Vec<String> {
         let mut missing: Vec<String> = self
             .referenced_assets()
             .into_iter()
-            .filter(|(_, dynamic)| !dynamic)
+            .filter(|(p, dynamic)| !dynamic && !p.trim().is_empty())
             .map(|(p, _)| p)
             .filter(|p| !self.assets.contains_key(p))
             .collect();

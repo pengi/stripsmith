@@ -29,7 +29,7 @@ pub mod tapes;
 pub mod target;
 pub mod workspace;
 
-pub use check::check_template;
+pub use check::{RowFacts, ValidateOutcome, check_template, check_template_rows};
 pub use config::{Config, PrinterEntry, add_printer, remove_printer, valid_name};
 pub use data::{Row, parse_sets, read_rows, rows_to_csv, select_rows, write_csv};
 pub use discover::{DiscoveredPrinter, discover};
@@ -45,9 +45,11 @@ pub use printing::{
     loaded_tape, print, start, state_name, status, tape_check, tape_set, tape_show,
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
+pub use stripsmith_render::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
 pub use tapes::{list_tapes, parse_tapes, tape_products, tapes_path};
 pub use target::Target;
 pub use workspace::{
-    ApplyOutcome, DocId, DocumentInfo, EmbedOutcome, MAX_PREVIEW_SCALE, OpenDocument,
-    PreviewOutcome, PreviewRequest, PrintSnapshot, Workspace, WorkspaceOptions,
+    ApplyOptions, ApplyOutcome, DocId, DocumentInfo, EDITOR_ALIAS, EmbedOutcome, LayoutFacts,
+    MAX_PREVIEW_SCALE, OpenDocument, PreviewOutcome, PreviewRequest, PrintSnapshot, Workspace,
+    WorkspaceOptions,
 };

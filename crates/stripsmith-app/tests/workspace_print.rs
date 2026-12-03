@@ -59,15 +59,26 @@ fn print_open_document_to_file_printer() {
     let id = ws.new_document(12.0, "unsaved");
     ws.apply(
         &id,
-        vec![Command::AddElement {
-            kind: ElementKind::Rect(RectProps::default()),
-            frame: Frame::new(0.0, 0.0, 10.0, 5.0),
-            name: None,
-            id: None,
-            index: None,
-        }],
+        vec![
+            Command::AddElement {
+                kind: ElementKind::Rect(RectProps::default()),
+                frame: Frame::new(0.0, 0.0, 10.0, 5.0),
+                name: None,
+                id: None,
+                index: None,
+            },
+            // An image without asset path is no image and refuses nothing.
+            Command::AddElement {
+                kind: ElementKind::Image(Default::default()),
+                frame: Frame::new(12.0, 0.0, 5.0, 5.0),
+                name: None,
+                id: None,
+                index: None,
+            },
+        ],
     )
     .unwrap();
+    assert!(ws.document(&id).unwrap().missing_assets().is_empty());
 
     // Printing needs a session unless `auto` is set.
     let err = ws

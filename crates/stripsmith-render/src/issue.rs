@@ -40,7 +40,8 @@ pub enum RenderIssueCode {
     InvalidBarcodeData,
     /// Barcode or QR code needs more dots than the frame has.
     BarcodeTooSmall,
-    /// QR code modules are one dot wide; such codes scan poorly.
+    /// QR code modules or barcode bars are one dot wide; such codes scan
+    /// poorly.
     BarcodeLowResolution,
     /// Image asset is not in the resources.
     MissingAsset,

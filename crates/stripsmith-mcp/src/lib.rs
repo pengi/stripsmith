@@ -39,6 +39,9 @@ pub struct ServerOptions {
     /// Confines the file paths of open, save, list and asset tools to this
     /// directory.
     pub root: Option<PathBuf>,
+    /// A host editor window shows the workspace's editor document
+    /// ([`Workspace::editor`]).
+    pub host_editor: bool,
 }
 
 const INSTRUCTIONS: &str = "\

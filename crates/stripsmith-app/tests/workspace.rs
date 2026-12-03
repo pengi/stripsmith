@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, json};
-use stripsmith_app::{AppError, DocId, PreviewRequest, Workspace, WorkspaceOptions};
+use stripsmith_app::{AppError, ApplyOptions, DocId, PreviewRequest, Workspace, WorkspaceOptions};
 use stripsmith_model::{
-    Color, Command, ElementKind, FontRef, Frame, RectProps, TapeSpec, TextProps,
+    Color, Command, ElementKind, FontRef, Frame, LabelLength, Margins, RectProps, TapeSpec,
+    TextProps,
 };
 use tempfile::TempDir;
 
@@ -242,7 +243,7 @@ fn validate_reports_tape_mismatch_and_rows() {
     ws.apply(&id, vec![text("{{ name }}", "DejaVu Sans")])
         .unwrap();
     let loaded = TapeSpec::laminated(9.0, Color::White, Color::Black);
-    let issues = ws.validate(&id, &[], Some(&loaded)).unwrap();
+    let issues = ws.validate(&id, &[], Some(&loaded)).unwrap().issues;
     let mismatch = issues
         .iter()
         .find(|i| i.code == "tape_mismatch")
@@ -254,11 +255,14 @@ fn validate_reports_tape_mismatch_and_rows() {
         .iter()
         .map(|n| json!({ "name": n }).as_object().unwrap().clone())
         .collect();
-    let issues = ws.validate(&id, &rows, None).unwrap();
+    let out = ws.validate(&id, &rows, None).unwrap();
     assert!(
-        issues.iter().all(|i| i.code != "tape_mismatch"),
-        "{issues:?}"
+        out.issues.iter().all(|i| i.code != "tape_mismatch"),
+        "{:?}",
+        out.issues
     );
+
+    // An image without asset path draws nothing and reports nothing.
 
     ws.apply(
         &id,
@@ -271,6 +275,14 @@ fn validate_reports_tape_mismatch_and_rows() {
         }],
     )
     .unwrap();
+    let out = ws.validate(&id, &[], None).unwrap();
+    assert!(
+        out.issues
+            .iter()
+            .all(|i| i.element_id.as_deref() != Some("image-1") && i.code != "missing_asset"),
+        "{:?}",
+        out.issues
+    );
     ws.apply(
         &id,
         vec![Command::UpdateElement {
@@ -282,7 +294,7 @@ fn validate_reports_tape_mismatch_and_rows() {
         }],
     )
     .unwrap();
-    let issues = ws.validate(&id, &[], None).unwrap();
+    let issues = ws.validate(&id, &[], None).unwrap().issues;
     assert!(issues.iter().any(|i| i.code == "missing_asset"));
     ws.add_asset(&id, "assets/logo.png", Vec::new()).unwrap();
     assert!(ws.add_asset(&id, "../logo.png", Vec::new()).is_err());
@@ -342,22 +354,221 @@ fn save_keeps_directory_bundle_named_strip() {
 }
 
 #[test]
-fn pinned_document_cannot_close() {
+fn editor_document_cannot_close() {
     let mut ws = workspace();
     let id = ws.new_document(12.0, "gui");
-    ws.set_pinned(&id, true).unwrap();
+    ws.set_editor(Some(id.clone())).unwrap();
+    assert_eq!(ws.editor(), Some(&id));
     assert!(ws.list()[0].pinned);
     let err = ws.close(&id).unwrap_err();
     assert_eq!(
         err.to_string(),
         format!("[workspace error]: Cannot close `{id}`: open in the editor window")
     );
-    ws.set_pinned(&id, false).unwrap();
+    assert!(ws.close(&DocId::from("editor")).is_err());
+    ws.set_editor(None).unwrap();
     assert!(!ws.list()[0].pinned);
     let r0 = ws.revision(&id).unwrap();
     ws.apply(&id, vec![rect()]).unwrap();
     assert!(ws.revision(&id).unwrap() > r0);
     ws.close(&id).unwrap();
+    assert!(ws.set_editor(Some(id)).is_err());
+}
+
+#[test]
+fn editor_alias_selection_and_unknown_ids() {
+    let mut ws = workspace();
+    let alias = DocId::from("editor");
+    assert_eq!(
+        ws.template(&alias).unwrap_err().to_string(),
+        "[workspace error]: No editor window"
+    );
+    let a = ws.new_document(12.0, "a");
+    let b = ws.new_document(12.0, "b");
+    ws.set_editor(Some(b.clone())).unwrap();
+    assert_eq!(ws.resolve(&alias).unwrap(), b);
+    ws.apply(&alias, vec![rect()]).unwrap();
+    assert_eq!(ws.template(&b).unwrap().elements.len(), 1);
+    assert!(ws.template(&a).unwrap().elements.is_empty());
+    assert_eq!(
+        ws.undo(&DocId::from("doc-9")).unwrap_err().to_string(),
+        "[workspace error]: Unknown document `doc-9`, editor shows `doc-2`"
+    );
+
+    ws.set_editor_selection(vec!["rect-1".into()]);
+    let list = ws.list();
+    assert_eq!(list[0].selection, None);
+    assert_eq!(
+        list[1].selection.as_deref(),
+        Some(&["rect-1".to_owned()][..])
+    );
+    let json = serde_json::to_value(&list).unwrap();
+    assert!(json[0].get("selection").is_none());
+    assert!(json[0].get("pinned").is_none());
+    assert_eq!(json[1]["selection"], json!(["rect-1"]));
+    assert_eq!(json[1]["pinned"], true);
+    // A new editor document starts without selection.
+    ws.set_editor(Some(a.clone())).unwrap();
+    assert!(ws.editor_selection().is_empty());
+}
+
+#[test]
+fn show_in_editor_switches_clean_documents_only() {
+    let mut ws = workspace();
+    let a = ws.new_document(12.0, "a");
+    let b = ws.new_document(12.0, "b");
+    assert_eq!(
+        ws.show_in_editor(&b).unwrap_err().to_string(),
+        "[workspace error]: No editor window"
+    );
+    ws.set_editor(Some(a.clone())).unwrap();
+    ws.set_editor_selection(vec!["x".into()]);
+    // Already shown: nothing changes.
+    ws.show_in_editor(&DocId::from("editor")).unwrap();
+    ws.show_in_editor(&a).unwrap();
+    assert_eq!(ws.editor_selection(), ["x"]);
+    assert!(ws.show_in_editor(&DocId::from("doc-9")).is_err());
+
+    ws.apply(&a, vec![rect()]).unwrap();
+    assert_eq!(
+        ws.show_in_editor(&b).unwrap_err().to_string(),
+        "[workspace error]: Editor document has unsaved changes: ask the user to save or discard them"
+    );
+    assert_eq!(ws.editor(), Some(&a));
+    ws.undo(&a).unwrap();
+    ws.show_in_editor(&b).unwrap();
+    assert_eq!(ws.editor(), Some(&b));
+    assert!(ws.editor_selection().is_empty());
+    // The previous editor document closed.
+    let ids: Vec<DocId> = ws.list().into_iter().map(|d| d.id).collect();
+    assert_eq!(ids, [b]);
+}
+
+#[test]
+fn labelled_apply_and_revision_conflict() {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, "t");
+    let labelled = |label: &str, expected| ApplyOptions {
+        label: Some(label.to_owned()),
+        expected_revision: expected,
+    };
+    ws.apply_with(&id, vec![rect()], labelled("AI: add box", Some(0)))
+        .unwrap();
+    let info = &ws.list()[0];
+    assert_eq!(info.undo_label.as_deref(), Some("AI: add box"));
+    assert_eq!(info.redo_label, None);
+    ws.undo(&id).unwrap();
+    let info = &ws.list()[0];
+    assert_eq!(info.undo_label, None);
+    assert_eq!(info.redo_label.as_deref(), Some("AI: add box"));
+    let json = serde_json::to_value(info).unwrap();
+    assert!(json.get("undo_label").is_none());
+    assert_eq!(json["redo_label"], "AI: add box");
+    ws.redo(&id).unwrap();
+
+    let revision = ws.revision(&id).unwrap();
+    assert_eq!(revision, 3);
+    let err = ws
+        .apply_with(&id, vec![rect()], labelled("AI: stale", Some(1)))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AppError::Conflict {
+            expected: 1,
+            actual: 3
+        }
+    ));
+    assert_eq!(
+        err.to_string(),
+        "[conflict error]: Expected revision 1, document at revision 3"
+    );
+    assert_eq!(ws.revision(&id).unwrap(), revision);
+    assert_eq!(ws.template(&id).unwrap().elements.len(), 1);
+    ws.apply_with(&id, vec![rect()], labelled("AI: second", Some(3)))
+        .unwrap();
+    assert_eq!(ws.list()[0].undo_label.as_deref(), Some("AI: second"));
+    // Plain apply leaves the step unlabelled.
+    ws.apply(&id, vec![rect()]).unwrap();
+    assert_eq!(ws.list()[0].undo_label, None);
+}
+
+#[test]
+fn validate_reports_facts_per_row() {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, "t");
+    ws.apply(
+        &id,
+        vec![
+            Command::AddField {
+                field: stripsmith_model::Field {
+                    default: Some("Ada".into()),
+                    ..stripsmith_model::Field::new("name")
+                },
+                index: None,
+            },
+            text("{{ name }}", "DejaVu Sans"),
+        ],
+    )
+    .unwrap();
+    let rows: Vec<_> = ["Ada", "Grace Brewster Murray Hopper"]
+        .iter()
+        .map(|n| json!({ "name": n }).as_object().unwrap().clone())
+        .collect();
+    let out = ws.validate(&id, &rows, None).unwrap();
+    assert!(out.issues.is_empty(), "{:?}", out.issues);
+    assert_eq!(out.rows.iter().map(|r| r.row).collect::<Vec<_>>(), [1, 2]);
+    // Fit-to-frame text resolves per row: the longer name gets the
+    // smaller size.
+    let sizes: Vec<f64> = out
+        .rows
+        .iter()
+        .map(|r| match &r.elements[0].kind {
+            stripsmith_render::FactsKind::Text(t) => t.size_pt,
+            other => panic!("expected text facts, got {other:?}"),
+        })
+        .collect();
+    assert!(sizes[0] > sizes[1], "{sizes:?}");
+    let json = serde_json::to_value(&out).unwrap();
+    assert_eq!(json["rows"][1]["row"], 2);
+    assert_eq!(json["rows"][1]["elements"][0]["type"], "text");
+    assert_eq!(json["rows"][1]["elements"][0]["element_id"], "text-1");
+}
+
+#[test]
+fn layout_and_preview_facts() {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, "t");
+    let layout = ws.layout(&id).unwrap();
+    assert_eq!(layout.printable_dots, 70);
+    assert_eq!(layout.dpi, 180);
+    assert_eq!(layout.printable_height_mm, 9.9);
+    assert_eq!(layout.content_length_mm, None);
+    let json = serde_json::to_value(layout).unwrap();
+    assert!(json.get("content_length_mm").is_none());
+
+    ws.apply(
+        &id,
+        vec![
+            Command::SetLength {
+                length: LabelLength::Fixed { mm: 30.0 },
+            },
+            Command::SetMargins {
+                margins: Margins {
+                    leading_mm: 2.0,
+                    trailing_mm: 3.0,
+                },
+            },
+            text("Hi", "DejaVu Sans"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ws.layout(&id).unwrap().content_length_mm, Some(25.0));
+    let preview = ws
+        .render_preview(&id, &Map::new(), PreviewRequest::default())
+        .unwrap();
+    assert_eq!(preview.layout, ws.layout(&id).unwrap());
+    assert_eq!(preview.facts.len(), 1);
+    assert_eq!(preview.facts[0].element_id, "text-1");
 }
 
 #[test]

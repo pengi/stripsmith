@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::placeholders;
-use crate::element::{Element, ElementKind, FontSize};
+use crate::element::{Element, ElementKind, FontSize, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE};
 use crate::profile::DeviceProfile;
 use crate::tape::{TapeFamily, TapeSpec};
 use crate::template::{LabelLength, Template, is_valid_field_name};
@@ -380,7 +380,25 @@ fn check_properties(c: &mut Collector, e: &Element) {
                 bad("stroke width", l.stroke_mm, "positive");
             }
         }
-        ElementKind::Barcode(_) | ElementKind::Qr(_) | ElementKind::Image(_) => {}
+        ElementKind::Qr(q) => {
+            if q.quiet_zone > QR_MAX_QUIET_ZONE {
+                bad(
+                    "quiet zone",
+                    f64::from(q.quiet_zone),
+                    &format!("0 to {QR_MAX_QUIET_ZONE} modules"),
+                );
+            }
+            if let Some(dots) = q.module_dots
+                && !(1..=QR_MAX_MODULE_DOTS).contains(&dots)
+            {
+                bad(
+                    "module size",
+                    f64::from(dots),
+                    &format!("1 to {QR_MAX_MODULE_DOTS} dots"),
+                );
+            }
+        }
+        ElementKind::Barcode(_) | ElementKind::Image(_) => {}
     }
 }
 

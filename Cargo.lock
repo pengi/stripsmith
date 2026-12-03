@@ -4611,6 +4611,7 @@ dependencies = [
  "image",
  "resvg",
  "rxing",
+ "serde",
  "serde_json",
  "stripsmith-model",
  "thiserror 2.0.21",

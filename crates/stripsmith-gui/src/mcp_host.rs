@@ -120,6 +120,7 @@ impl McpHost {
             allow_print: run.allow_print,
             printer: run.printer.clone(),
             root: None,
+            host_editor: true,
         };
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, run.port));
         self.thread = Some(

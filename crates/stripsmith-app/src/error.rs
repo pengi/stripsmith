@@ -32,6 +32,9 @@ pub enum AppError {
     /// Unknown document ids and invalid workspace requests.
     #[error("[workspace error]: {0}")]
     Workspace(String),
+    /// The document changed since the client read it; nothing applied.
+    #[error("[conflict error]: Expected revision {expected}, document at revision {actual}")]
+    Conflict { expected: u64, actual: u64 },
     #[error(transparent)]
     Printer(#[from] stripsmith_printer::Error),
     #[error(transparent)]

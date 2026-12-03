@@ -23,11 +23,11 @@ pub use binding::{
 };
 pub use bitmap::Bitmap;
 pub use command::{Command, ZPosition, convert_to_tape};
-pub use document::Document;
+pub use document::{Document, HistoryEntry};
 pub use element::{
     AlignH, AlignV, BarcodeProps, Dither, Element, ElementKind, FontRef, FontSize, Frame, ImageFit,
-    ImageProps, LineDirection, LineProps, QrEcc, QrProps, RectProps, Rotation, Symbology,
-    TextProps,
+    ImageProps, LineDirection, LineProps, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE,
+    QR_STANDARD_QUIET_ZONE, QrEcc, QrProps, RectProps, Rotation, Symbology, TextProps,
 };
 pub use error::ModelError;
 pub use product::{

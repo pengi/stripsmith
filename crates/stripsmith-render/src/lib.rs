@@ -10,6 +10,7 @@
 //! `dpi_x != dpi_y` print rotated content distorted by that ratio.
 
 mod barcode;
+mod facts;
 mod fonts;
 mod issue;
 mod picture;
@@ -25,12 +26,14 @@ use stripsmith_model::{
     bind,
 };
 
+pub use facts::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
 pub use fonts::{Embedding, FaceInfo, FontFamilyInfo, FontFile, FontSource};
 pub use issue::{RenderError, RenderIssue, RenderIssueCode};
 pub use preview::{PreviewOptions, color_rgb, encode_png, preview};
 pub use resources::{MemoryResources, Resources};
 pub use text::FontSample;
 
+use facts::round2;
 use raster::{Coverage, DotFrame, to_bitmap};
 use text::{BoxPx, SizeRule, TextSpec, draw_sample, draw_text};
 
@@ -76,6 +79,8 @@ pub struct RenderedLabel {
     pub length_dots: usize,
     pub geometry: LabelGeometry,
     pub issues: Vec<RenderIssue>,
+    /// Resolved sizes of text, barcode and QR elements, in z-order.
+    pub facts: Vec<ElementFacts>,
 }
 
 impl RenderedLabel {
@@ -184,15 +189,23 @@ impl Renderer {
             dots_per_mm: f64::from(profile.dpi_y) / 25.4,
             px_per_pt: f64::from(profile.dpi_y) / 72.0,
         };
-        for element in &t.elements {
+        let mut facts = Vec::new();
+        // Binding keeps the element order, so the source element of each
+        // bound one sits at the same index.
+        for (element, source) in t.elements.iter().zip(&template.elements) {
+            let mut out = Drawn {
+                issues: &mut issues,
+                facts: &mut facts,
+            };
             self.draw_element(
                 element,
+                source,
                 t.margins.leading_mm,
                 profile,
                 &scale,
                 resources,
                 &mut canvas,
-                &mut issues,
+                &mut out,
             );
         }
         Ok(RenderedLabel {
@@ -209,20 +222,24 @@ impl Renderer {
                 trailing_mm: t.margins.trailing_mm,
             },
             issues,
+            facts,
         })
     }
 
+    /// Draws one bound element; `source` is the element before binding.
     #[allow(clippy::too_many_arguments)]
     fn draw_element(
         &mut self,
         element: &Element,
+        source: &Element,
         leading_mm: f64,
         profile: &DeviceProfile,
         scale: &Scale,
         resources: &dyn Resources,
         canvas: &mut Coverage,
-        issues: &mut Vec<RenderIssue>,
+        out: &mut Drawn<'_>,
     ) {
+        let issues = &mut *out.issues;
         let f = &element.frame;
         let id = element.id.as_str();
         let edges = [
@@ -258,6 +275,12 @@ impl Renderer {
         let push = |issues: &mut Vec<RenderIssue>, (code, msg): (RenderIssueCode, String)| {
             issues.push(RenderIssue::new(code, Some(id), msg));
         };
+        let mut fact = |kind: FactsKind| {
+            out.facts.push(ElementFacts {
+                element_id: id.to_owned(),
+                kind,
+            });
+        };
         match &element.kind {
             ElementKind::Text(p) => {
                 let spec = TextSpec {
@@ -282,6 +305,12 @@ impl Renderer {
                 let out = draw_text(&mut self.fonts, &mut cov, area, &spec);
                 for note in out.notes {
                     push(issues, note);
+                }
+                // Zero when no font resolved; the issue says why.
+                if out.size_pt > 0.0 {
+                    fact(FactsKind::Text(TextFacts {
+                        size_pt: round2(out.size_pt),
+                    }));
                 }
                 let (ow, oh) = out.overflow_px;
                 let mm = |px: f32| f64::from(px) / scale.dots_per_mm;
@@ -315,26 +344,39 @@ impl Renderer {
                     scale.dots_per_mm,
                     id,
                 ) {
-                    Ok(notes) => notes.into_iter().for_each(|n| push(issues, n)),
-                    Err(note) => {
+                    Ok((notes, facts)) => {
+                        notes.into_iter().for_each(|n| push(issues, n));
+                        fact(FactsKind::Barcode(facts));
+                    }
+                    Err((note, facts)) => {
                         push(issues, note);
+                        facts.into_iter().for_each(|f| fact(FactsKind::Barcode(f)));
                         shapes::draw_cross(&mut cov);
                     }
                 }
             }
             ElementKind::Qr(p) => match barcode::draw_qr(&mut cov, p, scale.dots_per_mm, id) {
-                Ok(note) => note.into_iter().for_each(|n| push(issues, n)),
-                Err(note) => {
+                Ok((note, facts)) => {
+                    note.into_iter().for_each(|n| push(issues, n));
+                    fact(FactsKind::Qr(facts));
+                }
+                Err((note, facts)) => {
                     push(issues, note);
+                    facts.into_iter().for_each(|f| fact(FactsKind::Qr(f)));
                     shapes::draw_cross(&mut cov);
                 }
             },
             ElementKind::Image(p) => {
+                // An empty path, typically an optional field left blank,
+                // means no image, as empty content means no text.
+                if p.asset.trim().is_empty() {
+                    return;
+                }
                 let result = match resources.asset(&p.asset) {
                     Some(data) => picture::draw_image(&mut cov, p, data, id),
                     None => Err((
                         RenderIssueCode::MissingAsset,
-                        format!("Missing asset `{}` for `{id}`", p.asset),
+                        missing_asset_message(&p.asset, &source.kind, id),
                     )),
                 };
                 if let Err(note) = result {
@@ -346,6 +388,26 @@ impl Renderer {
             ElementKind::Line(p) => shapes::draw_line(&mut cov, p, scale.dots_per_mm),
         }
         frame.composite(&cov, canvas);
+    }
+}
+
+/// Issues and facts collected while drawing elements.
+struct Drawn<'a> {
+    issues: &'a mut Vec<RenderIssue>,
+    facts: &'a mut Vec<ElementFacts>,
+}
+
+/// Names the resolved path and, when a placeholder produced it, the
+/// expression it came from.
+fn missing_asset_message(resolved: &str, source: &ElementKind, id: &str) -> String {
+    match source {
+        ElementKind::Image(src) if src.asset != resolved => {
+            format!(
+                "Missing asset `{resolved}` (from `{}`) for `{id}`",
+                src.asset
+            )
+        }
+        _ => format!("Missing asset `{resolved}` for `{id}`"),
     }
 }
 
@@ -487,6 +549,111 @@ mod tests {
         assert_eq!(
             out.issues[0].to_string(),
             "[render error]: Missing asset `assets/logo.png` for `image-1`"
+        );
+    }
+
+    #[test]
+    fn empty_image_path_draws_nothing() {
+        let mut r = renderer();
+        let kind = ElementKind::Image(ImageProps {
+            asset: "{{ icon }}".into(),
+            ..ImageProps::default()
+        });
+        let mut t = template(vec![el("icon", Frame::new(0.0, 0.0, 9.0, 9.0), kind)]);
+        let mut field = stripsmith_model::Field::new("icon");
+        field.required = false;
+        t.fields.push(field);
+        let res = MemoryResources::default();
+        let out = r.render(&t, &Map::new(), &pt_p750w(), &res).unwrap();
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
+        assert!((0..out.bitmap.length()).all(|x| (0..128).all(|y| !out.bitmap.get(x, y))));
+
+        let data = serde_json::json!({"icon": "assets/x.svg"});
+        let out = r
+            .render(&t, data.as_object().unwrap(), &pt_p750w(), &res)
+            .unwrap();
+        assert_eq!(
+            out.issues[0].to_string(),
+            "[render error]: Missing asset `assets/x.svg` (from `{{ icon }}`) for `icon`"
+        );
+    }
+
+    #[test]
+    fn element_facts() {
+        let mut r = renderer();
+        let res = test_util::fixture_resources();
+        let text = |size| {
+            ElementKind::Text(stripsmith_model::TextProps {
+                content: "Hi".into(),
+                size,
+                ..Default::default()
+            })
+        };
+        let ean = ElementKind::Barcode(BarcodeProps {
+            symbology: Symbology::Ean13,
+            data: "590123412345".into(),
+            show_text: false,
+        });
+        let qr = ElementKind::Qr(stripsmith_model::QrProps {
+            data: "x".into(),
+            ..Default::default()
+        });
+        let t = template(vec![
+            el(
+                "fixed",
+                Frame::new(0.0, 0.0, 20.0, 8.0),
+                text(FontSize::Points { pt: 10.0 }),
+            ),
+            el(
+                "fit",
+                Frame::new(0.0, 0.0, 20.0, 8.0),
+                text(FontSize::FitFrame { max_pt: 72.0 }),
+            ),
+            el("b", Frame::new(0.0, 0.0, 20.0, 8.0), ean),
+            el("q", Frame::new(0.0, 0.0, 8.0, 8.0), qr),
+        ]);
+        let out = r.render(&t, &Map::new(), &pt_p750w(), &res).unwrap();
+        let ids: Vec<&str> = out.facts.iter().map(|f| f.element_id.as_str()).collect();
+        assert_eq!(ids, ["fixed", "fit", "b", "q"]);
+        assert_eq!(
+            out.facts[0].kind,
+            FactsKind::Text(TextFacts { size_pt: 10.0 })
+        );
+        let FactsKind::Text(fit) = &out.facts[1].kind else {
+            panic!("expected text facts")
+        };
+        assert!(fit.size_pt > 10.0 && fit.size_pt < 72.0, "{fit:?}");
+        // EAN-13 with quiet zones: 113 modules; 20 mm = 141 dots.
+        assert_eq!(
+            out.facts[2].kind,
+            FactsKind::Barcode(BarcodeFacts {
+                modules: 113,
+                bar_dots: 1,
+                width_mm: 15.95,
+                min_frame_mm: 15.95,
+            })
+        );
+        let warning = out
+            .issues
+            .iter()
+            .find(|i| i.element_id.as_deref() == Some("b"))
+            .unwrap();
+        assert_eq!(warning.code, RenderIssueCode::BarcodeLowResolution);
+        assert_eq!(
+            warning.to_string(),
+            "[render warning]: EAN-13 `b` has 1-dot bars: enlarge frame to 31.9 mm for 2-dot bars"
+        );
+        let FactsKind::Qr(q) = &out.facts[3].kind else {
+            panic!("expected qr facts")
+        };
+        assert_eq!((q.modules, q.quiet_zone, q.module_dots), (21, 4, 1));
+        let json = serde_json::to_value(&out.facts[3]).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "element_id": "q", "type": "qr", "modules": 21, "quiet_zone": 4,
+                "module_dots": 1, "size_mm": 4.09
+            })
         );
     }
 

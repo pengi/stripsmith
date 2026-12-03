@@ -245,12 +245,75 @@ pub enum Symbology {
     Itf,
 }
 
+impl Symbology {
+    /// Returns the display name, e.g. `EAN-13`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Symbology::Code128 => "Code 128",
+            Symbology::Code39 => "Code 39",
+            Symbology::Code93 => "Code 93",
+            Symbology::Codabar => "Codabar",
+            Symbology::Ean13 => "EAN-13",
+            Symbology::Ean8 => "EAN-8",
+            Symbology::UpcA => "UPC-A",
+            Symbology::UpcE => "UPC-E",
+            Symbology::Itf => "ITF",
+        }
+    }
+
+    /// Returns what data the symbology encodes, for editors. The renderer's
+    /// encoder accepts exactly this.
+    pub fn format_hint(self) -> &'static str {
+        match self {
+            Symbology::Code128 => "ASCII text",
+            Symbology::Code39 | Symbology::Code93 => {
+                "ASCII text, up to 80 characters; lower case and most symbols count twice"
+            }
+            Symbology::Codabar => {
+                "digits and - $ : / . +, optionally between start and stop letters A to D"
+            }
+            Symbology::Ean13 => "12 digits (check digit added) or 13 with check digit",
+            Symbology::Ean8 => "7 digits (check digit added) or 8 with check digit",
+            Symbology::UpcA => "11 digits (check digit added) or 12 with check digit",
+            Symbology::UpcE => {
+                "7 digits starting with 0 or 1 (check digit added) or 8 with check digit"
+            }
+            Symbology::Itf => "even number of digits, up to 80",
+        }
+    }
+}
+
 /// QR code. `data` is a template.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct QrProps {
     pub data: String,
     pub ecc: QrEcc,
+    /// Blank modules kept on each side inside the frame, 0 to 4. ISO/IEC
+    /// 18004 asks for 4; with less, keep the frame's surroundings clear.
+    #[serde(skip_serializing_if = "is_default_quiet_zone")]
+    #[schemars(range(min = 0, max = 4))]
+    pub quiet_zone: u8,
+    /// Printer dots per module, 1 to 8: the code keeps its size whatever
+    /// the frame and is centred in it. Absent or `null`: the largest whole
+    /// number of dots at which the code fits the frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 8))]
+    pub module_dots: Option<u8>,
+}
+
+/// Quiet zone of ISO/IEC 18004 in modules, the default of
+/// [`QrProps::quiet_zone`].
+pub const QR_STANDARD_QUIET_ZONE: u8 = 4;
+
+/// Largest [`QrProps::quiet_zone`].
+pub const QR_MAX_QUIET_ZONE: u8 = 4;
+
+/// Largest [`QrProps::module_dots`].
+pub const QR_MAX_MODULE_DOTS: u8 = 8;
+
+fn is_default_quiet_zone(v: &u8) -> bool {
+    *v == QR_STANDARD_QUIET_ZONE
 }
 
 impl Default for QrProps {
@@ -258,6 +321,8 @@ impl Default for QrProps {
         Self {
             data: String::new(),
             ecc: QrEcc::Medium,
+            quiet_zone: QR_STANDARD_QUIET_ZONE,
+            module_dots: None,
         }
     }
 }

@@ -20,7 +20,7 @@ async fn http_endpoint_shares_workspace() {
     })
     .unwrap();
     let doc = ws.new_document(12.0, "host");
-    ws.set_pinned(&doc, true).unwrap();
+    ws.set_editor(Some(doc.clone())).unwrap();
     let ws = Arc::new(Mutex::new(ws));
 
     let endpoint = serve_http(

@@ -446,7 +446,8 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
             let rows = p.data.unwrap_or_default();
             Ok(self
                 .lock()
-                .validate(&Self::doc_id(&p.doc), &rows, p.tape.as_ref())?)
+                .validate(&Self::doc_id(&p.doc), &rows, p.tape.as_ref())?
+                .issues)
         })())
     }
 }

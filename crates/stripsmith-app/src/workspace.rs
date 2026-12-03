@@ -2,7 +2,9 @@
 //!
 //! A [`Workspace`] holds documents by [`DocId`], one shared [`Renderer`]
 //! and the extra font files of the front end. Every operation addresses a
-//! document by id, so the MCP server and the GUI drive the same API.
+//! document by id, so the MCP server and the GUI drive the same API. A host
+//! editor window (the GUI) registers the document it shows as the editor
+//! document; the id [`EDITOR_ALIAS`] names it in every operation.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -17,11 +19,11 @@ use stripsmith_model::{
     validate,
 };
 use stripsmith_render::{
-    FontFamilyInfo, FontSample, MemoryResources, PreviewOptions, RenderedLabel, Renderer,
-    RendererOptions, Resources, encode_png,
+    ElementFacts, FontFamilyInfo, FontSample, MemoryResources, PreviewOptions, RenderedLabel,
+    Renderer, RendererOptions, Resources, encode_png,
 };
 
-use crate::check::check_template;
+use crate::check::{ValidateOutcome, check_template_rows};
 use crate::data::Row;
 use crate::error::{AppError, Result};
 use crate::issue::Issue;
@@ -31,6 +33,9 @@ use crate::state::write_atomic;
 
 /// Largest preview scale; bounds the PNG size a client can request.
 pub const MAX_PREVIEW_SCALE: f32 = 32.0;
+
+/// Document id that names the editor document; see [`Workspace::editor`].
+pub const EDITOR_ALIAS: &str = "editor";
 
 /// Identifier of an open document, e.g. `doc-1`. Ids are not reused within
 /// a workspace.
@@ -78,8 +83,6 @@ pub struct OpenDocument {
     /// Assets or fonts changed since the last save. These changes are not
     /// part of the undo history.
     resources_dirty: bool,
-    /// Open in a host editor; [`Workspace::close`] refuses it.
-    pinned: bool,
 }
 
 impl OpenDocument {
@@ -90,7 +93,6 @@ impl OpenDocument {
             path: None,
             extra: BTreeMap::new(),
             resources_dirty: false,
-            pinned: false,
         }
     }
 
@@ -121,11 +123,46 @@ pub struct DocumentInfo {
     pub revision: u64,
     pub can_undo: bool,
     pub can_redo: bool,
+    /// Label of the step undo reverts next, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_label: Option<String>,
+    /// Label of the step redo restores next, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redo_label: Option<String>,
     pub tape_width_mm: f64,
-    /// Open in a host editor (the GUI); the user sees changes live, and
-    /// the document cannot be closed.
+    /// The editor document, shown in the host editor window (the GUI); the
+    /// user sees changes live, and the document cannot be closed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// Element ids the user selected in the editor window, in selection
+    /// order; only for the editor document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Vec<String>>,
+}
+
+/// Options of [`Workspace::apply_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyOptions {
+    /// Label of the undo step, shown in undo and redo menus.
+    pub label: Option<String>,
+    /// Refuses the change unless the document is at this revision, so a
+    /// client does not overwrite edits it has not seen.
+    pub expected_revision: Option<u64>,
+}
+
+/// Printable area of a document's tape.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LayoutFacts {
+    /// Height of the printable area across the tape, in mm.
+    pub printable_height_mm: f64,
+    /// Printhead pins across the printable height.
+    pub printable_dots: u32,
+    /// Dots per inch across the tape.
+    pub dpi: u32,
+    /// Room for elements along a fixed-length label: length minus margins.
+    /// `None` for automatic length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_length_mm: Option<f64>,
 }
 
 /// Result of [`Workspace::apply`].
@@ -177,6 +214,9 @@ pub struct PreviewOutcome {
     pub height: u32,
     pub length_mm: f64,
     pub issues: Vec<Issue>,
+    /// Resolved sizes of text, barcode and QR elements.
+    pub facts: Vec<ElementFacts>,
+    pub layout: LayoutFacts,
 }
 
 /// Construction options of a [`Workspace`].
@@ -212,6 +252,10 @@ pub struct Workspace {
     extra_fonts: BTreeMap<String, Vec<u8>>,
     /// The renderer loads installed fonts.
     system_fonts: bool,
+    /// Document shown in the host editor window; always open.
+    editor: Option<DocId>,
+    /// Selection in the editor window, published by the host.
+    editor_selection: Vec<String>,
 }
 
 impl fmt::Debug for Workspace {
@@ -261,6 +305,23 @@ fn profile_of(template: &Template) -> Result<DeviceProfile> {
         .ok_or_else(|| AppError::workspace(format!("Unknown device `{}`", template.device)))
 }
 
+/// Returns the printable area of the template's tape on its device.
+fn layout_of(template: &Template) -> Result<LayoutFacts> {
+    let profile = profile_of(template)?;
+    let width = profile.tape_for(&template.tape).ok_or_else(|| {
+        AppError::workspace(format!(
+            "Unsupported tape width {} mm for device `{}`",
+            template.tape.width_mm, profile.id
+        ))
+    })?;
+    Ok(LayoutFacts {
+        printable_height_mm: width.printable_width_mm,
+        printable_dots: width.pin_count,
+        dpi: profile.dpi_y,
+        content_length_mm: template.fixed_content_length_mm(),
+    })
+}
+
 /// Numbers rows from 1; no rows means one empty row, so field defaults
 /// apply.
 fn numbered(rows: &[Row]) -> Vec<(usize, Row)> {
@@ -284,7 +345,11 @@ fn check_scale(scale: f32) -> Result<()> {
     }
 }
 
-fn preview_outcome(label: RenderedLabel, request: PreviewRequest) -> Result<PreviewOutcome> {
+fn preview_outcome(
+    label: RenderedLabel,
+    layout: LayoutFacts,
+    request: PreviewRequest,
+) -> Result<PreviewOutcome> {
     let image = label.preview(&PreviewOptions {
         scale: request.scale,
         show_printable_area: request.overlays,
@@ -300,6 +365,8 @@ fn preview_outcome(label: RenderedLabel, request: PreviewRequest) -> Result<Prev
             .into_iter()
             .map(|i| Issue::from_render(i, None))
             .collect(),
+        facts: label.facts,
+        layout,
     })
 }
 
@@ -332,14 +399,33 @@ impl Workspace {
             }),
             extra_fonts: read_font_dirs(&options.font_dirs)?,
             system_fonts: options.system_fonts,
+            editor: None,
+            editor_selection: Vec::new(),
         })
     }
 
+    /// Returns the index of a document; [`EDITOR_ALIAS`] names the editor
+    /// document.
     fn index(&self, id: &DocId) -> Result<usize> {
+        let id = if id.as_str() == EDITOR_ALIAS {
+            self.editor.as_ref().ok_or_else(no_editor)?
+        } else {
+            id
+        };
         self.docs
             .iter()
             .position(|(d, _)| d == id)
-            .ok_or_else(|| AppError::workspace(format!("Unknown document `{id}`")))
+            .ok_or_else(|| match &self.editor {
+                Some(editor) => {
+                    AppError::workspace(format!("Unknown document `{id}`, editor shows `{editor}`"))
+                }
+                None => AppError::workspace(format!("Unknown document `{id}`")),
+            })
+    }
+
+    /// Returns the id of an open document, resolving [`EDITOR_ALIAS`].
+    pub fn resolve(&self, id: &DocId) -> Result<DocId> {
+        Ok(self.docs[self.index(id)?].0.clone())
     }
 
     fn insert(&mut self, doc: OpenDocument) -> DocId {
@@ -452,11 +538,12 @@ impl Workspace {
     }
 
     /// Closes a document; unsaved changes are discarded. Front ends ask the
-    /// user first (see [`OpenDocument::is_dirty`]). Refuses a pinned
+    /// user first (see [`OpenDocument::is_dirty`]). Refuses the editor
     /// document.
     pub fn close(&mut self, id: &DocId) -> Result<OpenDocument> {
         let idx = self.index(id)?;
-        if self.docs[idx].1.pinned {
+        let id = &self.docs[idx].0;
+        if self.editor.as_ref() == Some(id) {
             return Err(AppError::workspace(format!(
                 "Cannot close `{id}`: open in the editor window"
             )));
@@ -464,12 +551,55 @@ impl Workspace {
         Ok(self.docs.remove(idx).1)
     }
 
-    /// Marks a document as open in a host editor, or releases it. A pinned
-    /// document cannot be closed, so other clients of a shared workspace
-    /// (MCP) cannot remove it under the editor.
-    pub fn set_pinned(&mut self, id: &DocId, pinned: bool) -> Result<()> {
-        let idx = self.index(id)?;
-        self.docs[idx].1.pinned = pinned;
+    /// Registers the document the host editor window shows, or none, and
+    /// clears the published selection. The editor document cannot be
+    /// closed, so other clients of a shared workspace (MCP) cannot remove
+    /// it under the editor.
+    pub fn set_editor(&mut self, id: Option<DocId>) -> Result<()> {
+        self.editor = match id {
+            Some(id) => Some(self.resolve(&id)?),
+            None => None,
+        };
+        self.editor_selection.clear();
+        Ok(())
+    }
+
+    /// Returns the document the host editor window shows.
+    pub fn editor(&self) -> Option<&DocId> {
+        self.editor.as_ref()
+    }
+
+    /// Publishes the element ids selected in the editor window, in
+    /// selection order.
+    pub fn set_editor_selection(&mut self, selection: Vec<String>) {
+        self.editor_selection = selection;
+    }
+
+    /// Returns the selection published by the editor window.
+    pub fn editor_selection(&self) -> &[String] {
+        &self.editor_selection
+    }
+
+    /// Makes `id` the editor document: the previous one closes, which
+    /// requires it to have no unsaved changes; the host switches its window
+    /// when it sees [`Workspace::editor`] change. Clears the selection.
+    pub fn show_in_editor(&mut self, id: &DocId) -> Result<()> {
+        let Some(current) = self.editor.clone() else {
+            return Err(no_editor());
+        };
+        let target = self.resolve(id)?;
+        if target == current {
+            return Ok(());
+        }
+        let old = self.index(&current)?;
+        if self.docs[old].1.is_dirty() {
+            return Err(AppError::workspace(
+                "Editor document has unsaved changes: ask the user to save or discard them",
+            ));
+        }
+        self.docs.remove(old);
+        self.editor = Some(target);
+        self.editor_selection.clear();
         Ok(())
     }
 
@@ -482,24 +612,49 @@ impl Workspace {
     pub fn list(&self) -> Vec<DocumentInfo> {
         self.docs
             .iter()
-            .map(|(id, d)| DocumentInfo {
-                id: id.clone(),
-                name: d.document.template.name.clone(),
-                path: d.path.clone(),
-                dirty: d.is_dirty(),
-                revision: d.document.revision(),
-                can_undo: d.document.can_undo(),
-                can_redo: d.document.can_redo(),
-                tape_width_mm: d.document.template.tape.width_mm,
-                pinned: d.pinned,
+            .map(|(id, d)| {
+                let is_editor = self.editor.as_ref() == Some(id);
+                DocumentInfo {
+                    id: id.clone(),
+                    name: d.document.template.name.clone(),
+                    path: d.path.clone(),
+                    dirty: d.is_dirty(),
+                    revision: d.document.revision(),
+                    can_undo: d.document.can_undo(),
+                    can_redo: d.document.can_redo(),
+                    undo_label: d.document.undo_label().map(str::to_owned),
+                    redo_label: d.document.redo_label().map(str::to_owned),
+                    tape_width_mm: d.document.template.tape.width_mm,
+                    pinned: is_editor,
+                    selection: is_editor.then(|| self.editor_selection.clone()),
+                }
             })
             .collect()
     }
 
-    /// Applies commands as one undo step. On error nothing changes.
+    /// Applies commands as one unlabelled undo step. On error nothing
+    /// changes.
     pub fn apply(&mut self, id: &DocId, commands: Vec<Command>) -> Result<ApplyOutcome> {
+        self.apply_with(id, commands, ApplyOptions::default())
+    }
+
+    /// Applies commands as one undo step carrying `options.label`. With
+    /// `options.expected_revision` set, refuses a document at another
+    /// revision. On error nothing changes.
+    pub fn apply_with(
+        &mut self,
+        id: &DocId,
+        commands: Vec<Command>,
+        options: ApplyOptions,
+    ) -> Result<ApplyOutcome> {
         let idx = self.index(id)?;
         let doc = &mut self.docs[idx].1;
+        let actual = doc.document.revision();
+        if let Some(expected) = options.expected_revision
+            && expected != actual
+        {
+            return Err(AppError::Conflict { expected, actual });
+        }
         let before: Vec<String> = doc
             .document
             .template
@@ -513,7 +668,7 @@ impl Workspace {
             _ => Some(Command::Batch { commands }),
         };
         if let Some(cmd) = cmd {
-            doc.document.execute(cmd)?;
+            doc.document.execute_labelled(cmd, options.label)?;
         }
         let template = &doc.document.template;
         let new_element_ids = template
@@ -695,7 +850,7 @@ impl Workspace {
         let idx = self.index(id)?;
         check_scale(request.scale)?;
         let label = self.render_with(idx, Some(template), data)?;
-        preview_outcome(label, request)
+        preview_outcome(label, layout_of(template)?, request)
     }
 
     /// Draws `text` on one line in the face `font` resolves to, for font
@@ -731,7 +886,13 @@ impl Workspace {
         let idx = self.index(id)?;
         check_scale(request.scale)?;
         let label = self.render_at(idx, data)?;
-        preview_outcome(label, request)
+        let layout = layout_of(&self.docs[idx].1.document.template)?;
+        preview_outcome(label, layout, request)
+    }
+
+    /// Returns the printable area of the document's tape.
+    pub fn layout(&self, id: &DocId) -> Result<LayoutFacts> {
+        layout_of(self.template(id)?)
     }
 
     /// Renders one label per row (no rows: one label with field defaults).
@@ -746,13 +907,14 @@ impl Workspace {
 
     /// Checks the document as the CLI's `validate` does: model validation
     /// against the loaded tape, missing assets, then a render of each row
-    /// (no rows: one row of field defaults).
+    /// (no rows: one row of field defaults). Also returns the resolved
+    /// element sizes per row.
     pub fn validate(
         &mut self,
         id: &DocId,
         rows: &[Row],
         loaded_tape: Option<&TapeSpec>,
-    ) -> Result<Vec<Issue>> {
+    ) -> Result<ValidateOutcome> {
         let idx = self.index(id)?;
         let doc = &self.docs[idx].1;
         let template = &doc.document.template;
@@ -761,7 +923,7 @@ impl Workspace {
             doc: &doc.resources,
             extra: &self.extra_fonts,
         };
-        Ok(check_template(
+        Ok(check_template_rows(
             &mut self.renderer,
             template,
             &profile,
@@ -827,6 +989,10 @@ impl Workspace {
             })
         })
     }
+}
+
+fn no_editor() -> AppError {
+    AppError::workspace("No editor window")
 }
 
 /// Owned print input of a document; see [`Workspace::print_snapshot`].

@@ -5,15 +5,16 @@ use rxing::oned::{
     OneDimensionalCodeWriter, UPCEWriter,
 };
 use rxing::{BarcodeFormat, EncodeHints, Exceptions, MultiFormatWriter, Writer};
-use stripsmith_model::{AlignH, AlignV, BarcodeProps, FontRef, QrEcc, QrProps, Symbology};
+use stripsmith_model::{
+    AlignH, AlignV, BarcodeProps, FontRef, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE, QrEcc, QrProps,
+    Symbology,
+};
 
+use crate::facts::{BarcodeFacts, QrFacts, round2};
 use crate::fonts::FontStore;
 use crate::issue::RenderIssueCode;
 use crate::raster::Coverage;
 use crate::text::{BoxPx, SizeRule, TextSpec, draw_text};
-
-/// QR quiet zone in modules (ISO/IEC 18004).
-const QR_QUIET: usize = 4;
 
 /// Share of the frame height the human-readable text takes.
 const TEXT_SHARE: f32 = 0.28;
@@ -29,20 +30,6 @@ pub(crate) struct Pattern {
     /// Human-readable text (data plus computed check digit where the
     /// symbology has one).
     pub text: String,
-}
-
-pub(crate) fn symbology_name(s: Symbology) -> &'static str {
-    match s {
-        Symbology::Code128 => "Code 128",
-        Symbology::Code39 => "Code 39",
-        Symbology::Code93 => "Code 93",
-        Symbology::Codabar => "Codabar",
-        Symbology::Ean13 => "EAN-13",
-        Symbology::Ean8 => "EAN-8",
-        Symbology::UpcA => "UPC-A",
-        Symbology::UpcE => "UPC-E",
-        Symbology::Itf => "ITF",
-    }
 }
 
 fn quiet_zone(s: Symbology) -> (usize, usize) {
@@ -191,6 +178,10 @@ fn fill(cov: &mut Coverage, x: usize, y: usize, w: usize, h: usize) {
     }
 }
 
+/// Failure of a barcode or QR element: the issue and, when the data
+/// encoded, the facts of the symbol that did not fit.
+pub(crate) type Failure<F> = (Note, Option<F>);
+
 pub(crate) fn draw_barcode(
     store: &mut FontStore,
     cov: &mut Coverage,
@@ -198,29 +189,53 @@ pub(crate) fn draw_barcode(
     px_per_pt: f64,
     dots_per_mm: f64,
     id: &str,
-) -> Result<Vec<Note>, Note> {
-    let name = symbology_name(props.symbology);
+) -> Result<(Vec<Note>, BarcodeFacts), Failure<BarcodeFacts>> {
+    let name = props.symbology.name();
     let pattern = encode_1d(props.symbology, &props.data).map_err(|reason| {
         (
-            RenderIssueCode::InvalidBarcodeData,
-            format!("Invalid {name} data `{}` in `{id}`: {reason}", props.data),
+            (
+                RenderIssueCode::InvalidBarcodeData,
+                format!("Invalid {name} data `{}` in `{id}`: {reason}", props.data),
+            ),
+            None,
         )
     })?;
     let total = pattern.quiet_left + pattern.modules.len() + pattern.quiet_right;
-    let (module, offset) = module_layout(total, cov.width()).ok_or_else(|| {
-        (
-            RenderIssueCode::BarcodeTooSmall,
-            format!(
-                "Cannot fit {name} `{id}` in {:.1} mm frame, needs {:.1} mm",
-                cov.width() as f64 / dots_per_mm,
-                total as f64 / dots_per_mm
+    let mm = |dots: usize| dots as f64 / dots_per_mm;
+    let facts = |module: usize| BarcodeFacts {
+        modules: total,
+        bar_dots: module,
+        width_mm: round2(mm(total * module)),
+        min_frame_mm: round2(mm(total)),
+    };
+    let Some((module, offset)) = module_layout(total, cov.width()) else {
+        return Err((
+            (
+                RenderIssueCode::BarcodeTooSmall,
+                format!(
+                    "Cannot fit {name} `{id}` in {:.1} mm frame, needs {:.1} mm",
+                    mm(cov.width()),
+                    mm(total)
+                ),
             ),
-        )
-    })?;
+            Some(facts(0)),
+        ));
+    };
     let h = cov.height();
     let x_bars = offset + pattern.quiet_left * module;
     let bars_w = pattern.modules.len() * module;
     let mut notes = Vec::new();
+    // One-dot bars (0.14 mm at 180 dpi) blur with ink spread and scan
+    // poorly, as one-dot QR modules do.
+    if module == 1 {
+        notes.push((
+            RenderIssueCode::BarcodeLowResolution,
+            format!(
+                "{name} `{id}` has 1-dot bars: enlarge frame to {:.1} mm for 2-dot bars",
+                mm(total * 2)
+            ),
+        ));
+    }
     let mut bar_h = h;
     if props.show_text && !pattern.text.is_empty() {
         let text_h = (h as f32 * TEXT_SHARE).round();
@@ -253,7 +268,7 @@ pub(crate) fn draw_barcode(
             fill(cov, x_bars + i * module, 0, module, bar_h);
         }
     }
-    Ok(notes)
+    Ok((notes, facts(module)))
 }
 
 pub(crate) fn draw_qr(
@@ -261,37 +276,77 @@ pub(crate) fn draw_qr(
     props: &QrProps,
     dots_per_mm: f64,
     id: &str,
-) -> Result<Option<Note>, Note> {
+) -> Result<(Option<Note>, QrFacts), Failure<QrFacts>> {
     let matrix = encode_qr(&props.data, props.ecc).map_err(|reason| {
         (
-            RenderIssueCode::InvalidBarcodeData,
-            format!("Invalid QR code data in `{id}`: {reason}"),
+            (
+                RenderIssueCode::InvalidBarcodeData,
+                format!("Invalid QR code data in `{id}`: {reason}"),
+            ),
+            None,
         )
     })?;
-    let n = matrix.len() + 2 * QR_QUIET;
+    // Validation reports out-of-range values; clamping keeps the render
+    // defined meanwhile.
+    let quiet = usize::from(props.quiet_zone.min(QR_MAX_QUIET_ZONE));
+    let n = matrix.len() + 2 * quiet;
     let side = cov.width().min(cov.height());
-    let (module, _) = module_layout(n, side).ok_or_else(|| {
-        (
-            RenderIssueCode::BarcodeTooSmall,
-            format!(
-                "Cannot fit QR code `{id}` in {:.1} mm frame, needs {:.1} mm",
-                side as f64 / dots_per_mm,
-                n as f64 / dots_per_mm
-            ),
-        )
-    })?;
-    // One-dot modules (0.14 mm at 180 dpi) scan poorly with most readers.
-    let warning = (module == 1).then(|| {
-        (
-            RenderIssueCode::BarcodeLowResolution,
-            format!(
-                "QR code `{id}` has 1-dot modules, expected at least 2 dots: enlarge frame to {:.1} mm",
-                (n * 2) as f64 / dots_per_mm
-            ),
-        )
-    });
-    let x0 = (cov.width() - module * n) / 2 + QR_QUIET * module;
-    let y0 = (cov.height() - module * n) / 2 + QR_QUIET * module;
+    let mm = |dots: usize| dots as f64 / dots_per_mm;
+    let facts = |module: usize| QrFacts {
+        modules: matrix.len(),
+        quiet_zone: quiet,
+        module_dots: module,
+        size_mm: round2(mm(n * module)),
+    };
+    let mut warning = None;
+    let module = match props.module_dots {
+        Some(dots) => {
+            let module = usize::from(dots.clamp(1, QR_MAX_MODULE_DOTS));
+            if n * module > side {
+                return Err((
+                    (
+                        RenderIssueCode::BarcodeTooSmall,
+                        format!(
+                            "QR code `{id}` needs {:.1} mm at {module}-dot modules, frame is {:.1} mm",
+                            mm(n * module),
+                            mm(side)
+                        ),
+                    ),
+                    Some(facts(module)),
+                ));
+            }
+            module
+        }
+        None => {
+            let Some((module, _)) = module_layout(n, side) else {
+                return Err((
+                    (
+                        RenderIssueCode::BarcodeTooSmall,
+                        format!(
+                            "Cannot fit QR code `{id}` in {:.1} mm frame, needs {:.1} mm",
+                            mm(side),
+                            mm(n)
+                        ),
+                    ),
+                    Some(facts(0)),
+                ));
+            };
+            // One-dot modules (0.14 mm at 180 dpi) scan poorly with most
+            // readers. A fixed module size is the user's explicit choice.
+            if module == 1 {
+                warning = Some((
+                    RenderIssueCode::BarcodeLowResolution,
+                    format!(
+                        "QR code `{id}` has 1-dot modules, expected at least 2 dots: enlarge frame to {:.1} mm",
+                        mm(n * 2)
+                    ),
+                ));
+            }
+            module
+        }
+    };
+    let x0 = (cov.width() - module * n) / 2 + quiet * module;
+    let y0 = (cov.height() - module * n) / 2 + quiet * module;
     for (y, row) in matrix.iter().enumerate() {
         for (x, on) in row.iter().enumerate() {
             if *on {
@@ -299,7 +354,7 @@ pub(crate) fn draw_qr(
             }
         }
     }
-    Ok(warning)
+    Ok((warning, facts(module)))
 }
 
 #[cfg(test)]
@@ -367,37 +422,149 @@ mod tests {
         assert!(encode_qr("", QrEcc::Low).is_err());
     }
 
+    const DPMM: f64 = 180.0 / 25.4;
+
+    fn qr(data: &str) -> QrProps {
+        QrProps {
+            data: data.into(),
+            ecc: QrEcc::Low,
+            ..QrProps::default()
+        }
+    }
+
     #[test]
     fn qr_too_small_gives_note() {
         let mut cov = Coverage::new(20, 20);
-        let props = QrProps {
-            data: "x".into(),
-            ecc: QrEcc::Low,
-        };
-        let err = draw_qr(&mut cov, &props, 180.0 / 25.4, "qr-1").unwrap_err();
+        let (err, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1").unwrap_err();
         assert_eq!(err.0, RenderIssueCode::BarcodeTooSmall);
         assert_eq!(
             err.1,
             "Cannot fit QR code `qr-1` in 2.8 mm frame, needs 4.1 mm"
         );
+        assert_eq!(facts.unwrap().module_dots, 0);
     }
 
     #[test]
     fn qr_with_one_dot_modules_warns() {
-        let props = QrProps {
-            data: "x".into(),
-            ecc: QrEcc::Low,
-        };
         let mut cov = Coverage::new(29, 29);
-        let note = draw_qr(&mut cov, &props, 180.0 / 25.4, "qr-1")
-            .unwrap()
-            .unwrap();
-        assert_eq!(note.0, RenderIssueCode::BarcodeLowResolution);
-        let mut cov = Coverage::new(58, 58);
-        assert!(
-            draw_qr(&mut cov, &props, 180.0 / 25.4, "qr-1")
-                .unwrap()
-                .is_none()
+        let (note, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1").unwrap();
+        assert_eq!(note.unwrap().0, RenderIssueCode::BarcodeLowResolution);
+        assert_eq!(
+            facts,
+            QrFacts {
+                modules: 21,
+                quiet_zone: 4,
+                module_dots: 1,
+                size_mm: 4.09,
+            }
         );
+        let mut cov = Coverage::new(58, 58);
+        let (note, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1").unwrap();
+        assert!(note.is_none());
+        assert_eq!(facts.module_dots, 2);
+    }
+
+    #[test]
+    fn qr_quiet_zone_frees_room_for_modules() {
+        // 7 mm frame on 9 mm tape: 49 dots. 29 modules give 1-dot modules,
+        // 21 without quiet zone give 2-dot modules.
+        let mut cov = Coverage::new(49, 49);
+        let props = QrProps {
+            quiet_zone: 0,
+            ..qr("x")
+        };
+        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "qr-1").unwrap();
+        assert!(note.is_none());
+        assert_eq!((facts.quiet_zone, facts.module_dots), (0, 2));
+        // Centred: (49 - 42) / 2 = 3 dots offset; the finder pattern's
+        // corner module is dark.
+        assert_eq!(cov.get(3, 3), 255);
+        assert_eq!(cov.get(2, 2), 0);
+    }
+
+    #[test]
+    fn qr_fixed_module_size_is_centred_or_overflows() {
+        let props = QrProps {
+            module_dots: Some(2),
+            ..qr("x")
+        };
+        // 29 modules at 2 dots = 58 dots, centred in 80: offset 11, finder
+        // starts 4 modules (8 dots) further.
+        let mut cov = Coverage::new(80, 70);
+        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "q").unwrap();
+        assert!(note.is_none());
+        assert_eq!(facts.module_dots, 2);
+        assert_eq!(facts.size_mm, 8.18);
+        assert_eq!(cov.get(11 + 8, 6 + 8), 255);
+        assert_eq!(cov.get(11 + 7, 6 + 8), 0);
+
+        let mut cov = Coverage::new(80, 35);
+        let (err, facts) = draw_qr(&mut cov, &props, DPMM, "q").unwrap_err();
+        assert_eq!(err.0, RenderIssueCode::BarcodeTooSmall);
+        assert_eq!(
+            err.1,
+            "QR code `q` needs 8.2 mm at 2-dot modules, frame is 4.9 mm"
+        );
+        assert_eq!(facts.unwrap().module_dots, 2);
+
+        // A fixed one-dot module is the user's choice: no warning.
+        let props = QrProps {
+            module_dots: Some(1),
+            ..qr("x")
+        };
+        let mut cov = Coverage::new(80, 80);
+        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "q").unwrap();
+        assert!(note.is_none());
+        assert_eq!(facts.module_dots, 1);
+    }
+
+    #[test]
+    fn format_hints_match_encoder() {
+        let accepted = [
+            (Symbology::Code128, "abc ~!{}"),
+            (Symbology::Code39, "abc-12"),
+            (Symbology::Code93, "abc-12"),
+            (Symbology::Codabar, "12-34$5"),
+            (Symbology::Codabar, "A12:34/5.6+B"),
+            (Symbology::Ean13, "590123412345"),
+            (Symbology::Ean13, "5901234123457"),
+            (Symbology::Ean8, "9638507"),
+            (Symbology::Ean8, "96385074"),
+            (Symbology::UpcA, "03600029145"),
+            (Symbology::UpcA, "036000291452"),
+            (Symbology::UpcE, "0123456"),
+            (Symbology::UpcE, "01234565"),
+            (Symbology::Itf, "1234"),
+        ];
+        for (s, data) in accepted {
+            assert!(
+                encode_1d(s, data).is_ok(),
+                "{s:?} `{data}` ({})",
+                s.format_hint()
+            );
+        }
+        let long39 = "A".repeat(81);
+        let lower80 = "a".repeat(41);
+        let rejected = [
+            (Symbology::Code128, "é"),
+            (Symbology::Code39, long39.as_str()),
+            (Symbology::Code39, lower80.as_str()),
+            (Symbology::Code93, lower80.as_str()),
+            (Symbology::Codabar, "12x"),
+            (Symbology::Ean13, "59012341234"),
+            (Symbology::Ean8, "963850"),
+            (Symbology::UpcA, "0360002914"),
+            (Symbology::UpcE, "2123456"),
+            (Symbology::Itf, "123"),
+        ];
+        for (s, data) in rejected {
+            assert!(
+                encode_1d(s, data).is_err(),
+                "{s:?} `{data}` ({})",
+                s.format_hint()
+            );
+        }
+        assert!(encode_1d(Symbology::Itf, &"1".repeat(82)).is_err());
+        assert!(encode_1d(Symbology::Itf, &"1".repeat(80)).is_ok());
     }
 }

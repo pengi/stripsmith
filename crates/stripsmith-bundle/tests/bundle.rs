@@ -282,3 +282,29 @@ fn fixture_dir_loads() {
     assert_eq!(b.template, load_template_json(model_sample()).unwrap());
     assert!(b.assets.is_empty());
 }
+
+#[test]
+fn empty_and_templated_asset_paths_are_not_missing() {
+    let mut t = load_template_json(model_sample()).unwrap();
+    for (i, asset) in ["", "  ", "{{ icon }}", "assets/gone.png"]
+        .iter()
+        .enumerate()
+    {
+        t.elements.push(stripsmith_model::Element {
+            id: format!("image-{}", i + 10),
+            name: None,
+            frame: stripsmith_model::Frame::new(0.0, 0.0, 5.0, 5.0),
+            kind: stripsmith_model::ElementKind::Image(stripsmith_model::ImageProps {
+                asset: (*asset).to_owned(),
+                ..Default::default()
+            }),
+        });
+    }
+    let b = Bundle::new(t);
+    assert!(b.missing_assets().contains(&"assets/gone.png".to_owned()));
+    assert!(
+        b.missing_assets()
+            .iter()
+            .all(|p| !p.trim().is_empty() && !p.contains("{{"))
+    );
+}
