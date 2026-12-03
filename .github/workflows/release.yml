@@ -47,8 +47,13 @@ jobs:
   # One matrix entry per platform:
   #   id       artifact suffix (packages-<id>)
   #   runner   GitHub runner image
-  #   target   Rust target triple
+  #   target   Rust target triple, passed to the platform's packaging script
   #   formats  package formats, passed to the platform's packaging script
+  #   rust-targets
+  #            optional: comma-separated Rust targets to build when `target`
+  #            is not one (macOS universal binaries); default `target`
+  #   macos-deployment-target
+  #            optional: MACOSX_DEPLOYMENT_TARGET of the build
   #
   # Adding a platform takes a matrix entry and a script
   # packaging/<os>/package.sh (or package.ps1 on Windows) with the same
@@ -56,7 +61,6 @@ jobs:
   # it a Package step below, selected by runner.os. Planned entries:
   #   { id: linux-aarch64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb rpm tar" }
   #   { id: linux-riscv64, runner: ubuntu-22.04, target: riscv64gc-unknown-linux-gnu, formats: "deb rpm tar" } (cross linker)
-  #   { id: macos-aarch64, runner: macos-14, target: aarch64-apple-darwin, formats: "dmg" }
   build:
     needs: version
     strategy:
@@ -74,11 +78,26 @@ jobs:
             runner: windows-2022
             target: x86_64-pc-windows-msvc
             formats: msi zip
+          # One arm64 runner builds both architectures; the packaging script
+          # merges them with lipo into universal binaries. 11.0 is the first
+          # release for Apple silicon and the default minimum of
+          # aarch64-apple-darwin; the x86_64 slice gets the same minimum
+          # instead of its lower default, so that one LSMinimumSystemVersion
+          # holds for the whole app.
+          - id: macos-universal
+            runner: macos-14
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            macos-deployment-target: "11.0"
+            formats: dmg tar
     runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
+      RUST_TARGETS: ${{ matrix.rust-targets || matrix.target }}
       FORMATS: ${{ matrix.formats }}
+      # Read for Apple targets only; empty elsewhere.
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos-deployment-target }}
     # On Windows runners `bash` is Git Bash, which brings perl.
     defaults:
       run:
@@ -87,7 +106,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust-targets || matrix.target }}
       # Caches made by dry runs on the default branch are visible to tag
       # builds; caches made on one tag are not visible to the next.
       - uses: Swatinem/rust-cache@v2
@@ -123,11 +142,23 @@ jobs:
             exit 1
           fi
 
+      # cargo build and cargo about take --target more than once; the
+      # notices cover the union of the dependencies of all built targets.
       - name: Build
-        run: cargo build --release --locked --target "$TARGET" -p stripsmith -p stripsmith-gui -p stripsmith-mcp
+        run: |
+          targets=()
+          for t in ${RUST_TARGETS//,/ }; do
+            targets+=(--target "$t")
+          done
+          cargo build --release --locked "${targets[@]}" -p stripsmith -p stripsmith-gui -p stripsmith-mcp
 
       - name: Generate third-party notices
-        run: cargo about generate --locked --fail --target "$TARGET" -o THIRD-PARTY-LICENSES.html about.hbs
+        run: |
+          targets=()
+          for t in ${RUST_TARGETS//,/ }; do
+            targets+=(--target "$t")
+          done
+          cargo about generate --locked --fail "${targets[@]}" -o THIRD-PARTY-LICENSES.html about.hbs
 
       - name: Package
         if: runner.os == 'Linux'
@@ -139,6 +170,10 @@ jobs:
         env:
           DOTNET_ROLL_FORWARD: Major
         run: ./packaging/windows/package.ps1 "$env:FORMATS" "$env:VERSION" "$env:TARGET"
+
+      - name: Package
+        if: runner.os == 'macOS'
+        run: packaging/macos/package.sh "$FORMATS" "$VERSION" "$TARGET"
 
       - uses: actions/upload-artifact@v7
         with:

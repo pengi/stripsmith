@@ -35,6 +35,8 @@ Supported systems: x86_64 Linux with glibc 2.35 or later (Ubuntu 22.04, Linux Mi
 
 Windows (x86_64, Windows 10 or later): run `stripsmith-<version>-windows-x86_64.msi`, which installs for all users into Program Files, adds **stripsmith** to the Start menu, opens `.strip` files in the editor and puts `stripsmith` and `stripsmith-mcp` on `PATH`. Without administrator rights, extract `stripsmith-<version>-windows-x86_64.zip` and run the executables from there. The builds are not signed: SmartScreen blocks the first start until **More info** → **Run anyway** is chosen.
 
+macOS (11 or later, Apple silicon and Intel): open `stripsmith-<version>-macos-universal.dmg` and drag **stripsmith** to **Applications**. The builds are not signed with a Developer ID, so Gatekeeper blocks the first start: choose **Open Anyway** in System Settings → Privacy & Security (on macOS 14 and earlier, right-click → **Open** also works). At the first printer access macOS asks for Local Network permission; stripsmith needs it to find and reach printers. For terminal use, extract `stripsmith-<version>-macos-universal.tar.gz`, which holds `stripsmith` and `stripsmith-mcp`; `xattr -dr com.apple.quarantine <directory>` lets the downloaded binaries run.
+
 ## Quick start
 
 Start the editor from the application menu or with `stripsmith-gui`. To open the example label with its data rows, run `stripsmith-gui examples/pantry.strip` and load `examples/pantry.csv` with **Load data...**.
