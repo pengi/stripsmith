@@ -6,6 +6,15 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/pengi/stripsmith"
+authors = ["Max Sikström <max@pengi.se>"]
+publish = false
+
+# cargo-generate-rpm and the tarball ship binaries as built, so the linker
+# strips symbols here (cargo-deb would strip on its own).
+[profile.release]
+strip = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

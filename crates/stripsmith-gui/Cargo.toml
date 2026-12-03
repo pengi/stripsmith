@@ -3,6 +3,11 @@ name = "stripsmith-gui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+description = "Label designer and printer tool for Brother P-touch printers"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "stripsmith-gui"
@@ -33,3 +38,82 @@ tempfile = "3.27.0"
 
 [lints]
 workspace = true
+
+# Linux packages; packaging/linux/package.sh builds them after a release build
+# of all three binaries and stages the documentation in target/stripsmith-doc.
+#
+# eframe, winit, glutin, wgpu and rfd load the display, GL, Vulkan and D-Bus
+# libraries with dlopen, so dpkg-shlibdeps and the RPM auto-requirements do
+# not see them; they are listed by hand. libvulkan1 only serves the wgpu
+# renderer (STRIPSMITH_RENDERER=wgpu); glow over EGL/GLX is the default. File
+# dialogs go through the XDG desktop portal over libdbus, with zenity as the
+# fallback rfd uses when no portal answers.
+[package.metadata.deb]
+name = "stripsmith"
+maintainer = "Max Sikström <max@pengi.se>"
+section = "utils"
+priority = "optional"
+extended-description = """\
+stripsmith designs label templates and prints them on Brother P-touch \
+label printers over USB or the network. It contains a graphical editor \
+(stripsmith-gui), a command line tool (stripsmith) for previews, \
+validation and batch printing from CSV data, and an MCP server \
+(stripsmith-mcp) through which AI assistants edit and print labels."""
+depends = "$auto, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1, libgl1, libdbus-1-3"
+recommends = "libvulkan1, xdg-desktop-portal-gtk | xdg-desktop-portal-backend | zenity"
+assets = [
+    ["target/release/stripsmith", "usr/bin/", "755"],
+    ["target/release/stripsmith-gui", "usr/bin/", "755"],
+    ["target/release/stripsmith-mcp", "usr/bin/", "755"],
+    ["../../packaging/linux/stripsmith.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/stripsmith.xml", "usr/share/mime/packages/", "644"],
+    ["../../assets/icon/stripsmith.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../assets/icon/stripsmith-16.png", "usr/share/icons/hicolor/16x16/apps/stripsmith.png", "644"],
+    ["../../assets/icon/stripsmith-32.png", "usr/share/icons/hicolor/32x32/apps/stripsmith.png", "644"],
+    ["../../assets/icon/stripsmith-48.png", "usr/share/icons/hicolor/48x48/apps/stripsmith.png", "644"],
+    ["../../assets/icon/stripsmith-64.png", "usr/share/icons/hicolor/64x64/apps/stripsmith.png", "644"],
+    ["../../assets/icon/stripsmith-128.png", "usr/share/icons/hicolor/128x128/apps/stripsmith.png", "644"],
+    ["../../assets/icon/stripsmith-256.png", "usr/share/icons/hicolor/256x256/apps/stripsmith.png", "644"],
+    ["../../assets/icon/stripsmith-512.png", "usr/share/icons/hicolor/512x512/apps/stripsmith.png", "644"],
+    ["../../packaging/linux/copyright", "usr/share/doc/stripsmith/copyright", "644"],
+    ["../../target/stripsmith-doc/**/*", "usr/share/doc/stripsmith/", "644"],
+]
+
+# Requirements by soname resolve on Fedora and openSUSE alike, where package
+# names differ (libX11 / libX11-6, libxkbcommon / libxkbcommon0, ...).
+[package.metadata.generate-rpm]
+name = "stripsmith"
+assets = [
+    { source = "target/release/stripsmith", dest = "/usr/bin/stripsmith", mode = "755" },
+    { source = "target/release/stripsmith-gui", dest = "/usr/bin/stripsmith-gui", mode = "755" },
+    { source = "target/release/stripsmith-mcp", dest = "/usr/bin/stripsmith-mcp", mode = "755" },
+    { source = "packaging/linux/stripsmith.desktop", dest = "/usr/share/applications/stripsmith.desktop", mode = "644" },
+    { source = "packaging/linux/stripsmith.xml", dest = "/usr/share/mime/packages/stripsmith.xml", mode = "644" },
+    { source = "assets/icon/stripsmith.svg", dest = "/usr/share/icons/hicolor/scalable/apps/stripsmith.svg", mode = "644" },
+    { source = "assets/icon/stripsmith-16.png", dest = "/usr/share/icons/hicolor/16x16/apps/stripsmith.png", mode = "644" },
+    { source = "assets/icon/stripsmith-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/stripsmith.png", mode = "644" },
+    { source = "assets/icon/stripsmith-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/stripsmith.png", mode = "644" },
+    { source = "assets/icon/stripsmith-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/stripsmith.png", mode = "644" },
+    { source = "assets/icon/stripsmith-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/stripsmith.png", mode = "644" },
+    { source = "assets/icon/stripsmith-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/stripsmith.png", mode = "644" },
+    { source = "assets/icon/stripsmith-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/stripsmith.png", mode = "644" },
+    { source = "target/stripsmith-doc/*", dest = "/usr/share/doc/stripsmith/", mode = "644", doc = true },
+    { source = "target/stripsmith-doc/licenses/*", dest = "/usr/share/doc/stripsmith/licenses/", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+"libX11.so.6()(64bit)" = "*"
+"libX11-xcb.so.1()(64bit)" = "*"
+"libXcursor.so.1()(64bit)" = "*"
+"libXi.so.6()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libwayland-egl.so.1()(64bit)" = "*"
+"libEGL.so.1()(64bit)" = "*"
+"libGL.so.1()(64bit)" = "*"
+"libdbus-1.so.3()(64bit)" = "*"
+
+[package.metadata.generate-rpm.recommends]
+"libvulkan.so.1()(64bit)" = "*"
+"(xdg-desktop-portal or zenity)" = "*"

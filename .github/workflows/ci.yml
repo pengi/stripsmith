@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  test:
+    # Same runner as the Linux release build (glibc 2.35).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      # The GUI snapshot tests (egui_kittest) render offscreen through wgpu
+      # and need no display. egui_kittest prefers a CPU adapter; lavapipe
+      # from mesa-vulkan-drivers provides one on runners without a GPU.
+      # The snapshots pass with the lavapipe of Ubuntu 22.04 (Mesa 23.2).
+      - name: Install Vulkan software renderer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+      # egui_kittest writes <name>.new.png and <name>.diff.png next to a
+      # snapshot that does not match.
+      - name: Upload snapshot differences
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-diffs
+          path: |
+            crates/*/tests/snapshots/*.new.png
+            crates/*/tests/snapshots/*.diff.png
+          if-no-files-found: ignore

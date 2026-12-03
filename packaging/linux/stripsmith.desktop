@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=stripsmith
+GenericName=Label Designer
+Comment=Design and print labels on Brother P-touch printers
+Exec=stripsmith-gui %f
+Icon=stripsmith
+Terminal=false
+Categories=Office;Graphics;
+Keywords=label;P-touch;Brother;printer;tape;
+MimeType=application/vnd.stripsmith.template+zip;
+StartupWMClass=stripsmith

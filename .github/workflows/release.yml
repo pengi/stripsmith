@@ -1,0 +1,166 @@
+name: Release
+
+# A tag push `v<semver>` builds all packages and publishes them as the GitHub
+# release of that tag. A manual run is a dry run: it builds the packages for
+# the given version and uploads them as workflow artifacts only.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build (dry run, no release)
+        type: string
+        required: true
+        default: 0.0.0-dev
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            version=$INPUT_VERSION
+          fi
+          # Semantic Versioning 2.0.0 (pattern from semver.org).
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
+          if [[ ! $version =~ $semver ]]; then
+            echo "::error::[version error]: Invalid semantic version \`$version\`"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # One matrix entry per platform:
+  #   id       artifact suffix (packages-<id>)
+  #   runner   GitHub runner image
+  #   target   Rust target triple
+  #   formats  package formats, passed to the platform's packaging script
+  #
+  # Adding a platform takes a matrix entry and a script
+  # packaging/<os>/package.sh (or package.ps1 on Windows) with the same
+  # arguments as packaging/linux/package.sh, writing its files to dist/; give
+  # it a Package step below, selected by runner.os. Planned entries:
+  #   { id: linux-aarch64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb rpm tar" }
+  #   { id: linux-riscv64, runner: ubuntu-22.04, target: riscv64gc-unknown-linux-gnu, formats: "deb rpm tar" } (cross linker)
+  #   { id: macos-aarch64, runner: macos-14, target: aarch64-apple-darwin, formats: "dmg" }
+  #   { id: windows-x86_64, runner: windows-2022, target: x86_64-pc-windows-msvc, formats: "msi zip" }
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 links against glibc 2.35: Ubuntu 22.04+, Debian 12+,
+          # Linux Mint 21+, Fedora 36+.
+          - id: linux-x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            formats: deb rpm tar
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      FORMATS: ${{ matrix.formats }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # Caches made by dry runs on the default branch are visible to tag
+      # builds; caches made on one tag are not visible to the next.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.id }}
+
+      - name: Install packaging tools
+        run: |
+          cargo install --locked cargo-about@0.9.3 --features cli
+          if [[ $RUNNER_OS == Linux ]]; then
+            cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+          fi
+
+      # Every crate inherits [workspace.package] version; Cargo.lock records
+      # the workspace crates' versions, so it is updated before --locked.
+      - name: Set workspace version
+        run: |
+          perl -0pi -e 's/(\[workspace\.package\]\nversion = )"[^"]*"/$1"$ENV{VERSION}"/' Cargo.toml
+          cargo update --workspace
+          pkgid=$(cargo pkgid --offline -p stripsmith-gui)
+          if [[ ${pkgid##*[#@]} != "$VERSION" ]]; then
+            echo "::error::[version error]: Cannot set workspace version \`$VERSION\`, Cargo.toml has \`${pkgid##*[#@]}\`"
+            exit 1
+          fi
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET" -p stripsmith -p stripsmith-gui -p stripsmith-mcp
+
+      - name: Generate third-party notices
+        run: cargo about generate --locked --fail --target "$TARGET" -o THIRD-PARTY-LICENSES.html about.hbs
+
+      - name: Package
+        if: runner.os == 'Linux'
+        run: packaging/linux/package.sh "$FORMATS" "$VERSION" "$TARGET"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.id }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [version, build]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum -- * > SHA256SUMS
+
+      - name: Create release
+        run: |
+          tag=$GITHUB_REF_NAME
+          # actions/checkout fetches the tag without its tag object, which
+          # holds the message of an annotated tag.
+          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+          if [[ $(git cat-file -t "$tag") == tag ]]; then
+            git tag -l --format='%(contents:subject)%0a%0a%(contents:body)' "$tag" > "$RUNNER_TEMP/notes.md"
+            notes=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            notes=(--generate-notes)
+          fi
+          # A pre-release version has `-` before any `+` build metadata.
+          prerelease=()
+          if [[ ${VERSION%%+*} == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$tag" --verify-tag --title "stripsmith $VERSION" \
+            "${notes[@]}" "${prerelease[@]}" dist/*

@@ -3,12 +3,17 @@ name = "stripsmith-bundle"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+description = "Reads and writes stripsmith .strip template bundles"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
 
 [dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-stripsmith-model = { version = "0.1.0", path = "../stripsmith-model" }
+stripsmith-model = { path = "../stripsmith-model" }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }

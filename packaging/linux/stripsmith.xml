@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Bundle directories stay inode/directory: shared-mime-info cannot type
+     a directory by its contents. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.stripsmith.template+zip">
+    <comment>stripsmith label template</comment>
+    <sub-class-of type="application/zip"/>
+    <generic-icon name="x-office-document"/>
+    <glob pattern="*.strip"/>
+    <!-- First ZIP entry `mimetype`, stored uncompressed without extra
+         field, as in ODF: name at offset 30, content at offset 38. -->
+    <magic priority="70">
+      <match type="string" offset="30" value="mimetype">
+        <match type="string" offset="38" value="application/vnd.stripsmith.template+zip"/>
+      </match>
+    </magic>
+  </mime-type>
+</mime-info>

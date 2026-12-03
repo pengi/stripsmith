@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>stripsmith: third-party licences</title>
+<style>
+  body { font-family: sans-serif; max-width: 52rem; margin: 0 auto; padding: 1rem; line-height: 1.4; }
+  h3 { margin-top: 2rem; }
+  pre { white-space: pre-wrap; background: #f4f4f4; padding: 0.75rem; max-height: 24rem; overflow-y: auto; }
+  ul.used-by { columns: 2; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #1e1e1e; color: #ddd; }
+    pre { background: #2a2a2a; }
+    a { color: #8ab4f8; }
+  }
+</style>
+</head>
+<body>
+<h1>Third-party licences</h1>
+<p>stripsmith is licensed under the GNU General Public License, version 2 or
+(at your option) any later version; see <code>LICENSE</code>. The binaries
+include the Rust crates listed below, each under the licence shown. The
+embedded Inter font is licensed under the SIL Open Font License 1.1; see
+<code>licenses/Inter-OFL.txt</code>.</p>
+
+<h2>Overview</h2>
+<ul>
+{{#each overview}}
+  <li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+{{/each}}
+</ul>
+
+<h2>Licence texts</h2>
+{{#each licenses}}
+{{#if first_of_kind}}<h3 id="{{id}}">{{name}}</h3>{{/if}}
+<h4>Used by</h4>
+<ul class="used-by">
+{{#each used_by}}
+  <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</body>
+</html>

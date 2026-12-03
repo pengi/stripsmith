@@ -3,6 +3,11 @@ name = "stripsmith"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+description = "Command line tool to design, preview and print labels on Brother P-touch printers"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
 
 [dependencies]
 stripsmith-model = { path = "../stripsmith-model" }

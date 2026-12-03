@@ -1,4 +1,6 @@
 /target
+/dist/
+/THIRD-PARTY-LICENSES.html
 *.swp
 .DS_Store
 /.claude/
