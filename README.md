@@ -1,0 +1,78 @@
+<img src="assets/icon/stripsmith-128.png" alt="stripsmith icon" width="64" align="left">
+
+# stripsmith
+
+Designs and prints labels on Brother P-touch label printers. Tested with the PT-P750W over Wi-Fi.
+
+![The stripsmith editor with a pantry label and its data table](docs/screenshots/editor.png)
+
+- Template editor with text, QR codes, barcodes, images, rectangles and lines.
+- Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON.
+- Live preview of every row, with warnings for QR codes that are too small to scan.
+- Reads the loaded tape from the printer over the network and checks width, type and colour before printing.
+- Half cut or full cut between labels, and chain printing to save tape.
+- `stripsmith` command line for previews, validation and batch printing.
+- `stripsmith-mcp` server that lets an AI assistant design, preview and print labels, either on the document open in the editor or through stdio.
+
+![The print dialog with rows, cut, chain printing and tape check](docs/screenshots/print-dialog.png)
+
+## Install
+
+Download a package from the [Releases](https://github.com/pengi/stripsmith/releases) page.
+
+```sh
+# Ubuntu, Linux Mint, Debian
+sudo apt install ./stripsmith_<version>_amd64.deb
+
+# Fedora
+sudo dnf install ./stripsmith-<version>-1.x86_64.rpm
+
+# Any other distribution: extract the tarball and run the binaries from bin/
+tar xzf stripsmith-<version>-linux-x86_64.tar.gz
+```
+
+Supported systems: x86_64 Linux with glibc 2.35 or later (Ubuntu 22.04, Linux Mint 21, Debian 12, Fedora 36 and newer).
+
+## Quick start
+
+Start the editor from the application menu or with `stripsmith-gui`. To open the example label with its data rows, run `stripsmith-gui examples/pantry.strip` and load `examples/pantry.csv` with **Load data...**.
+
+Add the printer once. The name is free; the address is the printer's host name or IP address:
+
+```sh
+stripsmith printers add p750w tcp://<printer-address> --default
+```
+
+`stripsmith printers discover` browses mDNS for printers. Configured printers appear in the print dialog of the editor.
+
+Print one label per data row, then feed and cut:
+
+```sh
+stripsmith auto examples/pantry.strip --data examples/pantry.csv
+```
+
+`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer.
+
+To let an AI assistant work on the label open in the editor, turn on the MCP endpoint in the editor settings and register it:
+
+```sh
+claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp
+```
+
+Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md).
+
+## Build from source
+
+Requires Rust stable 1.100 or later.
+
+```sh
+cargo build --release
+```
+
+The binaries are in `target/release/`. The build needs no system development packages; the editor loads X11, Wayland and OpenGL libraries at run time.
+
+## Licence
+
+GPL-2.0-or-later, see [LICENSE](LICENSE). Copyright 2026 Max Sikström.
+
+The bundled Inter font is licensed under OFL-1.1, see [licenses/](licenses/).
