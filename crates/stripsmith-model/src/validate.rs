@@ -43,7 +43,8 @@ fn past(value: f64, limit: f64) -> String {
 pub enum Severity {
     /// Blocks printing.
     Error,
-    /// Prints, but likely not as intended.
+    /// Prints, but likely not as intended. `tape_attribute_mismatch` prints
+    /// only when the print allows tape mismatches.
     Warning,
 }
 
@@ -64,7 +65,11 @@ pub enum IssueCode {
     RequiredFieldWithoutDefault,
     UnsupportedTapeWidth,
     DeviceMismatch,
+    /// Print width differs (pin table); printing refused.
     TapeMismatch,
+    /// Enforced type (media, tube or flat) or colour differs; printing
+    /// needs an override.
+    TapeAttributeMismatch,
     HalfCutUnsupported,
     LengthOutOfRange,
     MarginBelowMinimum,
@@ -86,6 +91,7 @@ impl IssueCode {
             IssueCode::UnsupportedTapeWidth => "unsupported_tape_width",
             IssueCode::DeviceMismatch => "device_mismatch",
             IssueCode::TapeMismatch => "tape_mismatch",
+            IssueCode::TapeAttributeMismatch => "tape_attribute_mismatch",
             IssueCode::HalfCutUnsupported => "half_cut_unsupported",
             IssueCode::LengthOutOfRange => "length_out_of_range",
             IssueCode::MarginBelowMinimum => "margin_below_minimum",
@@ -226,12 +232,21 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
 
     if let Some(loaded) = loaded {
         let target = t.requirements.describe_target(&t.tape);
-        for m in t.requirements.mismatches(&t.tape, loaded) {
-            c.error(
-                IssueCode::TapeMismatch,
-                None,
-                format!("{m}: switch to {target} tape"),
-            );
+        for m in t.requirements.mismatches(profile, &t.tape, loaded) {
+            if m.is_overridable() {
+                // Prints only when the print allows tape mismatches.
+                c.warning(
+                    IssueCode::TapeAttributeMismatch,
+                    None,
+                    format!("{m}: switch to {target} tape or allow mismatch"),
+                );
+            } else {
+                c.error(
+                    IssueCode::TapeMismatch,
+                    None,
+                    format!("{m}: switch to {target} tape"),
+                );
+            }
         }
     }
 

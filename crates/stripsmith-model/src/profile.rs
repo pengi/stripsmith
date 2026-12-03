@@ -131,6 +131,17 @@ impl DeviceProfile {
         self.tape_geometry(tape.media.family(), tape.width_mm)
     }
 
+    /// Returns whether two tapes print the same: the same printable pins
+    /// (`pin_offset` and `pin_count`) in the pin table. A tube and a flat
+    /// tape may match (HS 2:1 23.6 mm and 24 mm tape); widths missing from
+    /// the table match only by nominal width and media family.
+    pub fn same_print_width(&self, a: &TapeSpec, b: &TapeSpec) -> bool {
+        match (self.tape_for(a), self.tape_for(b)) {
+            (Some(x), Some(y)) => x.pin_offset == y.pin_offset && x.pin_count == y.pin_count,
+            _ => widths_match(a.width_mm, b.width_mm) && a.media.family() == b.media.family(),
+        }
+    }
+
     /// Returns the widths of one family.
     pub fn widths(&self, family: TapeFamily) -> Vec<&TapeWidth> {
         match family {

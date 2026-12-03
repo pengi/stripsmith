@@ -8,7 +8,7 @@ use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use stripsmith_model::Severity;
+use stripsmith_model::{IssueCode, Severity};
 use stripsmith_render::{RenderError, RenderIssue};
 
 /// Template problem found by validation or rendering.
@@ -114,6 +114,14 @@ impl fmt::Display for Issue {
 /// Returns whether any issue has error severity.
 pub fn has_errors(issues: &[Issue]) -> bool {
     issues.iter().any(|i| i.severity == Severity::Error)
+}
+
+impl Issue {
+    /// Returns whether the issue refuses printing unless the print allows
+    /// tape mismatches: an enforced type or colour differs.
+    pub fn needs_tape_override(&self) -> bool {
+        self.code == IssueCode::TapeAttributeMismatch.as_str()
+    }
 }
 
 /// Returns the row tag of an issue: rows are named only when several were

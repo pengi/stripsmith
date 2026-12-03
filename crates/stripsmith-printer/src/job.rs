@@ -74,8 +74,9 @@ pub fn blank_ends(bitmap: &Bitmap) -> (usize, usize) {
 pub enum CutMode {
     /// One continuous strip: half cuts between the labels, auto cut off and
     /// no `ESC i A`. Adds no padding. With `chain` on, the last label stays
-    /// in the printer until a `finish` job full-cuts after it. Laminated
-    /// tape only.
+    /// in the printer until a `finish` job full-cuts after it; with
+    /// `feed_and_cut` the last page full-cuts after itself. Laminated tape
+    /// only.
     HalfCut,
     /// Every label is its own piece: auto cut on, `ESC i A 1`, half cut off.
     /// The printer pads each piece to at least about 24.5 mm, so short
@@ -92,6 +93,12 @@ pub struct JobOptions {
     /// Keeps the last label in the printer: no feed and no cut after it, so
     /// the next job continues on the same piece of tape.
     pub chain: bool,
+    /// Ends the job with feed and full cut after the last label, without a
+    /// separate finish page: the last page goes out with no chain printing
+    /// whatever `chain` says, and with the same `cut` as the others, since
+    /// the cut before a page follows that page's settings. The tape between
+    /// print head and cutter stays in the printer and leads the next job.
+    pub feed_and_cut: bool,
     /// How the tape is cut between the labels of this job.
     pub cut: CutMode,
     /// Prints at the high resolution along the tape (twice the lines).
@@ -109,6 +116,7 @@ impl JobOptions {
     pub fn new(tape_width_mm: f64) -> Self {
         Self {
             chain: false,
+            feed_and_cut: false,
             cut: CutMode::FullCut,
             high_res: false,
             media: None,

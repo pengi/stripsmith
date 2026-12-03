@@ -146,6 +146,10 @@ pub struct PrintArgs {
     /// Disables half cuts between labels.
     #[arg(long)]
     pub no_half_cut: bool,
+    /// Prints on the loaded tape although an enforced type or colour
+    /// differs or is unconfirmed. A different print width still refuses.
+    #[arg(long)]
+    pub allow_tape_mismatch: bool,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]

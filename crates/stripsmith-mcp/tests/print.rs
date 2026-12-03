@@ -85,3 +85,108 @@ fn session_print_writes_three_jobs() {
     });
     assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 3);
 }
+
+/// Re-runs test `name` in a child process with temporary state and config
+/// directories and `probe` as fake probe answer. Returns the dump path
+/// inside the child, `None` in the parent after the child passed.
+fn child_with_probe(name: &str, probe: &str) -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        return Some(Path::new(&dir).join("dump.bin"));
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let out = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, dir.path())
+        .env("STRIPSMITH_STATE_DIR", dir.path().join("state"))
+        .env("STRIPSMITH_CONFIG_DIR", dir.path().join("config"))
+        .env("STRIPSMITH_FAKE_PROBE", probe)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    None
+}
+
+#[test]
+fn allow_tape_mismatch_overrides_colour_not_width() {
+    let Some(dump) = child_with_probe(
+        "allow_tape_mismatch_overrides_colour_not_width",
+        "state=idle,tape=12:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump.display());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let h = start(ServerOptions {
+            allow_print: true,
+            printer: Some(uri),
+            ..ServerOptions::default()
+        })
+        .await;
+        let mut docs = Vec::new();
+        for width in [12, 9] {
+            let doc = h
+                .ok("new_template", json!({ "tape_width_mm": width }))
+                .await["doc"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            h.ok(
+                "apply_commands",
+                json!({"doc": doc, "commands": text_and_rect()}),
+            )
+            .await;
+            docs.push(doc);
+        }
+        let (doc, doc9) = (&docs[0], &docs[1]);
+
+        // Yellow tape for a white template: refused, the reply names the
+        // override.
+        let msg = h.err("print_auto", json!({"doc": doc})).await;
+        assert!(msg.contains("allow_tape_mismatch"), "{msg}");
+        assert!(!dump.exists(), "nothing sent");
+
+        // Overridden: printed, the warning stays in the outcome.
+        let out = h
+            .ok(
+                "print_auto",
+                json!({"doc": doc, "allow_tape_mismatch": true}),
+            )
+            .await;
+        assert_eq!(out["job"]["labels"], 1);
+        let notes = out["notes"].as_array().unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n["code"] == "tape_attribute_mismatch" && n["severity"] == "warning"),
+            "{notes:?}"
+        );
+        assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 1);
+
+        // print_labels takes the same parameter.
+        h.ok("start_session", json!({})).await;
+        h.err("print_labels", json!({"doc": doc})).await;
+        let out = h
+            .ok(
+                "print_labels",
+                json!({"doc": doc, "allow_tape_mismatch": true}),
+            )
+            .await;
+        assert_eq!(out["job"]["labels"], 1);
+        h.ok("finish_session", json!({"defer": true})).await;
+
+        // Another print width refuses even with the override.
+        let msg = h
+            .err(
+                "print_auto",
+                json!({"doc": doc9, "allow_tape_mismatch": true}),
+            )
+            .await;
+        assert!(msg.starts_with("[print error]: Refused job"), "{msg}");
+        assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 2);
+    });
+}

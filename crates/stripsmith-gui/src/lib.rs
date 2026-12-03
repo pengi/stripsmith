@@ -42,6 +42,7 @@ pub mod settings;
 pub mod snap;
 pub mod state;
 pub mod status_worker;
+pub mod tape_legend;
 pub mod task;
 pub mod theme;
 pub mod toolbar;

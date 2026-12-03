@@ -483,11 +483,43 @@ fn validation_checks() {
         .iter()
         .filter(|i| i.code == IssueCode::TapeMismatch)
         .collect();
-    assert_eq!(mismatches.len(), 2);
+    assert_eq!(mismatches.len(), 1);
     assert_eq!(
         mismatches[0].to_string(),
         "[validation error]: Expected tape width 12 mm, loaded 24 mm: \
          switch to 12 mm laminated, black on white tape"
+    );
+    // The colour differs too: a warning that printing may override.
+    let attributes: Vec<_> = issues
+        .iter()
+        .filter(|i| i.code == IssueCode::TapeAttributeMismatch)
+        .collect();
+    assert_eq!(attributes.len(), 1);
+    assert_eq!(
+        attributes[0].to_string(),
+        "[validation warning]: Expected white tape, loaded yellow: \
+         switch to 12 mm laminated, black on white tape or allow mismatch"
+    );
+    let loaded = TapeSpec {
+        media: MediaKind::NonLaminated,
+        ..TapeSpec::laminated(12.0, Color::White, Color::Black)
+    };
+    let issues = validate(&t, &p, Some(&loaded));
+    assert!(!has_errors(&issues));
+    assert!(codes(&issues).contains(&IssueCode::TapeAttributeMismatch));
+    // HS 11.7 mm prints pins 31..97, 12 mm tape 29..99: a width mismatch.
+    let loaded = TapeSpec {
+        media: MediaKind::HeatShrink,
+        ..TapeSpec::laminated(11.7, Color::White, Color::Black)
+    };
+    let mut any_media = t.clone();
+    any_media.requirements.enforce_media = false;
+    let issues = validate(&any_media, &p, Some(&loaded));
+    assert!(
+        issues.iter().any(|i| i.code == IssueCode::TapeMismatch
+            && i.message
+                .starts_with("Expected tape width 12 mm, loaded 11.7 mm")),
+        "{issues:?}"
     );
     let mut relaxed = t.clone();
     relaxed.requirements.enforce_tape_color = false;

@@ -3,6 +3,8 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::profile::DeviceProfile;
+
 /// Widths closer than this count as equal; catalogue widths such as 3.5 mm
 /// arrive from JSON and from printer status as slightly different floats.
 pub const WIDTH_TOLERANCE_MM: f64 = 0.05;
@@ -337,11 +339,29 @@ impl fmt::Display for TapeMismatch {
     }
 }
 
+impl TapeMismatch {
+    /// Returns whether a print may proceed on the loaded tape when the user
+    /// accepts the difference. Another print width misplaces the content,
+    /// so it never may; media and colours only change the look.
+    pub fn is_overridable(&self) -> bool {
+        !matches!(self, TapeMismatch::Width { .. })
+    }
+}
+
 impl Requirements {
-    /// Returns the enforced attributes in which `loaded` differs from `target`.
-    pub fn mismatches(&self, target: &TapeSpec, loaded: &TapeSpec) -> Vec<TapeMismatch> {
+    /// Returns the attributes in which `loaded` differs from `target` on
+    /// `profile`: the print width always (see
+    /// [`DeviceProfile::same_print_width`]), media and colours when
+    /// enforced. A tube with the print width of a flat tape differs only
+    /// in media.
+    pub fn mismatches(
+        &self,
+        profile: &DeviceProfile,
+        target: &TapeSpec,
+        loaded: &TapeSpec,
+    ) -> Vec<TapeMismatch> {
         let mut out = Vec::new();
-        if !widths_match(target.width_mm, loaded.width_mm) {
+        if !profile.same_print_width(target, loaded) {
             out.push(TapeMismatch::Width {
                 expected_mm: target.width_mm,
                 loaded_mm: loaded.width_mm,
@@ -394,18 +414,77 @@ mod tests {
     fn mismatches_respect_flags() {
         let target = TapeSpec::laminated(12.0, Color::White, Color::Black);
         let loaded = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+        let p = crate::pt_p750w();
         let strict = Requirements::default();
-        assert_eq!(strict.mismatches(&target, &loaded).len(), 1);
+        assert_eq!(strict.mismatches(&p, &target, &loaded).len(), 1);
         let relaxed = Requirements {
             enforce_tape_color: false,
             ..Requirements::default()
         };
-        assert!(relaxed.mismatches(&target, &loaded).is_empty());
+        assert!(relaxed.mismatches(&p, &target, &loaded).is_empty());
         let wide = TapeSpec::laminated(24.0, Color::White, Color::Black);
         assert!(matches!(
-            relaxed.mismatches(&target, &wide)[0],
+            relaxed.mismatches(&p, &target, &wide)[0],
             TapeMismatch::Width { .. }
         ));
+    }
+
+    #[test]
+    fn mismatch_levels() {
+        let p = crate::pt_p750w();
+        let target = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+        let strict = Requirements::default();
+        let relaxed = Requirements {
+            enforce_media: false,
+            enforce_tape_color: false,
+            enforce_text_color: false,
+        };
+        let overridable = |r: &Requirements, target: &TapeSpec, loaded: &TapeSpec| {
+            r.mismatches(&p, target, loaded)
+                .iter()
+                .map(TapeMismatch::is_overridable)
+                .collect::<Vec<_>>()
+        };
+
+        // Media and colours: overridable, and only when enforced.
+        let fabric = TapeSpec {
+            media: MediaKind::Fabric,
+            ..TapeSpec::laminated(12.0, Color::White, Color::Red)
+        };
+        assert_eq!(overridable(&strict, &target, &fabric), [true, true, true]);
+        assert!(relaxed.mismatches(&p, &target, &fabric).is_empty());
+        assert_eq!(
+            strict.mismatches(&p, &target, &fabric)[1].to_string(),
+            "Expected yellow tape, loaded white"
+        );
+
+        // Print width: refused, whatever the flags.
+        let narrow = TapeSpec::laminated(9.0, Color::Yellow, Color::Black);
+        assert_eq!(overridable(&relaxed, &target, &narrow), [false]);
+
+        // HS 17.7 mm prints 106 pins, 18 mm tape 112: another print width.
+        let tube = |media, width| TapeSpec {
+            media,
+            ..TapeSpec::laminated(width, Color::White, Color::Black)
+        };
+        let t18 = TapeSpec::laminated(18.0, Color::White, Color::Black);
+        assert!(matches!(
+            relaxed.mismatches(&p, &t18, &tube(MediaKind::HeatShrink, 17.7))[..],
+            [TapeMismatch::Width { .. }]
+        ));
+        // HS 2:1 23.6 mm and 24 mm tape share pins 0..128: only the media
+        // differs, and only when enforced.
+        let t24 = TapeSpec::laminated(24.0, Color::White, Color::Black);
+        let hs24 = tube(MediaKind::HeatShrink, 23.6);
+        assert!(relaxed.mismatches(&p, &t24, &hs24).is_empty());
+        assert_eq!(overridable(&strict, &t24, &hs24), [true]);
+        // HS 3:1 11.2 mm prints like 9 mm tape.
+        let t9 = TapeSpec::laminated(9.0, Color::White, Color::Black);
+        assert!(
+            relaxed
+                .mismatches(&p, &t9, &tube(MediaKind::HeatShrink3To1, 11.2))
+                .is_empty()
+        );
     }
 
     #[test]

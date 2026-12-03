@@ -24,6 +24,10 @@ pub enum AppError {
     /// Loaded tape does not satisfy the template; nothing was sent.
     #[error("[tape mismatch]: {0}")]
     Tape(String),
+    /// Type and colours of the loaded tape are unknown while the template
+    /// enforces them; printing with `allow_tape_mismatch` proceeds.
+    #[error("[tape mismatch]: {0}")]
+    TapeUnconfirmed(String),
     /// Loaded tape cannot be read, e.g. while the printer is stopped.
     #[error("[tape error]: {0}")]
     TapeRead(String),
@@ -54,8 +58,16 @@ impl AppError {
     pub fn is_refusal(&self) -> bool {
         matches!(
             self,
-            Self::Tape(_) | Self::Printer(stripsmith_printer::Error::TapeMismatch { .. })
+            Self::Tape(_)
+                | Self::TapeUnconfirmed(_)
+                | Self::Printer(stripsmith_printer::Error::TapeMismatch { .. })
         )
+    }
+
+    /// Returns whether printing with `allow_tape_mismatch` avoids the
+    /// error.
+    pub fn is_overridable(&self) -> bool {
+        matches!(self, Self::TapeUnconfirmed(_))
     }
 
     pub fn usage(msg: impl Into<String>) -> Self {

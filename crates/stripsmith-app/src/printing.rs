@@ -8,8 +8,8 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 use stripsmith_model::{
-    Color, DeviceProfile, MediaKind, Severity, TapeFamily, TapeProduct, TapeSpec, Template,
-    has_errors, validate, widths_match,
+    Color, DeviceProfile, MediaKind, Severity, TapeFamily, TapeMismatch, TapeProduct, TapeSpec,
+    Template, validate, widths_match,
 };
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{
@@ -532,15 +532,42 @@ pub struct LoadedTape {
 /// Resolves the tape printing checks `template` against, from a probe
 /// answer (`None`: no status channel) and the printer's state file. The
 /// status block is the first source; the confirmed tape counts only
-/// without one. Refuses with `[tape mismatch]` when the template enforces
-/// media or colours, the printer reports only a width and no tape of that
-/// width is confirmed.
+/// without one. Refuses with [`AppError::TapeUnconfirmed`] when the
+/// template enforces media or colours, the printer reports only a width
+/// and no tape of that width is confirmed; with `allow_tape_mismatch` it
+/// warns instead and assumes the template's tape at that width.
 pub fn loaded_tape(
     template: &Template,
     status: Option<&ProbeResult>,
     state: &PrinterStateFile,
+    allow_tape_mismatch: bool,
     warnings: &mut Vec<Warning>,
 ) -> Result<LoadedTape> {
+    let (loaded, unconfirmed) = resolve_tape(template, status, state, warnings);
+    match unconfirmed {
+        Some(e) if !allow_tape_mismatch => Err(e),
+        Some(_) => {
+            warnings.push(Warning::new(
+                "tape",
+                format!(
+                    "Unconfirmed tape colours for {} mm tape: colours not checked",
+                    Mm(loaded.spec.width_mm)
+                ),
+            ));
+            Ok(loaded)
+        }
+        None => Ok(loaded),
+    }
+}
+
+/// Resolves the loaded tape as [`loaded_tape`] does; the error is the
+/// refusal of unconfirmed colours, which an override may skip.
+fn resolve_tape(
+    template: &Template,
+    status: Option<&ProbeResult>,
+    state: &PrinterStateFile,
+    warnings: &mut Vec<Warning>,
+) -> (LoadedTape, Option<AppError>) {
     let detected = detected_width(status, warnings);
     let detected_tape = status.and_then(|s| s.loaded_tape.clone());
     let width = detected.unwrap_or(template.tape.width_mm);
@@ -577,36 +604,204 @@ pub fn loaded_tape(
     let req = &template.requirements;
     let enforces = req.enforce_media || req.enforce_tape_color || req.enforce_text_color;
     let width_ok = widths_match(width, template.tape.width_mm);
-    if detected_tape.is_none() && detected.is_some() && confirmed.is_none() && enforces && width_ok
-    {
-        return Err(AppError::Tape(format!(
-            "Unconfirmed tape colours for {} mm tape: run `stripsmith tape set`",
-            Mm(width)
-        )));
-    }
-    Ok(LoadedTape {
-        spec,
-        source,
-        media,
-    })
+    // Colours unknown, not known to be wrong: the same override as an
+    // attribute mismatch lets the print proceed.
+    let unconfirmed = (detected_tape.is_none()
+        && detected.is_some()
+        && confirmed.is_none()
+        && enforces
+        && width_ok)
+        .then(|| {
+            AppError::TapeUnconfirmed(format!(
+                "Unconfirmed tape colours for {} mm tape: run `stripsmith tape set` or allow mismatch",
+                Mm(width)
+            ))
+        });
+    (
+        LoadedTape {
+            spec,
+            source,
+            media,
+        },
+        unconfirmed,
+    )
 }
 
 /// Tape check of a template against a printer, without contacting it.
 #[derive(Debug)]
 pub struct TapeCheck {
-    /// Loaded tape, or the refusal of [`loaded_tape`].
+    /// Loaded tape, or the refusal of [`loaded_tape`] without override.
     pub loaded: Result<LoadedTape>,
-    /// Model validation against the loaded tape; error severity refuses
-    /// the job.
+    /// Model validation against the loaded tape (with unconfirmed colours,
+    /// the template's tape at the detected width). Error severity refuses
+    /// the job; `tape_attribute_mismatch` refuses it without override.
     pub issues: Vec<Issue>,
     pub warnings: Vec<Warning>,
+    /// Width, type and colour of the loaded tape, one result each.
+    pub checks: TapeChecks,
+}
+
+/// Result of one tape check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    /// The loaded tape satisfies the template.
+    Ok,
+    /// The loaded tape differs. A width refuses the print; type and colour
+    /// refuse it unless the print allows tape mismatches.
+    Wrong,
+    /// Enforced, but the printer reports only a width and nothing is
+    /// confirmed; refuses unless the print allows tape mismatches.
+    Unconfirmed,
+    /// The template does not enforce it.
+    NotChecked,
+    /// The loaded tape is unknown (no status channel); printing does not
+    /// check it.
+    Unknown,
+}
+
+/// One tape check with its explanation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TapeCheckRow {
+    pub state: CheckState,
+    /// Template and loaded values, or the mismatch and what to switch to.
+    pub detail: String,
+}
+
+/// Tape checks of a template against the loaded tape: print width
+/// (refuses), type and colour (refuse unless overridden).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TapeChecks {
+    pub width: TapeCheckRow,
+    /// Media: laminated, fabric, heat-shrink tube, …
+    pub media: TapeCheckRow,
+    /// Tape and text colour.
+    pub colour: TapeCheckRow,
+}
+
+impl TapeChecks {
+    /// Returns the checks of `template` against `loaded` on `profile`.
+    /// `unconfirmed`: the printer reports only a width and the colours
+    /// refuse printing until confirmed.
+    fn new(
+        template: &Template,
+        profile: &DeviceProfile,
+        loaded: &LoadedTape,
+        width_known: bool,
+        unconfirmed: bool,
+    ) -> Self {
+        let req = &template.requirements;
+        let target = &template.tape;
+        let l = &loaded.spec;
+        let attrs_known = loaded.source != TapeSource::Assumed;
+        let mismatches = req.mismatches(profile, target, l);
+        let switch = req.describe_target(target);
+        let row = |state, detail: String| TapeCheckRow { state, detail };
+        let wrong = |pick: &dyn Fn(&TapeMismatch) -> bool, suffix: &str| {
+            let lines: Vec<String> = mismatches
+                .iter()
+                .filter(|m| pick(m))
+                .map(ToString::to_string)
+                .collect();
+            (!lines.is_empty())
+                .then(|| format!("{}: switch to {switch} tape{suffix}", lines.join("; ")))
+        };
+        let width = if !width_known {
+            row(
+                CheckState::Unknown,
+                "Unknown loaded tape width: checked by the printer only".to_owned(),
+            )
+        } else {
+            match wrong(&|m| matches!(m, TapeMismatch::Width { .. }), "") {
+                Some(d) => row(CheckState::Wrong, d),
+                None => row(
+                    CheckState::Ok,
+                    format!(
+                        "Template {} mm, loaded {} mm: same print width",
+                        Mm(target.width_mm),
+                        Mm(l.width_mm)
+                    ),
+                ),
+            }
+        };
+        let attribute = |enforced: bool,
+                         what: &str,
+                         pick: &dyn Fn(&TapeMismatch) -> bool,
+                         template_value: String,
+                         loaded_value: String| {
+            if !enforced {
+                row(
+                    CheckState::NotChecked,
+                    format!("Template does not enforce {what}"),
+                )
+            } else if unconfirmed {
+                row(
+                    CheckState::Unconfirmed,
+                    format!(
+                        "Unconfirmed {what} of loaded tape: confirm the tape or allow mismatch"
+                    ),
+                )
+            } else if !attrs_known {
+                row(
+                    CheckState::Unknown,
+                    format!("Unknown {what} of loaded tape: not checked"),
+                )
+            } else {
+                match wrong(pick, " or allow mismatch") {
+                    Some(d) => row(CheckState::Wrong, d),
+                    None => row(
+                        CheckState::Ok,
+                        format!("Template {template_value}, loaded {loaded_value}"),
+                    ),
+                }
+            }
+        };
+        let colours = |t: &TapeSpec| format!("{} on {}", t.text_color, t.tape_color);
+        Self {
+            width,
+            media: attribute(
+                req.enforce_media,
+                "type",
+                &|m| matches!(m, TapeMismatch::Media { .. }),
+                target.media.to_string(),
+                l.media.to_string(),
+            ),
+            colour: attribute(
+                req.enforce_tape_color || req.enforce_text_color,
+                "colours",
+                &|m| {
+                    matches!(
+                        m,
+                        TapeMismatch::TapeColor { .. } | TapeMismatch::TextColor { .. }
+                    )
+                },
+                colours(target),
+                colours(l),
+            ),
+        }
+    }
 }
 
 impl TapeCheck {
-    /// Returns whether printing would refuse the job: a tape refusal or an
-    /// issue with error severity.
-    pub fn refused(&self) -> bool {
-        self.loaded.is_err() || crate::issue::has_errors(&self.issues)
+    /// Returns whether printing would refuse the job, with
+    /// `allow_tape_mismatch` as in [`PrintOptions`]: an issue with error
+    /// severity, or without override an unconfirmed tape or an attribute
+    /// mismatch.
+    pub fn refused(&self, allow_tape_mismatch: bool) -> bool {
+        let tape_refused = match &self.loaded {
+            Ok(_) => false,
+            Err(e) => !(allow_tape_mismatch && e.is_overridable()),
+        };
+        tape_refused
+            || crate::issue::has_errors(&self.issues)
+            || (!allow_tape_mismatch && self.issues.iter().any(Issue::needs_tape_override))
+    }
+
+    /// Returns whether a refusal of the job goes away with
+    /// `allow_tape_mismatch`, i.e. only overridable tape differences
+    /// refuse it.
+    pub fn needs_override(&self) -> bool {
+        self.refused(false) && !self.refused(true)
     }
 }
 
@@ -620,18 +815,25 @@ pub fn tape_check(
     state: &PrinterStateFile,
 ) -> TapeCheck {
     let mut warnings = Vec::new();
-    let loaded = loaded_tape(template, status, state, &mut warnings);
-    let issues = match &loaded {
-        Ok(l) => validate(template, profile, Some(&l.spec))
-            .into_iter()
-            .map(Issue::from_validation)
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let (loaded, unconfirmed) = resolve_tape(template, status, state, &mut warnings);
+    let issues = validate(template, profile, Some(&loaded.spec))
+        .into_iter()
+        .map(Issue::from_validation)
+        .collect();
+    let width_known =
+        loaded.source != TapeSource::Assumed || status.is_some_and(|s| s.loaded_width_mm.is_some());
+    let checks = TapeChecks::new(
+        template,
+        profile,
+        &loaded,
+        width_known,
+        unconfirmed.is_some(),
+    );
     TapeCheck {
-        loaded,
+        loaded: unconfirmed.map_or(Ok(loaded), Err),
         issues,
         warnings,
+        checks,
     }
 }
 
@@ -656,6 +858,10 @@ pub struct PrintOptions {
     pub no_half_cut: bool,
     /// Prints outside a session and ends the job with feed and cut.
     pub auto: bool,
+    /// Prints on the loaded tape although an enforced media or colour
+    /// differs (`tape_attribute_mismatch`) or the colours are unconfirmed.
+    /// Width and tube versus flat tape still refuse.
+    pub allow_tape_mismatch: bool,
 }
 
 /// Whether the printer confirmed the end of the job.
@@ -671,8 +877,8 @@ pub enum Completion {
 /// Job sent by [`print`].
 #[derive(Debug, Clone, Serialize)]
 pub struct PrintedJob {
-    /// Whether a `finish` job followed (`auto`): the last label is fed and
-    /// cut.
+    /// Whether the job ended with feed and cut (`auto`): the last label is
+    /// cut off.
     pub finished: bool,
     pub labels: usize,
     pub tape_width_mm: f64,
@@ -724,6 +930,7 @@ fn prepare(
     input: PrintInput<'_>,
     printer: &mut BrotherPt,
     state: &PrinterStateFile,
+    allow_tape_mismatch: bool,
     renderer: &mut Renderer,
     notes: &mut Vec<Note>,
 ) -> Result<Option<Prepared>> {
@@ -735,7 +942,13 @@ fn prepare(
 
     let mut warnings = Vec::new();
     let status = probe_ready(printer, &mut warnings)?;
-    let resolved = loaded_tape(&template, status.as_ref(), state, &mut warnings);
+    let resolved = loaded_tape(
+        &template,
+        status.as_ref(),
+        state,
+        allow_tape_mismatch,
+        &mut warnings,
+    );
     push_warnings(notes, warnings);
     let LoadedTape {
         spec: loaded,
@@ -761,13 +974,15 @@ fn prepare(
         }
         rendered.push(label);
     }
-    let issues = validate(&template, &profile, Some(&loaded));
-    let refused = !ok || has_errors(&issues);
-    notes.extend(
-        issues
-            .into_iter()
-            .map(|i| Note::Issue(Issue::from_validation(i))),
-    );
+    let issues: Vec<Issue> = validate(&template, &profile, Some(&loaded))
+        .into_iter()
+        .map(Issue::from_validation)
+        .collect();
+    // An overridden attribute mismatch stays in the notes as a warning.
+    let refused = !ok
+        || crate::issue::has_errors(&issues)
+        || (!allow_tape_mismatch && issues.iter().any(Issue::needs_tape_override));
+    notes.extend(issues.into_iter().map(Note::Issue));
     if refused {
         return Ok(None);
     }
@@ -782,7 +997,7 @@ fn prepare(
 
 /// Prints all rows as one job, one label per row. In a session the job
 /// chains, so its last label waits in the printer; with `opts.auto` the job
-/// needs no session and ends with the printer's own feed and cut.
+/// needs no session and its last page feeds and cuts, with no finish page.
 ///
 /// `input` runs after the session check and before the printer probe, so a
 /// missing session is reported before any template or data error.
@@ -807,7 +1022,15 @@ pub fn print<'a>(
     }
     let mut driver = open(&target)?;
     let mut notes = Vec::new();
-    let Some(p) = prepare(input()?, &mut driver, &state, renderer, &mut notes)? else {
+    let Some(p) = prepare(
+        input()?,
+        &mut driver,
+        &state,
+        opts.allow_tape_mismatch,
+        renderer,
+        &mut notes,
+    )?
+    else {
         return Ok(PrintOutcome { notes, job: None });
     };
     let mut warnings = Vec::new();
@@ -826,10 +1049,11 @@ pub fn print<'a>(
         })
         .collect();
     let half_cut = p.template.half_cut && p.loaded.media.supports_half_cut() && !opts.no_half_cut;
-    // `auto` chains too: a non-chained job's final feed wastes as much tape
-    // as the finish piece (plan.md "Verification run 2").
+    // `auto` chains all pages but the last, which feeds and full-cuts after
+    // itself: a separate finish page would come out as a loose blank piece.
     let job = JobOptions {
         chain: true,
+        feed_and_cut: opts.auto,
         cut: if half_cut {
             CutMode::HalfCut
         } else {
@@ -837,29 +1061,22 @@ pub fn print<'a>(
         },
         high_res: false,
         media: p.media.clone(),
-        tape_width_mm: p.template.tape.width_mm,
+        // The width check passed, so the loaded tape prints like the
+        // template's; its own nominal width selects the pin table entry
+        // (HS 23.6 mm for a 24 mm template).
+        tape_width_mm: p.loaded.width_mm,
     };
     let report = driver.print(&labels, &job)?;
     warnings.extend(report.warnings.iter().map(|w| Warning::new("printer", w)));
-    let mut completion = report.completion;
     if opts.auto {
-        // Tracked before the finish job so a failure leaves the label
-        // recorded as in the printer for a later `finish`.
-        state.chain_open = true;
-        state.chain_tape_width_mm = Some(p.template.tape.width_mm);
-        state.chain_media = p.media.clone();
-        store.save(&state)?;
-        let fin = driver.finish(&job)?;
-        warnings.extend(fin.warnings.iter().map(|w| Warning::new("printer", w)));
-        if fin.completion != stripsmith_printer::Completion::Confirmed {
-            completion = fin.completion;
-        }
+        // The job pushed out any label left by an earlier chain and cut
+        // after its own last label.
         state.chain_open = false;
         state.chain_tape_width_mm = None;
         state.chain_media = None;
     } else {
         state.chain_open = true;
-        state.chain_tape_width_mm = Some(p.template.tape.width_mm);
+        state.chain_tape_width_mm = Some(p.loaded.width_mm);
         state.chain_media = p.media.clone();
         if let Some(s) = &mut state.session {
             s.labels_printed += report.pages as u64;
@@ -873,8 +1090,8 @@ pub fn print<'a>(
         job: Some(PrintedJob {
             finished: opts.auto,
             labels: report.pages,
-            tape_width_mm: p.template.tape.width_mm,
-            completion: match completion {
+            tape_width_mm: p.loaded.width_mm,
+            completion: match report.completion {
                 stripsmith_printer::Completion::Confirmed => Completion::Confirmed,
                 stripsmith_printer::Completion::Unconfirmed => Completion::Unconfirmed,
             },

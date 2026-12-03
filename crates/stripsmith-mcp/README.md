@@ -98,8 +98,12 @@ fails with `[mcp error]`): `printer_status` (state, reasons and the tape
 detected from the printer's status block), `set_loaded_tape {product?, width_mm?, media?,
 tape_color?, text_color?}` (fallback when no status block is served),
 `start_session`,
-`print_labels {doc, rows?, printer?, full_cut?}`, `finish_session
-{printer?, defer?}`, `print_auto {doc, rows?, printer?}`.
+`print_labels {doc, rows?, printer?, full_cut?, allow_tape_mismatch?}`,
+`finish_session {printer?, defer?}`, `print_auto {doc, rows?, printer?,
+allow_tape_mismatch?}`. A loaded tape with another print width refuses the
+job; a different enforced tape type or colour (`tape_attribute_mismatch`,
+a warning) refuses it unless `allow_tape_mismatch` is true, which the
+client sets only after asking the user.
 
 Failures are tool errors with text `[code]: message`, e.g.
 `[workspace error]: Unknown document `doc-9``.

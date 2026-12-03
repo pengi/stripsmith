@@ -12,7 +12,7 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
     Completion, PrintOptions, PrintOutcome, PrintSnapshot, PrinterStore, Row, StartOutcome,
-    tape_check,
+    TapeCheck, tape_check,
 };
 use stripsmith_model::{Severity, Template};
 use stripsmith_printer::error::Mm;
@@ -23,7 +23,7 @@ use crate::files::{dialog_frame, primary_button, secondary_button};
 use crate::printer_panel::PrinterPanel;
 use crate::state::Editor;
 use crate::task::Task;
-use crate::theme;
+use crate::{tape_legend, theme};
 
 /// Labels drawn in the preview strip; longer batches show the first ones.
 const PREVIEW_LIMIT: usize = 24;
@@ -98,6 +98,9 @@ pub struct PrintDialog {
     pub to: usize,
     pub cut: CutChoice,
     pub mode: PrintMode,
+    /// "Print on loaded tape anyway": overrides a type or colour mismatch.
+    /// Cleared on each opening.
+    pub allow_mismatch: bool,
     job: Option<Task<JobReport>>,
     /// Report of the last job.
     pub report: Option<JobReport>,
@@ -115,6 +118,7 @@ impl Default for PrintDialog {
             to: 1,
             cut: CutChoice::HalfCut,
             mode: PrintMode::PrintAndCut,
+            allow_mismatch: false,
             job: None,
             report: None,
             preview: None,
@@ -128,6 +132,7 @@ impl PrintDialog {
     pub fn show_dialog(&mut self, session_open: bool, rows: usize) {
         self.open = true;
         self.report = None;
+        self.allow_mismatch = false;
         if session_open {
             self.mode = PrintMode::KeepInPrinter;
         }
@@ -227,11 +232,13 @@ fn start_notes(out: &StartOutcome, notes: &mut Vec<String>) {
 /// Runs the job: "Keep in printer" opens a session if needed and prints
 /// chained; "Print and cut" prints one job ending with feed and cut, or,
 /// inside an open session, prints chained and finishes the session.
+/// `allow_mismatch` prints despite a type or colour mismatch.
 pub fn run_job(
     printer: &str,
     snapshot: PrintSnapshot,
     half_cut: bool,
     mode: PrintMode,
+    allow_mismatch: bool,
 ) -> JobReport {
     let mut notes = Vec::new();
     let fail = |notes: Vec<String>, e: stripsmith_app::AppError| JobReport {
@@ -242,6 +249,7 @@ pub fn run_job(
         device: None,
         no_half_cut: !half_cut,
         auto: false,
+        allow_tape_mismatch: allow_mismatch,
     };
     let session_open = match PrinterStore::unlocked(printer).load() {
         Ok(s) => s.session.is_some(),
@@ -311,11 +319,12 @@ fn start_job(
     };
     let n = snapshot.rows.len();
     let mode = d.mode;
+    let allow = d.allow_mismatch;
     d.report = None;
     d.job = Some(Task::spawn(
         ctx,
         format!("Printing {n} label{}", if n == 1 { "" } else { "s" }),
-        move || run_job(&printer, snapshot, half_cut, mode),
+        move || run_job(&printer, snapshot, half_cut, mode, allow),
     ));
 }
 
@@ -457,6 +466,48 @@ fn cut_mark(ui: &mut Ui, p: &theme::Palette, half: bool, cut: bool) {
     }
 }
 
+/// Shows the loaded tape beside the legend, then the refusals the legend
+/// does not cover (other validation errors) and the tape warnings.
+fn tape_check_text(ui: &mut Ui, p: &theme::Palette, c: &TapeCheck) {
+    let spec = c
+        .loaded
+        .as_ref()
+        .ok()
+        .map(|l| stripsmith_app::describe_spec(&l.spec));
+    match (&c.loaded, spec) {
+        (Ok(_), Some(spec)) if !c.refused(false) => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}  Ready: {spec}", icon::CHECK_CIRCLE)).color(p.ok),
+                )
+                .wrap(),
+            );
+        }
+        (Ok(_), Some(spec)) => {
+            ui.add(egui::Label::new(format!("Loaded: {spec}")).wrap());
+        }
+        (Err(e), _) if e.is_overridable() => {
+            ui.add(egui::Label::new("Loaded: colours unconfirmed").wrap())
+                .on_hover_text(e.to_string());
+        }
+        (Err(e), _) => {
+            ui.add(egui::Label::new(RichText::new(e.to_string()).color(p.error_text)).wrap());
+        }
+        _ => {}
+    }
+    let tape_codes = ["tape_mismatch", "tape_attribute_mismatch"];
+    for i in c
+        .issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error && !tape_codes.contains(&i.code.as_str()))
+    {
+        ui.add(egui::Label::new(RichText::new(i.to_string()).color(p.error_text)).wrap());
+    }
+    for w in &c.warnings {
+        ui.add(egui::Label::new(RichText::new(w.to_string()).small().color(p.text_weak)).wrap());
+    }
+}
+
 /// Shows the dialog when open.
 pub fn show(
     ctx: &egui::Context,
@@ -482,7 +533,12 @@ pub fn show(
         }
         _ => None,
     };
-    let refused = check.as_ref().is_some_and(|c| c.refused());
+    let needs_override = check.as_ref().is_some_and(TapeCheck::needs_override);
+    if !needs_override {
+        // A tick must not carry over to a later, different mismatch.
+        d.allow_mismatch = false;
+    }
+    let refused = check.as_ref().is_some_and(|c| c.refused(d.allow_mismatch));
     let missing: Vec<String> = indices
         .iter()
         .flat_map(|i| {
@@ -603,33 +659,21 @@ pub fn show(
                 ui.label(RichText::new("Waiting for printer status; printing checks the tape").color(p.text_weak));
             }
             Some(c) => {
-                match &c.loaded {
-                    Err(e) => {
-                        ui.add(egui::Label::new(RichText::new(e.to_string()).color(p.error_text)).wrap());
-                    }
-                    Ok(l) => {
-                        let errors: Vec<_> = c
-                            .issues
-                            .iter()
-                            .filter(|i| i.severity == Severity::Error)
-                            .collect();
-                        if errors.is_empty() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  Ready: {}",
-                                    icon::CHECK_CIRCLE,
-                                    stripsmith_app::describe_spec(&l.spec)
-                                ))
-                                .color(p.ok),
-                            );
-                        }
-                        for i in errors {
-                            ui.add(egui::Label::new(RichText::new(i.to_string()).color(p.error_text)).wrap());
-                        }
-                    }
-                }
-                for w in &c.warnings {
-                    ui.add(egui::Label::new(RichText::new(w.to_string()).small().color(p.text_weak)).wrap());
+                ui.horizontal_top(|ui| {
+                    let legend_width = 150.0;
+                    let left = (ui.available_width() - legend_width - 12.0).max(200.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(left);
+                        tape_check_text(ui, &p, c);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(legend_width);
+                        tape_legend::show(ui, &c.checks);
+                    });
+                });
+                if needs_override {
+                    ui.checkbox(&mut d.allow_mismatch, "Print on loaded tape anyway")
+                        .on_hover_text("Prints although the tape type or colour differs from the template");
                 }
             }
         }

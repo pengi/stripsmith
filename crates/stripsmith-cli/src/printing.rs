@@ -10,7 +10,7 @@ use stripsmith_app::{
     Warning, describe_spec, describe_tape, load_template, parse_sets, read_rows, renderer,
     select_rows, state_name,
 };
-use stripsmith_model::{Color, MediaKind};
+use stripsmith_model::{Color, MediaKind, Severity};
 use stripsmith_printer::ProbeSource;
 use stripsmith_printer::error::{Mm, describe_reasons};
 
@@ -268,6 +268,7 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool) -> Result<bool, AppError> 
         device: args.input.device.clone(),
         no_half_cut: args.no_half_cut,
         auto,
+        allow_tape_mismatch: args.allow_tape_mismatch,
     };
     let mut renderer = renderer(ctx.no_system_fonts);
     let out = stripsmith_app::print(ctx.printer, &opts, &mut renderer, || {
@@ -289,6 +290,13 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool) -> Result<bool, AppError> 
         eprintln!("{note}");
     }
     let Some(job) = out.job else {
+        let overridable = !out.issues().any(|i| i.severity == Severity::Error)
+            && out.issues().any(|i| i.needs_tape_override());
+        if overridable {
+            eprintln!(
+                "[print error]: Refused tape mismatch: pass --allow-tape-mismatch to print on loaded tape"
+            );
+        }
         return Ok(false);
     };
     println!(

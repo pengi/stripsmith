@@ -39,10 +39,11 @@ pub use load::{
     Loaded, load_template, missing_assets, new_template, profile_for, read_font_dirs, renderer,
 };
 pub use printing::{
-    Completion, DetectedTape, FinishAction, FinishOutcome, LoadedTape, PrintInput, PrintOptions,
-    PrintOutcome, PrintedJob, StartOutcome, StatusReport, TapeCheck, TapeSetOutcome,
-    TapeSetRequest, TapeSource, confirmed_spec, describe_spec, describe_tape, find_product, finish,
-    loaded_tape, print, start, state_name, status, tape_check, tape_set, tape_show,
+    CheckState, Completion, DetectedTape, FinishAction, FinishOutcome, LoadedTape, PrintInput,
+    PrintOptions, PrintOutcome, PrintedJob, StartOutcome, StatusReport, TapeCheck, TapeCheckRow,
+    TapeChecks, TapeSetOutcome, TapeSetRequest, TapeSource, confirmed_spec, describe_spec,
+    describe_tape, find_product, finish, loaded_tape, print, start, state_name, status, tape_check,
+    tape_set, tape_show,
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
 pub use stripsmith_render::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};

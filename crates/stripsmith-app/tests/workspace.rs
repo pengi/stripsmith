@@ -250,6 +250,20 @@ fn validate_reports_tape_mismatch_and_rows() {
         .expect("tape mismatch issue");
     assert_eq!(mismatch.source, "validation");
     assert!(mismatch.to_string().starts_with("[validation error]: "));
+    // A colour difference is a warning that printing may override.
+    let yellow = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+    let issues = ws.validate(&id, &[], Some(&yellow)).unwrap().issues;
+    let attribute = issues
+        .iter()
+        .find(|i| i.code == "tape_attribute_mismatch")
+        .expect("tape attribute mismatch issue");
+    assert!(attribute.needs_tape_override());
+    assert!(
+        attribute
+            .to_string()
+            .starts_with("[validation warning]: Expected white tape, loaded yellow"),
+        "{attribute}"
+    );
 
     let rows: Vec<_> = ["Ada", "Grace"]
         .iter()
@@ -582,32 +596,47 @@ fn tape_check_matches_print_refusals() {
     let profile = device_profile(PT_P750W_ID).unwrap();
     let state = PrinterStateFile::default();
 
-    // Status block: a yellow 12 mm tape refuses a white target.
+    // Status block: a yellow 12 mm tape refuses a white target unless the
+    // print allows the mismatch.
     let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
     probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::Yellow, Color::Black));
     probe.loaded_width_mm = Some(12.0);
     let check = tape_check(&t, &profile, Some(&probe), &state);
     assert_eq!(check.loaded.as_ref().unwrap().source, TapeSource::Detected);
-    assert!(check.refused());
-    assert!(
-        check.issues[0]
-            .to_string()
-            .starts_with("[validation error]: Expected white tape, loaded yellow"),
-        "{}",
-        check.issues[0]
+    assert!(check.refused(false));
+    assert!(!check.refused(true));
+    assert!(check.needs_override());
+    assert_eq!(
+        check.issues[0].to_string(),
+        "[validation warning]: Expected white tape, loaded yellow: \
+         switch to 12 mm laminated, black on white tape or allow mismatch"
     );
 
-    // Width only, nothing confirmed: the colours are unknown.
-    probe.loaded_tape = None;
+    // A 9 mm tape refuses even with the override.
+    probe.loaded_tape = Some(TapeSpec::laminated(9.0, Color::Yellow, Color::Black));
+    probe.loaded_width_mm = Some(9.0);
     let check = tape_check(&t, &profile, Some(&probe), &state);
+    assert!(check.refused(true));
+    assert!(!check.needs_override());
+
+    // Width only, nothing confirmed: the colours are unknown, which the
+    // override accepts too.
+    probe.loaded_tape = None;
+    probe.loaded_width_mm = Some(12.0);
+    let check = tape_check(&t, &profile, Some(&probe), &state);
+    assert!(check.refused(false));
+    assert!(!check.refused(true));
+    assert!(check.needs_override());
     assert_eq!(
         check.loaded.unwrap_err().to_string(),
-        "[tape mismatch]: Unconfirmed tape colours for 12 mm tape: run `stripsmith tape set`"
+        "[tape mismatch]: Unconfirmed tape colours for 12 mm tape: \
+         run `stripsmith tape set` or allow mismatch"
     );
 
     // No status channel: the template's tape is assumed.
     let check = tape_check(&t, &profile, None, &state);
     assert_eq!(check.loaded.as_ref().unwrap().source, TapeSource::Assumed);
-    assert!(!check.refused());
+    assert!(!check.refused(false));
+    assert!(!check.needs_override());
     assert_eq!(check.warnings.len(), 1);
 }

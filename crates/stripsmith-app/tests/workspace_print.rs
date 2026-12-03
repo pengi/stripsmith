@@ -9,7 +9,9 @@ use std::process::Command as Process;
 
 use serde_json::json;
 use stripsmith_app::{FinishAction, PrintOptions, Workspace, WorkspaceOptions, finish, start};
-use stripsmith_model::{Command, ElementKind, Frame, RectProps};
+use stripsmith_model::{Command, ElementKind, Frame, RectProps, pt_p750w};
+use stripsmith_printer::JobOptions;
+use stripsmith_printer::brother::job::encode_finish;
 
 const CHILD: &str = "STRIPSMITH_TEST_CHILD";
 
@@ -115,7 +117,8 @@ fn print_open_document_to_file_printer() {
 
     assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 3);
 
-    // A snapshot prints without the workspace: chained job plus finish.
+    // A snapshot prints without the workspace: one job whose last page
+    // feeds and cuts, no finish job.
     let snapshot = ws.print_snapshot(&id, vec![(2, rows[1].clone())]).unwrap();
     assert_eq!(snapshot.rows[0].0, 2);
     let auto = PrintOptions {
@@ -126,5 +129,169 @@ fn print_open_document_to_file_printer() {
     let job = out.job.expect("printed");
     assert!(job.finished);
     assert_eq!(job.labels, 1);
-    assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 5);
+    let bytes = std::fs::read(&dump).unwrap();
+    assert_eq!(count_jobs(&bytes), 4);
+    let last = &bytes[last_job_start(&bytes)..];
+    let finish = encode_finish(&pt_p750w(), &JobOptions::new(12.0)).unwrap();
+    assert_ne!(last, finish.bytes.as_slice(), "no finish page");
+    // ESC i K 0Ch: no chain printing; the strip keeps its half cut.
+    assert!(last.windows(4).any(|w| w == [0x1b, b'i', b'K', 0x0C]));
+    let state = stripsmith_app::PrinterStore::unlocked(&sanitized(&uri))
+        .load()
+        .unwrap();
+    assert!(!state.chain_open, "auto leaves no chain open");
+
+    // Two rows auto: one job of two pages.
+    let out = ws.print(&id, printer, &rows, &auto).unwrap();
+    assert_eq!(out.job.unwrap().labels, 2);
+    let bytes = std::fs::read(&dump).unwrap();
+    assert_eq!(count_jobs(&bytes), 5);
+    let last = &bytes[last_job_start(&bytes)..];
+    assert_eq!(
+        last.windows(3).filter(|w| *w == [0x1b, b'i', b'z']).count(),
+        2
+    );
+}
+
+/// Returns the offset of the last job start in a dump.
+fn last_job_start(dump: &[u8]) -> usize {
+    let mut marker = vec![0u8; 100];
+    marker.extend([0x1b, b'@']);
+    dump.windows(marker.len())
+        .rposition(|w| w == marker.as_slice())
+        .unwrap()
+}
+
+/// Returns the state name of a printer URI, as `stripsmith` derives it.
+fn sanitized(uri: &str) -> String {
+    uri.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Prints a 12 mm document with the fake probe reporting `probe`.
+fn tape_child(name: &str, probe: &str) -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        return Some(Path::new(&dir).join("dump.bin"));
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let out = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, dir.path())
+        .env("STRIPSMITH_STATE_DIR", dir.path().join("state"))
+        .env("STRIPSMITH_CONFIG_DIR", dir.path().join("config"))
+        .env("STRIPSMITH_FAKE_PROBE", probe)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    None
+}
+
+fn rect_document(ws: &mut Workspace, width: f64) -> stripsmith_app::DocId {
+    let id = ws.new_document(width, "t");
+    ws.apply(
+        &id,
+        vec![Command::AddElement {
+            kind: ElementKind::Rect(RectProps::default()),
+            frame: Frame::new(0.0, 0.0, 10.0, 5.0),
+            name: None,
+            id: None,
+            index: None,
+        }],
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn tape_attribute_mismatch_needs_override() {
+    let Some(dump) = tape_child(
+        "tape_attribute_mismatch_needs_override",
+        "state=idle,tape=12:fabric:yellow:black",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump.display());
+    let printer = Some(uri.as_str());
+    let mut ws = Workspace::new(WorkspaceOptions {
+        system_fonts: false,
+        font_dirs: Vec::new(),
+    })
+    .unwrap();
+    let id = rect_document(&mut ws, 12.0);
+    let auto = PrintOptions {
+        auto: true,
+        ..PrintOptions::default()
+    };
+
+    // Fabric and yellow for a laminated white template: refused.
+    let out = ws.print(&id, printer, &[], &auto).unwrap();
+    assert!(out.job.is_none());
+    let overridable: Vec<_> = out.issues().filter(|i| i.needs_tape_override()).collect();
+    assert_eq!(overridable.len(), 2, "{:?}", out.notes);
+    assert!(!dump.exists(), "nothing sent");
+
+    // Overridden: printed on the fabric tape, warnings kept.
+    let allow = PrintOptions {
+        allow_tape_mismatch: true,
+        ..auto.clone()
+    };
+    let out = ws.print(&id, printer, &[], &allow).unwrap();
+    assert_eq!(out.job.as_ref().unwrap().labels, 1);
+    assert_eq!(out.issues().filter(|i| i.needs_tape_override()).count(), 2);
+    assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 1);
+
+    // Another print width refuses even with the override.
+    let id9 = rect_document(&mut ws, 9.0);
+    let out = ws.print(&id9, printer, &[], &allow).unwrap();
+    assert!(out.job.is_none());
+    assert!(out.issues().any(|i| i.code == "tape_mismatch"));
+    assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 1);
+}
+
+#[test]
+fn tube_with_tape_print_width_is_overridable() {
+    // HS 2:1 23.6 mm prints pins 0..128 like 24 mm tape.
+    let Some(dump) = tape_child(
+        "tube_with_tape_print_width_is_overridable",
+        "state=idle,tape=23.6:heat_shrink:white:black",
+    ) else {
+        return;
+    };
+    let uri = format!("file://{}", dump.display());
+    let printer = Some(uri.as_str());
+    let mut ws = Workspace::new(WorkspaceOptions {
+        system_fonts: false,
+        font_dirs: Vec::new(),
+    })
+    .unwrap();
+    let id = rect_document(&mut ws, 24.0);
+    let allow = PrintOptions {
+        auto: true,
+        allow_tape_mismatch: true,
+        ..PrintOptions::default()
+    };
+    let out = ws.print(&id, printer, &[], &allow).unwrap();
+    let job = out.job.clone().expect("printed");
+    assert_eq!(job.tape_width_mm, 23.6);
+    assert!(out.issues().any(|i| i.needs_tape_override()));
+    let bytes = std::fs::read(&dump).unwrap();
+    // ESC i z: media 11h (HS 2:1), full cut on the tube.
+    assert!(
+        bytes
+            .windows(5)
+            .any(|w| w[..3] == [0x1b, b'i', b'z'] && w[4] == 0x11)
+    );
+    assert!(!bytes.windows(4).any(|w| w == [0x1b, b'i', b'K', 0x04]));
 }

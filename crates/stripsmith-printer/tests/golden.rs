@@ -125,6 +125,18 @@ fn three_labels_half_cut_chain() {
     );
 }
 
+/// Half-cut strip that ends with feed and cut (`stripsmith auto`): the last
+/// page has no chain printing, auto cut with `ESC i A 1` and no half cut.
+#[test]
+fn three_labels_half_cut_feed_and_cut() {
+    let labels: Vec<_> = (1..=3).map(|n| label_bitmap(20.0, 2.0, 2.0, n)).collect();
+    let o = JobOptions {
+        feed_and_cut: true,
+        ..opts(true, true)
+    };
+    check_golden("three_half_cut_feed_and_cut", &run(&labels, (2.0, 2.0), &o));
+}
+
 #[test]
 fn three_labels_without_chain() {
     let labels: Vec<_> = (1..=3).map(|n| label_bitmap(20.0, 2.0, 2.0, n)).collect();

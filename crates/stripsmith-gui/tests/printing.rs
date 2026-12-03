@@ -187,9 +187,9 @@ fn adapt_to_loaded_tape_is_one_undo_step() {
 }
 
 #[test]
-fn print_and_cut_sends_chained_job_and_finish() {
+fn print_and_cut_sends_one_job() {
     let Some(dir) = in_child(
-        "print_and_cut_sends_chained_job_and_finish",
+        "print_and_cut_sends_one_job",
         "state=idle,tape=12:laminated:white:black",
     ) else {
         return;
@@ -198,6 +198,10 @@ fn print_and_cut_sends_chained_job_and_finish() {
     open_print_dialog(&mut h);
     assert_eq!(h.state().print.mode, PrintMode::PrintAndCut);
     h.get_by_label_contains("Ready: 12 mm laminated");
+    for row in ["Width ok", "Type ok", "Colour ok"] {
+        h.get_by_label_contains(row);
+    }
+    assert!(h.query_by_label("Print on loaded tape anyway").is_none());
     assert!(!dump_path(&dir).exists(), "nothing sent before Print");
     print_and_wait(&mut h);
     let report = h.state().print.report.clone().unwrap();
@@ -208,7 +212,8 @@ fn print_and_cut_sends_chained_job_and_finish() {
         ),
         "{report:?}"
     );
-    assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 2);
+    // The last page feeds and cuts: no finish job follows.
+    assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 1);
     let state = PrinterStore::unlocked(PRINTER).load().unwrap();
     assert!(state.session.is_none() && !state.chain_open);
 }
@@ -268,8 +273,11 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
     };
     let mut h = setup(&dir, 3);
     open_print_dialog(&mut h);
-    h.get_by_label_contains(
-        "[validation error]: Expected tape width 12 mm, loaded 9 mm: switch to 12 mm laminated, black on white tape",
+    h.get_by_label_contains("Wrong width");
+    h.get_by_label_contains("Wrong colour");
+    assert!(
+        h.query_by_label("Print on loaded tape anyway").is_none(),
+        "no override for another print width"
     );
     assert!(
         h.get_by_role_and_label(Role::Button, "Print")
@@ -282,7 +290,7 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
     let editor = &h.state().editor;
     let rows = vec![(1, editor.data.rows[0].clone())];
     let snapshot = editor.ws().print_snapshot(&editor.doc, rows).unwrap();
-    let report = run_job(PRINTER, snapshot, true, PrintMode::PrintAndCut);
+    let report = run_job(PRINTER, snapshot, true, PrintMode::PrintAndCut, true);
     assert_eq!(report.result, JobResult::Refused);
     assert!(
         report
@@ -292,6 +300,52 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
         "{report:?}"
     );
     assert!(!dump_path(&dir).exists(), "no bytes written");
+}
+
+#[test]
+fn colour_mismatch_prints_after_override() {
+    let Some(dir) = in_child(
+        "colour_mismatch_prints_after_override",
+        "state=idle,tape=12:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 2);
+    open_print_dialog(&mut h);
+    h.get_by_label_contains("Width ok");
+    h.get_by_label_contains("Type ok");
+    h.get_by_label_contains("Wrong colour");
+    let print_disabled = |h: &Harness<'_, StripsmithApp>| {
+        h.get_by_role_and_label(Role::Button, "Print")
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(print_disabled(&h), "refused without override");
+    h.get_by_label("Print on loaded tape anyway").click();
+    h.run();
+    assert!(h.state().print.allow_mismatch);
+    assert!(!print_disabled(&h), "the override enables Print");
+    print_and_wait(&mut h);
+    let report = h.state().print.report.clone().unwrap();
+    assert!(
+        matches!(&report.result, JobResult::Printed(_)),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.starts_with("[validation warning]: Expected white tape, loaded yellow")),
+        "{report:?}"
+    );
+    assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 1);
+
+    // Reopening clears the override.
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    h.run();
+    open_print_dialog(&mut h);
+    assert!(!h.state().print.allow_mismatch);
+    assert!(print_disabled(&h));
 }
 
 #[test]

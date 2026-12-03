@@ -289,12 +289,14 @@ fn finish_defer_then_start_reports_chain_and_auto_clears_it() {
     assert_eq!(st["chain_open"], false);
     let dump = e.dump_bytes();
     let js = jobs(&dump);
-    // The first print, then auto's chained job and its finish job.
-    assert_eq!(js.len(), 3);
-    assert_eq!(advanced_mode(js[1]) & CHAIN_OFF, 0, "auto chains");
-    assert_ne!(advanced_mode(js[1]) & HALF_CUT, 0);
-    let finish = encode_finish(&pt_p750w(), &JobOptions::new(12.0)).unwrap();
-    assert_eq!(js[2], finish.bytes.as_slice());
+    // The first print, then auto's single job: no finish job.
+    assert_eq!(js.len(), 2);
+    assert_eq!(pages(js[1]), 1);
+    // Its only page is the last: no chain printing, and the strip's cut
+    // mode (half cut, auto cut off, no cut every).
+    assert_eq!(advanced_mode(js[1]), CHAIN_OFF | HALF_CUT);
+    assert!(js[1].windows(4).any(|w| w == [0x1b, b'i', b'M', 0x00]));
+    assert!(!js[1].windows(3).any(|w| w == [0x1b, b'i', b'A']));
     assert!(stdout(&o).contains("then fed and cut"), "{}", stdout(&o));
 }
 
@@ -380,6 +382,15 @@ fn width_mismatch_refuses_without_sending() {
         stderr(&o)
     );
     assert!(e.dump_bytes().is_empty());
+    // Another print width refuses even with the override.
+    let o = e.run_with(probe, &["print", s(&sample()), "--allow-tape-mismatch"]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(
+        !stderr(&o).contains("--allow-tape-mismatch"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(e.dump_bytes().is_empty());
     let o = e.run_with(probe, &["tape", "set", "--width", "12"]);
     assert_eq!(code(&o), 1);
     assert!(stderr(&o).starts_with("[tape mismatch]: Expected 12 mm tape, loaded 9 mm"));
@@ -396,11 +407,24 @@ fn unconfirmed_colours_refuse_until_tape_set() {
     assert_eq!(code(&o), 1);
     assert_eq!(
         stderr(&o).trim(),
-        "[tape mismatch]: Unconfirmed tape colours for 12 mm tape: run `stripsmith tape set`"
+        "[tape mismatch]: Unconfirmed tape colours for 12 mm tape: \
+         run `stripsmith tape set` or allow mismatch"
     );
     assert!(e.dump_bytes().is_empty());
+    // Unknown colours are not wrong colours: the override prints.
+    let o = e.run_with(probe, &["print", s(&tpl), "--allow-tape-mismatch"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(
+            "[tape warning]: Unconfirmed tape colours for 12 mm tape: colours not checked"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(jobs(&e.dump_bytes()).len(), 1);
 
-    // Wrong colours are an error from model validation.
+    // Wrong colours are a warning from model validation that refuses
+    // without override.
     let o = e.run_with(
         probe,
         &[
@@ -416,10 +440,26 @@ fn unconfirmed_colours_refuse_until_tape_set() {
     let o = e.run_with(probe, &["print", s(&tpl)]);
     assert_eq!(code(&o), 1);
     assert!(
-        stderr(&o).contains("Expected white tape, loaded yellow"),
+        stderr(&o).contains("[validation warning]: Expected white tape, loaded yellow"),
         "{}",
         stderr(&o)
     );
+    assert!(
+        stderr(&o).contains(
+            "[print error]: Refused tape mismatch: pass --allow-tape-mismatch to print on loaded tape"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(jobs(&e.dump_bytes()).len(), 1);
+    let o = e.run_with(probe, &["print", s(&tpl), "--allow-tape-mismatch"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("[validation warning]: Expected white tape, loaded yellow"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(jobs(&e.dump_bytes()).len(), 2);
 
     let o = e.run_with(probe, &["tape", "set", "--from-template", s(&tpl)]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -431,7 +471,7 @@ fn unconfirmed_colours_refuse_until_tape_set() {
     );
     let o = e.run_with(probe, &["print", s(&tpl)]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert_eq!(jobs(&e.dump_bytes()).len(), 1);
+    assert_eq!(jobs(&e.dump_bytes()).len(), 3);
 }
 
 #[test]
@@ -687,7 +727,7 @@ fn heat_shrink_auto_prints_full_cut() {
     );
     let dump = e.dump_bytes();
     let jobs = jobs(&dump);
-    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs.len(), 1, "no finish job");
     for job in jobs {
         // ESC i z: valid KIND|WIDTH|RECOVER, media 11h, width 18 (p. 32).
         let at = job

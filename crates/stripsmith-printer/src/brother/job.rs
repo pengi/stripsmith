@@ -190,28 +190,36 @@ fn page_settings(
     index: usize,
     count: usize,
 ) -> PageSettings {
+    let last = index + 1 == count;
+    // A feed-and-cut job ends with no chain printing on its last page; the
+    // printer then feeds and full-cuts after it even with auto cut off
+    // (verification run 3). The cut before a page follows that page's
+    // settings, so the last page keeps the cut mode of the others: auto cut
+    // on there would turn a strip's last half cut into a full cut.
+    let end_cut = last && opts.feed_and_cut;
+    let auto_cut = opts.cut == CutMode::FullCut;
     PageSettings {
         media_type: s.media_type,
         width_mm: s.width_code,
         starting_page: index == 0,
         various: VariousMode {
-            auto_cut: opts.cut == CutMode::FullCut,
+            auto_cut,
             mirror: false,
         },
         // `ESC i A` with auto cut on makes every label its own piece; with
         // half cut, auto cut stays off and the command is omitted, or the
         // labels get separated and padded (plan.md "Verification run 2").
-        cut_every: (opts.cut == CutMode::FullCut).then_some(1),
+        cut_every: auto_cut.then_some(1),
         advanced: AdvancedMode {
             half_cut: opts.cut == CutMode::HalfCut,
-            no_chain_printing: !opts.chain,
+            no_chain_printing: end_cut || !opts.chain,
             special_tape: false,
             high_resolution: opts.high_res,
             no_buffer_clearing: false,
         },
         margin_dots,
         compression: Compression::Tiff,
-        last_page: index + 1 == count,
+        last_page: last,
     }
 }
 
@@ -376,6 +384,7 @@ pub fn encode_job(
 pub fn encode_finish(profile: &DeviceProfile, opts: &JobOptions) -> Result<EncodedJob> {
     let opts = JobOptions {
         chain: false,
+        feed_and_cut: false,
         cut: CutMode::FullCut,
         high_res: false,
         ..opts.clone()
@@ -659,6 +668,124 @@ mod tests {
         assert_eq!(t.iter().filter(|t| t.contains("(FF)")).count(), 2);
         assert_eq!(t.iter().filter(|t| t.contains("Control-Z")).count(), 1);
         assert!(t.last().unwrap().contains("Control-Z"));
+    }
+
+    /// Returns `ESC i M`, `ESC i A` (if sent) and `ESC i K` of each page as
+    /// annotated, e.g. `("40h", Some("1"), "08h")`.
+    fn page_modes(bytes: &[u8]) -> Vec<(String, Option<String>, String)> {
+        let mut pages: Vec<(String, Option<String>, String)> = Vec::new();
+        for t in texts(bytes) {
+            if t.contains("(ESC i z)") {
+                pages.push(Default::default());
+            }
+            let Some(p) = pages.last_mut() else {
+                continue;
+            };
+            if let Some((_, v)) = t.split_once("(ESC i M) ") {
+                p.0 = v[..3].to_owned();
+            } else if let Some((_, v)) = t.split_once("(ESC i A): ") {
+                p.1 = Some(v.to_owned());
+            } else if let Some((_, v)) = t.split_once("(ESC i K) ") {
+                p.2 = v[..3].to_owned();
+            }
+        }
+        pages
+    }
+
+    fn modes(m: &str, a: Option<&str>, k: &str) -> (String, Option<String>, String) {
+        (m.to_owned(), a.map(str::to_owned), k.to_owned())
+    }
+
+    #[test]
+    fn feed_and_cut_changes_last_page_only() {
+        let p = pt_p750w();
+        let b = raster(60, 14..46);
+        let l = Label::new(&b, 180);
+        let job = |cut, chain, feed_and_cut, high_res, n: usize| {
+            let opts = JobOptions {
+                chain,
+                feed_and_cut,
+                cut,
+                high_res,
+                media: Some(MediaKind::Laminated),
+                ..JobOptions::new(9.0)
+            };
+            let job = encode_job(&p, &vec![l; n], &opts).unwrap();
+            page_modes(&job.bytes)
+        };
+        // Full cuts without chain printing.
+        let end = modes("40h", Some("1"), "08h");
+
+        // Half-cut strip: every page half cut without auto cut and without
+        // `ESC i A`; only the last page drops chain printing, so the printer
+        // full-cuts after it and the half cut before it stays (verification
+        // run 3).
+        let half = modes("00h", None, "04h");
+        let half_end = modes("00h", None, "0Ch");
+        assert_eq!(
+            job(CutMode::HalfCut, true, true, false, 3),
+            [half.clone(), half.clone(), half_end.clone()]
+        );
+        // Chained strip as before: every page alike, nothing cut at the end.
+        assert_eq!(
+            job(CutMode::HalfCut, true, false, false, 3),
+            [half.clone(), half.clone(), half.clone()]
+        );
+        // A single label is its own last page.
+        assert_eq!(
+            job(CutMode::HalfCut, true, true, false, 1),
+            std::slice::from_ref(&half_end)
+        );
+
+        // Full cuts: only the chain bit of the last page changes.
+        let full = modes("40h", Some("1"), "00h");
+        assert_eq!(
+            job(CutMode::FullCut, true, true, false, 2),
+            [full.clone(), end.clone()]
+        );
+        assert_eq!(
+            job(CutMode::FullCut, true, false, false, 2),
+            [full.clone(), full.clone()]
+        );
+        // Without chain printing every page has the end settings already.
+        assert_eq!(
+            job(CutMode::FullCut, false, false, false, 2),
+            [end.clone(), end.clone()]
+        );
+
+        // No cuts between labels, one cut after the last.
+        assert_eq!(
+            job(CutMode::None, true, true, false, 2),
+            [modes("00h", None, "00h"), modes("00h", None, "08h")]
+        );
+        // High resolution stays on the last page.
+        assert_eq!(
+            job(CutMode::HalfCut, true, true, true, 2),
+            [modes("00h", None, "44h"), modes("00h", None, "4Ch")]
+        );
+    }
+
+    #[test]
+    fn heat_shrink_feed_and_cut() {
+        let p = pt_p750w();
+        let mut b = Bitmap::new(128, 100);
+        b.set(50, 60, true);
+        let l = Label::new(&b, 180);
+        let opts = JobOptions {
+            chain: true,
+            feed_and_cut: true,
+            cut: CutMode::FullCut,
+            media: Some(MediaKind::HeatShrink),
+            ..JobOptions::new(17.7)
+        };
+        let job = encode_job(&p, &[l, l], &opts).unwrap();
+        assert_eq!(
+            page_modes(&job.bytes),
+            [
+                modes("40h", Some("1"), "00h"),
+                modes("40h", Some("1"), "08h")
+            ]
+        );
     }
 
     #[test]

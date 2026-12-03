@@ -10,7 +10,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    Config, FinishAction, PrinterStateFile, Session, TapeSource, describe_spec, tape_check,
+    Config, FinishAction, PrinterStateFile, Session, TapeChecks, TapeSource, describe_spec,
+    tape_check,
 };
 use stripsmith_model::{DeviceProfile, TapeProduct, TapeSpec, Template, device_profile};
 use stripsmith_printer::error::{Mm, describe_reasons};
@@ -20,16 +21,16 @@ use crate::printer_dialogs::{AddPrinterDialog, ConfirmTapeDialog};
 use crate::state::Editor;
 use crate::status_worker::{StatusUpdate, StatusWorker};
 use crate::task::Task;
-use crate::theme;
+use crate::{tape_legend, theme};
 
 /// Severity of the pill colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     /// Ready and the tape matches.
     Ok,
-    /// Needs attention: tape mismatch, unconfirmed tape.
+    /// Needs attention: tape type or colour differs, unconfirmed tape.
     Warn,
-    /// Stopped or failing.
+    /// Stopped or failing, or the loaded tape has another print width.
     Error,
     /// Unknown, offline or nothing to compare.
     Neutral,
@@ -42,10 +43,9 @@ pub enum TapeMatch {
     Unknown,
     /// The loaded tape satisfies the template's requirements.
     Match,
-    /// The loaded tape differs in enforced attributes.
+    /// The loaded tape differs in print width or enforced attributes; the
+    /// legend of [`Summary::checks`] names which.
     Mismatch {
-        /// One line per differing attribute.
-        lines: Vec<String>,
         /// `Switch tape to TZe-231 / 12 mm laminated, black on white`.
         switch_to: String,
         /// Tape to adapt the template to.
@@ -81,6 +81,9 @@ pub struct Summary {
     /// Product codes of the detected tape.
     pub products: Vec<String>,
     pub tape_match: TapeMatch,
+    /// Width, type and colour checks for the legend; `None` before a tape
+    /// check could run.
+    pub checks: Option<TapeChecks>,
     /// The printer serves no status block: the user confirms the tape.
     pub needs_confirmation: bool,
     pub session: Option<SessionInfo>,
@@ -96,6 +99,7 @@ impl Summary {
             tape: None,
             products: Vec::new(),
             tape_match: TapeMatch::Unknown,
+            checks: None,
             needs_confirmation: false,
             session: None,
         }
@@ -183,6 +187,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
         tape: None,
         products: report.products.iter().map(|p| p.code.clone()).collect(),
         tape_match: TapeMatch::Unknown,
+        checks: None,
         needs_confirmation: probe.is_none_or(|p| p.loaded_tape.is_none()),
         session,
     };
@@ -194,6 +199,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
         return summary;
     };
     let check = tape_check(t, &profile, probe, &report.state);
+    summary.checks = Some(check.checks.clone());
     match check.loaded {
         Err(e) => {
             summary.tape = probe
@@ -217,16 +223,19 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
                 _ => Some(format!("{} ({source})", describe_spec(&loaded.spec))),
             };
             if loaded.source != TapeSource::Assumed || known_width {
-                let mismatches = t.requirements.mismatches(&t.tape, &loaded.spec);
-                if mismatches.is_empty() {
-                    summary.tape_match = TapeMatch::Match;
-                } else {
-                    level = Level::Warn;
+                let c = &check.checks;
+                if tape_legend::has_block(c) || tape_legend::has_warning(c) {
+                    level = if tape_legend::has_block(c) {
+                        Level::Error
+                    } else {
+                        Level::Warn
+                    };
                     summary.tape_match = TapeMatch::Mismatch {
-                        lines: mismatches.iter().map(ToString::to_string).collect(),
                         switch_to: switch_text(t, catalogue),
                         loaded: loaded.spec,
                     };
+                } else {
+                    summary.tape_match = TapeMatch::Match;
                 }
             } else {
                 level = Level::Neutral;
@@ -609,22 +618,16 @@ fn details(
                 ui.end_row();
             });
         ui.add_space(4.0);
+        if let Some(c) = &summary.checks
+            && summary.tape_match != TapeMatch::Unknown
+        {
+            tape_legend::show(ui, c);
+            ui.add_space(4.0);
+        }
         match &summary.tape_match {
-            TapeMatch::Match => {
-                ui.label(
-                    RichText::new(format!("{}  Loaded tape matches the template", icon::CHECK))
-                        .color(p.ok),
-                );
-            }
-            TapeMatch::Mismatch {
-                lines,
-                switch_to,
-                loaded,
-            } => {
+            TapeMatch::Match => {}
+            TapeMatch::Mismatch { switch_to, loaded } => {
                 note(ui, &p, |ui| {
-                    for l in lines {
-                        ui.add(egui::Label::new(RichText::new(l).color(p.warn)).wrap());
-                    }
                     ui.add(
                         egui::Label::new(RichText::new(switch_to).family(theme::semibold())).wrap(),
                     );
@@ -653,7 +656,7 @@ fn details(
             TapeMatch::Unknown => {}
         }
         if summary.needs_confirmation
-            && summary.level != Level::Error
+            && summary.state_level != Level::Error
             && ui
                 .button(format!("{}  Confirm loaded tape…", icon::SCROLL))
                 .on_hover_text("The printer reports no cassette details: pick the loaded tape")
@@ -868,7 +871,7 @@ fn short_uri(uri: &str) -> String {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use stripsmith_app::{StatusReport, Target};
+    use stripsmith_app::{CheckState, StatusReport, Target};
     use stripsmith_model::Color;
     use stripsmith_printer::ProbeSource;
 
@@ -902,18 +905,27 @@ mod tests {
             (Level::Ok, TapeMatch::Match)
         );
 
+        // Another print width: red.
         probe.loaded_tape = Some(TapeSpec::laminated(9.0, Color::Yellow, Color::Black));
         probe.loaded_width_mm = Some(9.0);
         let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
-        assert_eq!(s.level, Level::Warn);
-        let TapeMatch::Mismatch {
-            lines, switch_to, ..
-        } = s.tape_match
-        else {
+        assert_eq!(s.level, Level::Error);
+        let TapeMatch::Mismatch { switch_to, .. } = s.tape_match else {
             panic!("mismatch expected");
         };
-        assert_eq!(lines.len(), 2);
         assert_eq!(switch_to, "Switch tape to 12 mm laminated, black on white");
+        let c = s.checks.unwrap();
+        assert_eq!(
+            (c.width.state, c.colour.state),
+            (CheckState::Wrong, CheckState::Wrong)
+        );
+
+        // Same width, other colour: amber.
+        probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::Yellow, Color::Black));
+        probe.loaded_width_mm = Some(12.0);
+        let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
+        assert_eq!(s.level, Level::Warn);
+        assert!(matches!(s.tape_match, TapeMatch::Mismatch { .. }));
 
         probe.state = PrinterState::Stopped;
         probe.reasons = vec!["cover-open".into()];

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use stripsmith_app::{
     PrintOptions, Row, TapeSetRequest, finish, start, state_name, status, tape_set,
 };
-use stripsmith_model::{Color, MediaKind};
+use stripsmith_model::{Color, MediaKind, Severity};
 
 use crate::StripsmithServer;
 use crate::util::{Res, error_result, json_content, reply};
@@ -52,6 +52,11 @@ pub struct PrintParams {
     printer: Option<String>,
     /// Full cuts between labels instead of half cuts.
     full_cut: Option<bool>,
+    /// Print on the loaded tape although an enforced tape type or colour
+    /// differs or is unconfirmed (`tape_attribute_mismatch`). Default
+    /// false. Ask the user before setting it. A different print width
+    /// still refuses.
+    allow_tape_mismatch: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -63,6 +68,11 @@ pub struct AutoParams {
     rows: Option<Vec<Row>>,
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
+    /// Print on the loaded tape although an enforced tape type or colour
+    /// differs or is unconfirmed (`tape_attribute_mismatch`). Default
+    /// false. Ask the user before setting it. A different print width
+    /// still refuses.
+    allow_tape_mismatch: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -102,13 +112,15 @@ fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
         Err(e) => error_result(&e),
         Ok(out) => {
             let refused = out.job.is_none();
+            let overridable = !out.issues().any(|i| i.severity == Severity::Error)
+                && out.issues().any(|i| i.needs_tape_override());
+            let text = if overridable {
+                "[print error]: Refused tape mismatch, nothing printed: switch tape, or ask the user and retry with allow_tape_mismatch"
+            } else {
+                "[print error]: Refused job, nothing printed: fix the issues below"
+            };
             match json_content(&out) {
-                Ok(c) if refused => CallToolResult::error(vec![
-                    ContentBlock::text(
-                        "[print error]: Refused job, nothing printed: fix the issues below",
-                    ),
-                    c,
-                ]),
+                Ok(c) if refused => CallToolResult::error(vec![ContentBlock::text(text), c]),
                 Ok(c) => CallToolResult::success(vec![c]),
                 Err(e) => error_result(&e),
             }
@@ -196,7 +208,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Print labels",
-        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. Refuses on error-severity issues or when the confirmed tape does not satisfy the template. Check render_preview and validate first.",
+        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. Check render_preview and validate first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -206,6 +218,7 @@ impl StripsmithServer {
     fn print_labels(&self, Parameters(p): Parameters<PrintParams>) -> CallToolResult {
         let opts = PrintOptions {
             no_half_cut: p.full_cut.unwrap_or(false),
+            allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
             ..PrintOptions::default()
         };
         print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer).as_deref(), &opts))
@@ -231,7 +244,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Print labels as single job",
-        description = "PRINTS physical labels and uses tape: a single job without a session, ending with feed and cut. Use for one-off labels; refused while a session is active. Same checks as print_labels.",
+        description = "PRINTS physical labels and uses tape: a single job without a session, ending with feed and cut. Use for one-off labels; refused while a session is active. Same checks and `allow_tape_mismatch` override as print_labels: ask the user before overriding.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -241,6 +254,7 @@ impl StripsmithServer {
     fn print_auto(&self, Parameters(p): Parameters<AutoParams>) -> CallToolResult {
         let opts = PrintOptions {
             auto: true,
+            allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
             ..PrintOptions::default()
         };
         print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer).as_deref(), &opts))
