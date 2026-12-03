@@ -26,11 +26,13 @@ use super::page::{self, PageSettings};
 use crate::error::{Error, Mm, Result};
 use crate::job::{CutMode, JobOptions, Label, blank_ends};
 
-/// Raster lines of the finish page: the manual's minimum label length
-/// (p. 18, 31 dots). Verified in the plan's print experiments: a blank
-/// 31-line page with no chain printing and auto cut feeds out and cuts the
-/// chained labels; a page with 0 lines is ignored.
-pub const FINISH_LINES: usize = 31;
+/// Raster lines of the finish page. The cutter sits a little over 25 mm
+/// behind the print head, so the page must be longer than that distance:
+/// the boundary between the waiting label and the page then reaches the
+/// cutter during this job and cuts the label. The page is chained so the
+/// blank itself is not cut off (verification run 4); it stays in the
+/// printer as the lead-in of the next job.
+pub const FINISH_LINES: usize = 200;
 
 /// Encoded job ready to send.
 #[derive(Debug, Clone, PartialEq)]
@@ -378,12 +380,13 @@ pub fn encode_job(
 }
 
 /// Encodes the finish job: one blank page of [`FINISH_LINES`] lines with
-/// no chain printing, auto cut and half cut off, at normal resolution with
-/// the minimum margin, as verified on the printer. Only `tape_width_mm`
-/// and `media` of `opts` apply.
+/// chain printing, auto cut and `ESC i A 1`, half cut off, at normal
+/// resolution with the minimum margins, as verified on the printer. The
+/// cut at the boundary before the page follows the settings of the page,
+/// so auto cut is on. Only `tape_width_mm` and `media` of `opts` apply.
 pub fn encode_finish(profile: &DeviceProfile, opts: &JobOptions) -> Result<EncodedJob> {
     let opts = JobOptions {
-        chain: false,
+        chain: true,
         feed_and_cut: false,
         cut: CutMode::FullCut,
         high_res: false,
@@ -794,7 +797,7 @@ mod tests {
         let job = encode_finish(
             &p,
             &JobOptions {
-                chain: true,
+                chain: false,
                 cut: CutMode::HalfCut,
                 high_res: true,
                 ..JobOptions::new(9.0)
@@ -804,13 +807,13 @@ mod tests {
         let t = texts(&job.bytes);
         assert!(
             t.iter()
-                .any(|t| t.contains("31 raster lines, starting page"))
+                .any(|t| t.contains("200 raster lines, starting page"))
         );
         assert!(t.iter().any(|t| t.contains("ESC i M) 40h")));
         assert!(t.iter().any(|t| t.contains("ESC i A): 1")));
-        assert!(t.iter().any(|t| t.contains("ESC i K) 08h")));
+        assert!(t.iter().any(|t| t.contains("ESC i K) 00h")));
         assert!(t.iter().any(|t| t.ends_with("14 dots")));
-        assert!(t.iter().any(|t| t == "Zero raster graphics (Z) x31"));
-        assert!((job.tape_mm - 24.5).abs() < 1e-9);
+        assert!(t.iter().any(|t| t == "Zero raster graphics (Z) x200"));
+        assert!((job.tape_mm - 228.0 * 25.4 / 180.0).abs() < 1e-9);
     }
 }

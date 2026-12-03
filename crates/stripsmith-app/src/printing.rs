@@ -435,7 +435,8 @@ pub fn start(printer: Option<&str>) -> Result<StartOutcome> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishAction {
-    /// Fed and cut the last label.
+    /// Cut the last label at its end with a chained blank page; the blank
+    /// stays in the printer as lead-in of the next job.
     FedAndCut,
     /// Left the last label in the printer; the next job pushes it out.
     Deferred,
@@ -453,8 +454,9 @@ pub struct FinishOutcome {
     pub warnings: Vec<Warning>,
 }
 
-/// Ends the session. Without `defer`, feeds and cuts a label left by a
-/// chained job.
+/// Ends the session. Without `defer`, cuts a label left by a chained job
+/// with a chained blank page that stays in the printer as lead-in; no chain
+/// is open afterwards.
 pub fn finish(printer: Option<&str>, defer: bool) -> Result<FinishOutcome> {
     let target = resolve(printer, None)?;
     let store = PrinterStore::lock(&target.name)?;

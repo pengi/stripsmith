@@ -60,7 +60,8 @@ pub enum Cmd {
     /// Prints labels in the active session; the last label stays in the
     /// printer until the next job or `finish`, unless `--finish` is given.
     Print(SessionPrintArgs),
-    /// Ends the session and cuts the last label with a blank finish page.
+    /// Ends the session and cuts the last label; a blank page stays in the
+    /// printer as lead-in of the next job.
     Finish {
         /// Leaves the last label in the printer; the next job pushes it out.
         #[arg(long)]

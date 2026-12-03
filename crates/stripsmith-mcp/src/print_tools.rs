@@ -231,7 +231,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Finish print session",
-        description = "Ends the print session. Feeds and cuts the last chained label with a blank finish page unless `defer` is true, which leaves it in the printer for the next job. To end the session with a last print, pass `finish` to print_labels instead: no blank piece.",
+        description = "Ends the print session. Cuts the last chained label at its end with a chained blank finish page unless `defer` is true, which leaves it in the printer for the next job. The blank stays in the printer as lead-in; nothing comes out loose. To end the session with a last print, pass `finish` to print_labels instead: no blank piece.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

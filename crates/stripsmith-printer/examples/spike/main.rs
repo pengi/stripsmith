@@ -36,7 +36,7 @@ USAGE:
   spike print    (--host H --confirm-print | --dump FILE) [JOB OPTIONS]
                  [--pages N | --page-pos only|first|middle|last]
   spike feed-cut (--host H --confirm-print | --dump FILE) [--variant empty|blank|ctrl-z]
-                 [--lines N] [JOB OPTIONS]
+                 [--lines N] [--chain] [JOB OPTIONS]
   spike held     (--host H --confirm-print | --dump FILE) --pages N --interval-secs S
                  [JOB OPTIONS]
   spike annotate FILE
@@ -1076,9 +1076,14 @@ fn cmd_feed_cut(mut a: Args) -> Result<(), SpikeError> {
         .unwrap_or(LENGTH_TZE_NORMAL.min_dots as usize);
     a.finish()?;
     // Feeding and cutting after the last label needs "no chain printing"
-    // (ESC i K bit 3, p. 33) and auto cut (ESC i M bit 6).
-    o.chain = false;
+    // (ESC i K bit 3, p. 33) and auto cut (ESC i M bit 6). `--chain` keeps
+    // chain printing on instead: a blank page longer than the head-to-cutter
+    // distance then cuts the waiting label while the blank stays in the
+    // printer (verification run 4).
     o.auto_cut = true;
+    if o.cut_every.is_none() {
+        o.cut_every = Some(1);
+    }
     let mut session = open_session(&target, &o)?;
     let monitor = match &session.conn {
         Some(s) => Some(net::Monitor::spawn(s, session.t0)?),

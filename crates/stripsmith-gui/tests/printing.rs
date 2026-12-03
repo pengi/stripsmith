@@ -295,7 +295,7 @@ fn chain_printing_leaves_session_until_finish() {
             .message
             .as_deref()
             .unwrap()
-            .starts_with("Session finished: 3 labels in 1 job, last label fed and cut")
+            .starts_with("Session finished: 3 labels in 1 job, last label cut")
     );
 }
 

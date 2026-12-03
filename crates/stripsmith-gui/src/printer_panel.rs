@@ -446,7 +446,7 @@ impl PrinterPanel {
                         if out.session.jobs == 1 { "" } else { "s" }
                     );
                     match out.action {
-                        FinishAction::FedAndCut => msg.push_str(", last label fed and cut"),
+                        FinishAction::FedAndCut => msg.push_str(", last label cut"),
                         FinishAction::Deferred => msg.push_str(", last label stays in the printer"),
                         FinishAction::Nothing => {}
                     }
@@ -752,7 +752,9 @@ pub fn session_buttons(ui: &mut Ui, ctx: &egui::Context, panel: &mut PrinterPane
     ui.horizontal(|ui| {
         if ui
             .add_enabled(!busy, egui::Button::new("Finish"))
-            .on_hover_text("Feed and cut the last label, end the session")
+            .on_hover_text(
+                "Cut the last label, end the session; a blank stays in the printer as lead-in",
+            )
             .clicked()
         {
             panel.finish(ctx, false);

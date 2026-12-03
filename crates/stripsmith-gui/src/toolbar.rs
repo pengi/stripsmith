@@ -322,7 +322,9 @@ fn session_status(ui: &mut Ui, printers: &mut PrinterPanel) {
         }
         if ui
             .add_enabled(!busy, small("Finish"))
-            .on_hover_text("Feed and cut the last label, end the session")
+            .on_hover_text(
+                "Cut the last label, end the session; a blank stays in the printer as lead-in",
+            )
             .clicked()
         {
             printers.finish(&ctx, false);

@@ -1,11 +1,11 @@
 000000 Invalidate (NULL) x100
 000064 Initialize (ESC @)
 000066 Switch dynamic command mode (ESC i a): raster
-00006A Print information command (ESC i z): valid 84h [WIDTH RECOVER], media type 00h, width 12 mm, length 0 mm, 31 raster lines, starting page
+00006A Print information command (ESC i z): valid 84h [WIDTH RECOVER], media type 00h, width 12 mm, length 0 mm, 200 raster lines, starting page
 000077 Various mode settings (ESC i M) 40h: auto cut on, mirror off
 00007B Specify page number in "cut each * labels" (ESC i A): 1
-00007F Advanced mode settings (ESC i K) 08h: half cut off, no chain printing, special tape off, high resolution off, no buffer clearing off
+00007F Advanced mode settings (ESC i K) 00h: half cut off, chain printing, special tape off, high resolution off, no buffer clearing off
 000083 Specify margin amount (ESC i d): 14 dots
 000088 Select compression mode (M): TIFF (PackBits)
-00008A Zero raster graphics (Z) x31
-0000A9 Print command with feeding (Control-Z): end of last page
+00008A Zero raster graphics (Z) x200
+000152 Print command with feeding (Control-Z): end of last page

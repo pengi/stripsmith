@@ -245,7 +245,7 @@ pub fn finish(ctx: &Ctx, defer: bool) -> Result<(), AppError> {
     let out = stripsmith_app::finish(ctx.printer, defer)?;
     print_warnings(&out.warnings);
     match out.action {
-        FinishAction::FedAndCut => println!("fed and cut last label"),
+        FinishAction::FedAndCut => println!("cut last label; blank lead-in stays in printer"),
         FinishAction::Deferred => {
             println!("last label stays in printer: the next job pushes it out and cuts it");
         }
