@@ -1,0 +1,14 @@
+model,family,status_model_code,dpi_across,dpi_along,high_res_dpi_along,head_pins,raster_line_bytes,max_tape_mm,media_types,half_cut,chain_printing,cut_every,compression,min_len_dots,max_len_dots,min_len_dots_hr,max_len_dots_hr,min_len_dots_tube,max_len_dots_tube,margin_min_dots,margin_max_dots,margin_min_dots_hr,margin_max_dots_hr,min_fed_mm,invalidate_bytes,raster_cmd,print_info_media_type_tape,print_info_media_type_hr,last_page_flag,status_byte6,status_byte7,warn
+PT-P950NW,p900,0x70,360,360,720,560,70,36,0x00;0x01;0x03;0x04;0x11;0x13;0x14;0x15;0x17;0xFF,yes,yes,yes,yes,57,14173,114,28346,60,7087,14,1800,28,3600,27.0,200,G,0x00,0x09,yes,battery,extended_error,pin_orientation_unverified
+PT-P900W,p900,0x6F,360,360,720,560,70,36,0x00;0x01;0x03;0x04;0x11;0x13;0x14;0x15;0x17;0xFF,yes,yes,yes,yes,57,14173,114,28346,60,7087,14,1800,28,3600,27.0,200,G,0x00,0x09,yes,battery,extended_error,pin_orientation_unverified
+PT-P900,p900,0x71,360,360,720,560,70,36,0x00;0x01;0x03;0x04;0x11;0x13;0x14;0x15;0x17;0xFF,yes,yes,yes,yes,57,14173,114,28346,60,7087,14,1800,28,3600,27.0,200,G,0x00,0x09,yes,battery,extended_error,pin_orientation_unverified
+PT-P910BT,p900,0x78,360,360,,560,70,36,0x00;0x01;0x03;0x04;0x14;0x15;0xFF,yes,yes,yes,yes,57,14173,,,,,14,1800,,,27.0,200,G,0x00,,yes,battery,extended_error,pin_orientation_unverified
+PT-P750W,p750w,0x68,180,180,360,128,16,24,0x00;0x01;0x03;0x11;0x17;0xFF,yes,yes,yes,yes,31,7086,60,14172,31,3543,14,900,28,1800,24.5,100,G,0x01,,no,reserved,reserved,
+PT-E550W,p750w,0x66,180,180,360,128,16,24,0x00;0x01;0x03;0x11;0x17;0xFF,yes,yes,yes,yes,31,7086,60,14172,31,3543,14,900,28,1800,24.5,100,G,0x01,,no,reserved,reserved,
+PT-P710BT,p750w,0x76,180,180,360,128,16,24,0x00;0x01;0x03;0x11;0x17;0xFF,no,yes,no,yes,31,7086,60,14172,31,3543,14,900,28,1800,24.5,100,G,0x01,,no,reserved,reserved,high_res_unconfirmed
+PT-P700,h500,0x67,180,180,,128,16,24,0x00;0x01;0x03;0x11;0x17;0xFF,no,yes,no,yes,31,7086,,,31,3543,14,900,,,24.5,100,g,0x01,,no,reserved,reserved,
+PT-E500,h500,0x65,180,180,,128,16,24,0x00;0x01;0x03;0x11;0x17;0xFF,no,yes,no,yes,31,7086,,,31,3543,14,900,,,24.5,100,g,0x01,,no,reserved,reserved,
+PT-H500,h500,0x64,180,180,,128,16,24,0x00;0x01;0x03;0x11;0x17;0xFF,no,yes,no,yes,31,7086,,,31,3543,14,900,,,24.5,100,g,0x01,,no,reserved,reserved,
+PT-E310BT,e3e5,0x7D,180,180,,128,16,24,0x00;0x01;0x03;0x04;0x11;0x14;0x15;0x16;0x17;0xFF,yes,yes,yes,yes,34,7087,,,34,3543,14,900,,,24.7,200,G,0x00,,yes,battery,extended_error,half_cut_unconfirmed
+PT-E510,e3e5,0x7E,180,180,360,128,16,24,0x00;0x01;0x03;0x04;0x11;0x14;0x15;0x16;0x17;0xFF,yes,yes,yes,yes,34,7087,68,14173,34,3543,14,900,28,1800,24.7,200,G,0x00,0x09,yes,battery,extended_error,
+PT-E560BT,e3e5,0x7F,180,180,360,128,16,24,0x00;0x01;0x03;0x04;0x11;0x14;0x15;0x16;0x17;0xFF,yes,yes,yes,yes,34,7087,68,14173,34,3543,14,900,28,1800,24.7,200,G,0x00,0x09,yes,battery,extended_error,
