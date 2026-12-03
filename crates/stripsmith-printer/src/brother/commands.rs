@@ -1,12 +1,15 @@
 //! Command encoders (manual section 3, p. 22, and section 4, pp. 23–38).
+//!
+//! Page numbers are the printed pages of the PT-E550W/P750W/P710BT
+//! reference; the other families' references document the same commands
+//! with the differences noted per item. Model-specific values come from
+//! the device profile ([`stripsmith_model::RasterProtocol`]).
 
-use super::media::RASTER_LINE_BYTES;
+use stripsmith_model::RasterCommand;
+
 use super::packbits;
 
 pub const ESC: u8 = 0x1B;
-
-/// Length of the invalidate run sent at the start of a job (p. 5).
-pub const INVALIDATE_LEN: usize = 100;
 
 /// `ESC @`, initialize; also cancels printing (p. 23).
 pub const INITIALIZE: [u8; 2] = [ESC, b'@'];
@@ -17,7 +20,8 @@ pub const STATUS_REQUEST: [u8; 3] = [ESC, b'i', b'S'];
 /// `Z`, zero raster graphics; valid only in TIFF compression mode (p. 7, p. 37).
 pub const ZERO_RASTER: u8 = 0x5A;
 
-/// `G`, raster graphics transfer (p. 37).
+/// `G`, raster graphics transfer (p. 37); the PT-H500 family uses `g`
+/// ([`RasterCommand`]).
 pub const RASTER_GRAPHICS: u8 = 0x47;
 
 /// `M`, select compression mode (p. 35).
@@ -41,9 +45,10 @@ pub mod esc_i {
     pub const MARGIN: u8 = b'd';
 }
 
-/// Returns the invalidate run of NUL bytes (p. 5, p. 23).
-pub fn invalidate() -> [u8; INVALIDATE_LEN] {
-    [0; INVALIDATE_LEN]
+/// Returns the invalidate run of `len` NUL bytes (p. 5, p. 23): 100 bytes
+/// on the 128-pin PT-P750W and PT-H500 families, 200 on the others.
+pub fn invalidate(len: usize) -> Vec<u8> {
+    vec![0; len]
 }
 
 /// Command mode for `ESC i a` (p. 31).
@@ -76,6 +81,41 @@ pub mod print_info_flags {
     pub const RECOVER: u8 = 0x80;
 }
 
+/// Page position, `ESC i z` n9 (p. 32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageKind {
+    /// 0: first page of the job.
+    Starting,
+    /// 1: any page after the first, and the last page where the model has
+    /// no last-page value.
+    Other,
+    /// 2: last page, and the only page of a one-page job; PT-P900 and
+    /// PT-E310BT families only ([`stripsmith_model::RasterProtocol::last_page_flag`]).
+    Last,
+    /// A value no reference defines (decoding only).
+    Unknown(u8),
+}
+
+impl PageKind {
+    pub fn to_byte(self) -> u8 {
+        match self {
+            PageKind::Starting => 0,
+            PageKind::Other => 1,
+            PageKind::Last => 2,
+            PageKind::Unknown(b) => b,
+        }
+    }
+
+    pub fn from_byte(b: u8) -> Self {
+        match b {
+            0 => PageKind::Starting,
+            1 => PageKind::Other,
+            2 => PageKind::Last,
+            other => PageKind::Unknown(other),
+        }
+    }
+}
+
 /// Parameters of `ESC i z`, print information command (p. 32).
 ///
 /// With KIND, WIDTH and LENGTH valid, a mismatch with the loaded media sets
@@ -88,8 +128,8 @@ pub struct PrintInfo {
     /// "n4 is normally 00h, regardless of the paper length."
     pub length_mm: u8,
     pub raster_lines: u32,
-    /// n9: 0 for the starting page, 1 for other pages.
-    pub starting_page: bool,
+    /// n9.
+    pub page: PageKind,
 }
 
 impl PrintInfo {
@@ -108,7 +148,7 @@ impl PrintInfo {
             n[1],
             n[2],
             n[3],
-            u8::from(!self.starting_page),
+            self.page.to_byte(),
             0,
         ]
     }
@@ -121,7 +161,7 @@ impl PrintInfo {
             width_mm: p[2],
             length_mm: p[3],
             raster_lines: u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
-            starting_page: p[8] == 0,
+            page: PageKind::from_byte(p[8]),
         }
     }
 }
@@ -200,8 +240,10 @@ pub fn margin(dots: u16) -> [u8; 5] {
     [ESC, b'i', esc_i::MARGIN, lo, hi]
 }
 
-/// Encodes `ESC i A {n}`, cut every `n` labels (1–99, default 1) when auto
-/// cut is on (p. 34). Not supported on the PT-P710BT.
+/// Encodes `ESC i A {n}`, cut every `n` labels (default 1) when auto cut is
+/// on (p. 34): 1–99 on the PT-P750W family, 1–255 on the PT-P900 and
+/// PT-E310BT families. The PT-P710BT and the PT-H500 family lack it
+/// ([`stripsmith_model::DeviceProfile::supports_cut_every`]).
 pub fn cut_every(n: u8) -> [u8; 4] {
     [ESC, b'i', esc_i::CUT_EVERY, n]
 }
@@ -219,12 +261,14 @@ pub fn select_compression(c: Compression) -> [u8; 2] {
     [SELECT_COMPRESSION, c as u8]
 }
 
-/// Encodes one raster line: `Z` for an all-zero line in TIFF mode, otherwise
-/// `G {n1} {n2} {data}` (p. 37).
+/// Encodes one raster line of the model's line length: `Z` for an all-zero
+/// line in TIFF mode, otherwise `G {n1} {n2} {data}` (p. 37), or `g` where
+/// the model uses it.
 ///
-/// Uncompressed lines always carry 16 bytes (p. 37, "n=16"); compressed lines
-/// always expand to 16 bytes, trailing zeros included (p. 35).
-pub fn raster_line(line: &[u8; RASTER_LINE_BYTES], compression: Compression) -> Vec<u8> {
+/// Uncompressed lines always carry the full line (p. 37, "n=16"; 70 bytes
+/// on the PT-P900 family); compressed lines always expand to the full line,
+/// trailing zeros included (p. 35).
+pub fn raster_line(line: &[u8], compression: Compression, command: RasterCommand) -> Vec<u8> {
     let data = match compression {
         Compression::Tiff if line.iter().all(|&b| b == 0) => return vec![ZERO_RASTER],
         Compression::Tiff => packbits::encode_raster_line(line),
@@ -232,7 +276,7 @@ pub fn raster_line(line: &[u8; RASTER_LINE_BYTES], compression: Compression) -> 
     };
     let [lo, hi] = (data.len() as u16).to_le_bytes();
     let mut out = Vec::with_capacity(data.len() + 3);
-    out.extend_from_slice(&[RASTER_GRAPHICS, lo, hi]);
+    out.extend_from_slice(&[command.byte(), lo, hi]);
     out.extend_from_slice(&data);
     out
 }
@@ -250,7 +294,7 @@ mod tests {
             width_mm: 24,
             length_mm: 0,
             raster_lines: 0x02AA,
-            starting_page: true,
+            page: PageKind::Starting,
         };
         let enc = pi.encode();
         assert_eq!(
@@ -291,16 +335,52 @@ mod tests {
     }
 
     #[test]
+    fn print_info_last_page_p900_sample() {
+        // PT-P900 reference p. 33-34 and PT-E310BT reference p. 37: a
+        // one-page job carries n9 = 2.
+        let pi = PrintInfo {
+            valid_flags: print_info_flags::RECOVER | print_info_flags::WIDTH,
+            media_type: 0,
+            width_mm: 24,
+            length_mm: 0,
+            raster_lines: 0x02AA,
+            page: PageKind::Last,
+        };
+        let enc = pi.encode();
+        assert_eq!(
+            enc,
+            [
+                0x1B, 0x69, 0x7A, 0x84, 0x00, 0x18, 0x00, 0xAA, 0x02, 0x00, 0x00, 0x02, 0x00
+            ]
+        );
+        assert_eq!(PrintInfo::decode(enc[3..].try_into().unwrap()), pi);
+        assert_eq!(PageKind::from_byte(7), PageKind::Unknown(7));
+    }
+
+    #[test]
     fn raster_lines() {
-        assert_eq!(raster_line(&[0; 16], Compression::Tiff), [0x5A]);
+        let g = RasterCommand::UpperG;
+        assert_eq!(raster_line(&[0; 16], Compression::Tiff, g), [0x5A]);
         let mut line = [0u8; 16];
         line[0] = 0xFF;
         assert_eq!(
-            raster_line(&line, Compression::Tiff),
+            raster_line(&line, Compression::Tiff, g),
             [0x47, 0x04, 0x00, 0x00, 0xFF, 0xF2, 0x00]
         );
-        let raw = raster_line(&[0; 16], Compression::None);
+        let raw = raster_line(&[0; 16], Compression::None, g);
         assert_eq!(raw.len(), 19);
         assert_eq!(&raw[..3], &[0x47, 0x10, 0x00]);
+        // PT-H500 family: `g` with the same byte count.
+        assert_eq!(
+            raster_line(&line, Compression::Tiff, RasterCommand::LowerG),
+            [0x67, 0x04, 0x00, 0x00, 0xFF, 0xF2, 0x00]
+        );
+        // PT-P900 family: 70-byte lines.
+        let mut wide = [0u8; 70];
+        wide[69] = 0x01;
+        let enc = raster_line(&wide, Compression::Tiff, g);
+        assert_eq!(enc, [0x47, 0x04, 0x00, 0xBC, 0x00, 0x00, 0x01]);
+        let raw = raster_line(&wide, Compression::None, g);
+        assert_eq!((raw.len(), &raw[..3]), (73, &[0x47, 0x46, 0x00][..]));
     }
 }

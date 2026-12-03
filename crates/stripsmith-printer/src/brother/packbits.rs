@@ -1,7 +1,6 @@
 //! TIFF PackBits codec for raster lines (manual p. 35, "Select compression mode").
 
 use super::Error;
-use super::media::RASTER_LINE_BYTES;
 
 /// Longest run or literal block one count byte can describe.
 const MAX_BLOCK: usize = 128;
@@ -70,16 +69,17 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Encodes one 16-byte raster line for the `G` command in TIFF mode.
+/// Encodes one raster line for the `G` command in TIFF mode.
 ///
-/// The manual (p. 35) requires a line whose compressed form exceeds 16 bytes
-/// to be sent as one literal block of 17 bytes (count `0F` plus the 16 data
-/// bytes).
-pub fn encode_raster_line(line: &[u8; RASTER_LINE_BYTES]) -> Vec<u8> {
+/// The manual (p. 35) requires a line whose compressed form exceeds the
+/// line length to be sent as one literal block of the line plus its count
+/// byte: 17 bytes for 16-byte lines, 71 for the 70-byte lines of the
+/// PT-P900 family. Lines are at most 128 bytes, one literal block.
+pub fn encode_raster_line(line: &[u8]) -> Vec<u8> {
     let packed = encode(line);
-    if packed.len() > RASTER_LINE_BYTES {
-        let mut literal = Vec::with_capacity(RASTER_LINE_BYTES + 1);
-        literal.push((RASTER_LINE_BYTES - 1) as u8);
+    if packed.len() > line.len() && !line.is_empty() && line.len() <= MAX_BLOCK {
+        let mut literal = Vec::with_capacity(line.len() + 1);
+        literal.push((line.len() - 1) as u8);
         literal.extend_from_slice(line);
         literal
     } else {
@@ -188,6 +188,16 @@ mod tests {
     #[test]
     fn raster_line_zero_compresses() {
         assert_eq!(encode_raster_line(&[0; 16]), [0xF1, 0x00]);
+    }
+
+    #[test]
+    fn wide_raster_line_falls_back_to_literal() {
+        let line: Vec<u8> = (0..70).map(|i| (i % 2) as u8 + 1).collect();
+        let enc = encode_raster_line(&line);
+        assert_eq!(enc.len(), 71);
+        assert_eq!(enc[0], 0x45);
+        assert_eq!(decode(&enc).unwrap(), line);
+        assert_eq!(encode_raster_line(&[0; 70]), [0xBB, 0x00]);
     }
 
     #[test]

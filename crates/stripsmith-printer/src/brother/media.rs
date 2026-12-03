@@ -1,194 +1,120 @@
-//! Tape geometry and length limits (manual section 2.3, pp. 13–21).
+//! Media codes of the raster protocol and lookups of the model's tape rows
+//! by status width code (manual section 2.3, pp. 13–21, p. 27, p. 32).
+//!
+//! Geometry, limits and codes per model come from the device profile
+//! ([`stripsmith_model::DeviceProfile`]); this module holds what the
+//! families share and the per-family `ESC i z` media type coding.
 
-use stripsmith_model::{TapeFamily, widths_match};
-
-/// Print head pins (p. 20, "Total number of pins: 128pin").
-pub const HEAD_PINS: usize = 128;
-
-/// Bytes per raster line, for every tape width (p. 20 table, last column).
-pub const RASTER_LINE_BYTES: usize = HEAD_PINS / 8;
-
-/// Resolution across the tape and, in normal mode, along it (p. 13).
-pub const DPI: u32 = 180;
-
-/// Resolution along the tape in high-resolution mode (p. 13, "180 dpi high,
-/// 360 dpi wide").
-pub const HIGH_RES_FEED_DPI: u32 = 360;
-
-/// Feed margin limits set with `ESC i d` (p. 17), in dots along the tape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MarginLimits {
-    pub min_dots: u16,
-    pub max_dots: u16,
-    /// "Minimum margin setting with no precut (unrelated to driver)", 24.3 mm.
-    pub min_no_precut_dots: u16,
-}
-
-pub const MARGIN_NORMAL: MarginLimits = MarginLimits {
-    min_dots: 14,
-    max_dots: 900,
-    min_no_precut_dots: 172,
-};
-pub const MARGIN_HIGH_RES: MarginLimits = MarginLimits {
-    min_dots: 28,
-    max_dots: 1800,
-    min_no_precut_dots: 344,
+use stripsmith_model::{
+    DeviceProfile, MediaKind, PrinterFamily, TapeFamily, TapeWidth, device_profiles, widths_match,
 };
 
-/// Label length limits (p. 18), in dots along the tape. The minimum covers
-/// "2 mm margins × 2 + minimum print area".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LengthLimits {
-    pub min_dots: u32,
-    pub max_dots: u32,
-}
+/// `ESC i z` n2 and status byte 11 for laminated tape on the PT-P750W and
+/// PT-H500 families (p. 32); the PT-P900 and PT-E310BT families code flat
+/// tape as [`stripsmith_model::RasterProtocol::media_type_tape`] instead.
+pub const MEDIA_LAMINATED: u8 = 0x01;
+/// Non-laminated tape, PT-P750W and PT-H500 families (p. 32).
+pub const MEDIA_NON_LAMINATED: u8 = 0x03;
+/// HS 2:1 heat-shrink tube, every family (p. 32).
+pub const MEDIA_HEAT_SHRINK_2TO1: u8 = 0x11;
+/// HS 3:1 heat-shrink tube, every family (p. 32).
+pub const MEDIA_HEAT_SHRINK_3TO1: u8 = 0x17;
 
-pub const LENGTH_TZE_NORMAL: LengthLimits = LengthLimits {
-    min_dots: 31,
-    max_dots: 7086,
-};
-pub const LENGTH_TZE_HIGH_RES: LengthLimits = LengthLimits {
-    min_dots: 60,
-    max_dots: 14172,
-};
-pub const LENGTH_HEAT_SHRINK: LengthLimits = LengthLimits {
-    min_dots: 31,
-    max_dots: 3543,
-};
-
-/// Shortest piece of tape the printer feeds out, in 0.1 mm (p. 18: cutter
-/// position makes any label of 24.5 mm or less come out as 24.5 mm).
-pub const MIN_FED_TAPE_TENTH_MM: u32 = 245;
-
-/// Geometry of one tape width (p. 14 table and p. 20/21 pin tables).
+/// Returns the `ESC i z` media type code (n2) of a media kind on a model,
+/// or `None` where the model's reference defines none.
 ///
-/// The model's device profile ([`stripsmith_model::pt_p750w`]) is the
-/// geometry the driver uses; these tables keep the manual's media IDs and
-/// dot columns and a test checks them equal to the profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TapeGeometry {
-    /// Width code of status byte 10 (p. 27) and `ESC i z` n3 (p. 32); 0
-    /// where unknown. The manual lists codes for TZe tape only.
-    pub status_width_mm: u8,
-    pub name: &'static str,
-    /// Media family: flat tape or one of the tube ratios.
-    pub family: TapeFamily,
-    /// Nominal width in 0.1 mm (177 for HS 17.7 mm).
-    pub width_tenth_mm: u16,
-    /// Media ID from the p. 14/15 tables.
-    pub media_id: u16,
-    /// Tape width in dots (column 1).
-    pub width_dots: u16,
-    /// Print area width in dots (column 3).
-    pub print_area_dots: u16,
-    /// Width offset in dots (column 5).
-    pub width_offset_dots: u16,
-    /// Head pins before the print area, counted from pin 0 (p. 20).
-    pub left_margin_pins: u16,
-}
-
-impl TapeGeometry {
-    /// Returns the pins after the print area (equal to the left margin in
-    /// every row of the manual's tables).
-    pub fn right_margin_pins(&self) -> u16 {
-        HEAD_PINS as u16 - self.left_margin_pins - self.print_area_dots
-    }
-
-    /// Returns the nominal width in mm.
-    pub fn width_mm(&self) -> f64 {
-        f64::from(self.width_tenth_mm) / 10.0
+/// - PT-P750W and PT-H500 families: 01h laminated, 03h non-laminated.
+/// - PT-P900 family: 00h for laminated and non-laminated tape; 09h in
+///   high resolution, which the reference allows on laminated tape only.
+/// - PT-E310BT family: 00h laminated (and self-laminating, not offered);
+///   09h in high resolution. The reference names no code for non-laminated
+///   tape, so it goes unchecked.
+/// - Tubes: 11h (HS 2:1), 17h (HS 3:1) everywhere.
+pub fn media_type_code(profile: &DeviceProfile, media: &MediaKind, high_res: bool) -> Option<u8> {
+    let protocol = &profile.protocol;
+    let flat = || match (high_res, protocol.media_type_high_res) {
+        (true, Some(code)) => code,
+        _ => protocol.media_type_tape,
+    };
+    match media {
+        MediaKind::Laminated => Some(match profile.family {
+            PrinterFamily::P750w | PrinterFamily::H500 => MEDIA_LAMINATED,
+            PrinterFamily::P900 | PrinterFamily::E3e5 => flat(),
+        }),
+        MediaKind::NonLaminated => match profile.family {
+            PrinterFamily::P750w | PrinterFamily::H500 => Some(MEDIA_NON_LAMINATED),
+            PrinterFamily::P900 => Some(flat()),
+            PrinterFamily::E3e5 => None,
+        },
+        MediaKind::HeatShrink => Some(MEDIA_HEAT_SHRINK_2TO1),
+        MediaKind::HeatShrink3To1 => Some(MEDIA_HEAT_SHRINK_3TO1),
+        _ => None,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-const fn tape(
-    status_width_mm: u8,
-    name: &'static str,
-    family: TapeFamily,
-    width_tenth_mm: u16,
-    media_id: u16,
-    width_dots: u16,
-    print_area_dots: u16,
-    width_offset_dots: u16,
-    left_margin_pins: u16,
-) -> TapeGeometry {
-    TapeGeometry {
-        status_width_mm,
-        name,
-        family,
-        width_tenth_mm,
-        media_id,
-        width_dots,
-        print_area_dots,
-        width_offset_dots,
-        left_margin_pins,
+/// Returns the status media type code (byte 11) of a tube family, which a
+/// model must list to take that tube.
+pub fn tube_status_media_type(family: TapeFamily) -> Option<u8> {
+    match family {
+        TapeFamily::Tape => None,
+        TapeFamily::HeatShrink2To1 => Some(MEDIA_HEAT_SHRINK_2TO1),
+        TapeFamily::HeatShrink3To1 => Some(MEDIA_HEAT_SHRINK_3TO1),
     }
 }
 
-const TZE: TapeFamily = TapeFamily::Tape;
-const HS2: TapeFamily = TapeFamily::HeatShrink2To1;
-const HS3: TapeFamily = TapeFamily::HeatShrink3To1;
-
-/// TZe laminated and non-laminated tape (p. 14, p. 20).
-pub const TZE_TAPES: [TapeGeometry; 6] = [
-    tape(4, "3.5 mm", TZE, 35, 263, 24, 24, 0, 52),
-    tape(6, "6 mm", TZE, 60, 257, 42, 32, 5, 48),
-    tape(9, "9 mm", TZE, 90, 258, 64, 50, 7, 39),
-    tape(12, "12 mm", TZE, 120, 259, 84, 70, 7, 29),
-    tape(18, "18 mm", TZE, 180, 260, 128, 112, 8, 8),
-    tape(24, "24 mm", TZE, 240, 261, 170, 128, 21, 0),
-];
-
-/// Heat-shrink tube (p. 15, p. 21). IDs 415–419 are HS 2:1 (media type 11h),
-/// 420–423 are HS 3:1 (media type 17h).
-///
-/// The manual gives no status width code for tubes. An HSe-241 (HS 2:1
-/// 17.7 mm) reports code 18 over SNMP (plan.md "Cassette detection over
-/// SNMP"), the only verified code; the others are 0 (unknown), so the
-/// driver leaves the `ESC i z` width unchecked for them.
-pub const HEAT_SHRINK_TUBES: [TapeGeometry; 9] = [
-    tape(0, "HS 5.8 mm", HS2, 58, 415, 40, 28, 6, 50),
-    tape(0, "HS 8.8 mm", HS2, 88, 416, 62, 48, 8, 40),
-    tape(0, "HS 11.7 mm", HS2, 117, 417, 82, 66, 8, 31),
-    tape(18, "HS 17.7 mm", HS2, 177, 418, 126, 106, 10, 11),
-    tape(0, "HS 23.6 mm", HS2, 236, 419, 168, 128, 20, 0),
-    tape(0, "HS 5.2 mm", HS3, 52, 420, 36, 20, 8, 54),
-    tape(0, "HS 9.0 mm", HS3, 90, 421, 64, 44, 10, 42),
-    tape(0, "HS 11.2 mm", HS3, 112, 422, 80, 50, 15, 39),
-    tape(0, "HS 21.0 mm", HS3, 210, 423, 148, 120, 14, 4),
-];
-
-/// Looks up TZe geometry by the width code of status byte 10.
-pub fn tze_by_status_width(width_mm: u8) -> Option<&'static TapeGeometry> {
-    TZE_TAPES.iter().find(|t| t.status_width_mm == width_mm)
+/// Looks up the flat tape row of a status width code (byte 10). Without a
+/// profile, the first model of the printer tables that has the code
+/// answers: flat tape codes agree across all families (3.5 mm reports 4).
+pub fn tape_by_status_width(profile: Option<&DeviceProfile>, code: u8) -> Option<TapeWidth> {
+    let find = |p: &DeviceProfile| {
+        p.tape_widths
+            .iter()
+            .find(|t| t.status_width_code == Some(code))
+            .cloned()
+    };
+    match profile {
+        Some(p) => find(p),
+        None => device_profiles().iter().find_map(find),
+    }
 }
 
-/// Looks up the geometry of a family and nominal width.
-pub fn geometry(family: TapeFamily, width_mm: f64) -> Option<&'static TapeGeometry> {
-    TZE_TAPES
-        .iter()
-        .chain(HEAT_SHRINK_TUBES.iter())
-        .find(|t| t.family == family && widths_match(t.width_mm(), width_mm))
-}
-
-/// Resolves a tube from its family and the status width code: the tube
-/// whose nominal width equals `hint_mm` (IPP `media-ready`, exact) if any,
-/// else the tube nearest to the code. Tube codes are verified for HS 2:1
-/// 17.7 mm only (code 18); the nearest-width rule covers the others.
+/// Resolves a tube of a model from its family and the status width code:
+/// the tube whose nominal width equals `hint_mm` (IPP `media-ready`, exact)
+/// if any, else the only tube whose row has the code, else the tube nearest
+/// to the code in mm. Codes are whole millimetres (HS 17.7 mm reports 18);
+/// rows without a confirmed code rely on the nearest-width rule.
 pub fn tube_by_status_width(
+    profile: &DeviceProfile,
     family: TapeFamily,
     width_code: u8,
     hint_mm: Option<f64>,
-) -> Option<&'static TapeGeometry> {
-    let tubes = || HEAT_SHRINK_TUBES.iter().filter(move |t| t.family == family);
-    if let Some(t) = hint_mm.and_then(|h| tubes().find(|t| widths_match(t.width_mm(), h))) {
+) -> Option<&TapeWidth> {
+    if family == TapeFamily::Tape {
+        return None;
+    }
+    let tubes = || {
+        profile
+            .tube_widths
+            .iter()
+            .filter(move |t| t.family == family)
+            .map(|t| &t.geometry)
+    };
+    if let Some(t) = hint_mm.and_then(|h| tubes().find(|t| widths_match(t.width_mm, h))) {
         return Some(t);
     }
     if width_code == 0 {
         return None;
     }
-    let code_tenths = i32::from(width_code) * 10;
-    tubes().min_by_key(|t| (i32::from(t.width_tenth_mm) - code_tenths).abs())
+    let mut coded = tubes().filter(|t| t.status_width_code == Some(width_code));
+    if let (Some(t), None) = (coded.next(), coded.next()) {
+        return Some(t);
+    }
+    let code_mm = f64::from(width_code);
+    tubes().min_by(|a, b| {
+        (a.width_mm - code_mm)
+            .abs()
+            .total_cmp(&(b.width_mm - code_mm).abs())
+    })
 }
 
 /// Converts millimetres to dots at `dpi`, rounded to nearest.
@@ -199,45 +125,55 @@ pub fn mm_to_dots(mm: f64, dpi: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stripsmith_model::{device_profile, pt_p750w};
 
-    #[test]
-    fn pin_tables_fill_the_head() {
-        for t in TZE_TAPES.iter().chain(HEAT_SHRINK_TUBES.iter()) {
-            assert_eq!(t.right_margin_pins(), t.left_margin_pins, "{}", t.name);
-        }
+    fn profile(id: &str) -> DeviceProfile {
+        device_profile(id).unwrap()
     }
 
     #[test]
     fn margin_limits_match_mm() {
-        assert_eq!(mm_to_dots(2.0, DPI), u32::from(MARGIN_NORMAL.min_dots));
+        let p = pt_p750w();
+        let l = p.protocol.limits;
+        assert_eq!(mm_to_dots(2.0, p.dpi_x), l.margin.min);
         assert_eq!(
-            mm_to_dots(2.0, HIGH_RES_FEED_DPI),
-            u32::from(MARGIN_HIGH_RES.min_dots)
+            mm_to_dots(2.0, p.high_res_dpi_x.unwrap()),
+            l.margin_high_res.unwrap().min
         );
-        assert_eq!(mm_to_dots(127.0, DPI), u32::from(MARGIN_NORMAL.max_dots));
+        assert_eq!(mm_to_dots(127.0, p.dpi_x), l.margin.max);
+        // PT-P900 family: 1 mm minimum at 360 dpi (PT-P900 reference p. 5).
+        let p = profile("brother-pt-p950nw");
+        assert_eq!(mm_to_dots(1.0, p.dpi_x), p.protocol.limits.margin.min);
+        assert_eq!(mm_to_dots(127.0, p.dpi_x), p.protocol.limits.margin.max);
     }
 
     #[test]
-    fn tables_equal_model_profile() {
-        let p = stripsmith_model::pt_p750w();
-        let mut seen = 0;
-        for t in TZE_TAPES.iter().chain(HEAT_SHRINK_TUBES.iter()) {
-            let m = p
-                .tape_geometry(t.family, t.width_mm())
-                .unwrap_or_else(|| panic!("{} missing in profile", t.name));
-            assert_eq!(m.pin_offset, u32::from(t.left_margin_pins), "{}", t.name);
-            assert_eq!(m.pin_count, u32::from(t.print_area_dots), "{}", t.name);
-            // Physical width in the profile is the mm column; dots are
-            // rounded from it.
-            let dots = (m.physical_width_mm * f64::from(DPI) / 25.4).round();
-            assert!((dots - f64::from(t.width_dots)).abs() <= 1.0, "{}", t.name);
-            seen += 1;
-        }
-        let in_profile = p.tape_widths.len() + p.tube_widths.len();
-        assert_eq!(seen, in_profile);
-        for t in &p.tube_widths {
-            let max_dots = mm_to_dots(t.max_length_mm, DPI);
-            assert!(max_dots.abs_diff(LENGTH_HEAT_SHRINK.max_dots) <= 1);
+    fn media_codes_per_family() {
+        let lam = MediaKind::Laminated;
+        let non = MediaKind::NonLaminated;
+        let p750 = pt_p750w();
+        let h500 = profile("brother-pt-h500");
+        let p950 = profile("brother-pt-p950nw");
+        let e560 = profile("brother-pt-e560bt");
+        assert_eq!(media_type_code(&p750, &lam, false), Some(0x01));
+        assert_eq!(media_type_code(&p750, &lam, true), Some(0x01));
+        assert_eq!(media_type_code(&p750, &non, false), Some(0x03));
+        assert_eq!(media_type_code(&h500, &non, false), Some(0x03));
+        assert_eq!(media_type_code(&p950, &lam, false), Some(0x00));
+        assert_eq!(media_type_code(&p950, &lam, true), Some(0x09));
+        assert_eq!(media_type_code(&p950, &non, false), Some(0x00));
+        assert_eq!(media_type_code(&e560, &lam, true), Some(0x09));
+        assert_eq!(media_type_code(&e560, &non, false), None);
+        for p in [&p750, &h500, &p950, &e560] {
+            assert_eq!(
+                media_type_code(p, &MediaKind::HeatShrink, false),
+                Some(0x11)
+            );
+            assert_eq!(
+                media_type_code(p, &MediaKind::HeatShrink3To1, false),
+                Some(0x17)
+            );
+            assert_eq!(media_type_code(p, &MediaKind::Satin, false), None);
         }
     }
 
@@ -245,31 +181,41 @@ mod tests {
     fn tubes_by_status_width() {
         let hs2 = TapeFamily::HeatShrink2To1;
         let hs3 = TapeFamily::HeatShrink3To1;
-        assert_eq!(
-            tube_by_status_width(hs2, 18, None).unwrap().name,
-            "HS 17.7 mm"
-        );
-        assert_eq!(
-            tube_by_status_width(hs2, 18, Some(17.7)).unwrap().media_id,
-            418
-        );
+        let p = pt_p750w();
+        let id = |t: Option<&TapeWidth>| t.map(|t| t.media_id);
+        assert_eq!(id(tube_by_status_width(&p, hs2, 18, None)), Some(418));
+        assert_eq!(id(tube_by_status_width(&p, hs2, 18, Some(17.7))), Some(418));
         // IPP width wins over the code.
-        assert_eq!(
-            tube_by_status_width(hs2, 18, Some(23.6)).unwrap().media_id,
-            419
-        );
-        assert_eq!(tube_by_status_width(hs3, 9, None).unwrap().media_id, 421);
-        assert_eq!(tube_by_status_width(hs2, 0, None), None);
-        assert_eq!(tube_by_status_width(TapeFamily::Tape, 18, None), None);
-        assert_eq!(geometry(hs3, 9.0).unwrap().print_area_dots, 44);
-        assert_eq!(geometry(TapeFamily::Tape, 9.0).unwrap().print_area_dots, 50);
+        assert_eq!(id(tube_by_status_width(&p, hs2, 18, Some(23.6))), Some(419));
+        assert_eq!(id(tube_by_status_width(&p, hs2, 12, None)), Some(417));
+        assert_eq!(id(tube_by_status_width(&p, hs3, 9, None)), Some(421));
+        assert_eq!(tube_by_status_width(&p, hs2, 0, None), None);
+        assert_eq!(tube_by_status_width(&p, TapeFamily::Tape, 18, None), None);
+        // PT-P900 family: HS 2:1 codes from its reference; HS 3:1 31 mm by
+        // nearest width.
+        let p = profile("brother-pt-p950nw");
+        assert_eq!(id(tube_by_status_width(&p, hs2, 9, None)), Some(416));
+        assert_eq!(id(tube_by_status_width(&p, hs3, 31, None)), Some(424));
+        // PT-E310BT family: HS 3:1 5.2 mm reports 5.
+        let p = profile("brother-pt-e560bt");
+        assert_eq!(id(tube_by_status_width(&p, hs3, 5, None)), Some(420));
     }
 
     #[test]
     fn lookup_by_status_width() {
-        assert_eq!(tze_by_status_width(4).unwrap().name, "3.5 mm");
-        assert_eq!(tze_by_status_width(24).unwrap().print_area_dots, 128);
-        assert!(tze_by_status_width(0).is_none());
-        assert!(tze_by_status_width(36).is_none());
+        let p = pt_p750w();
+        let w = |p: Option<&DeviceProfile>, c| tape_by_status_width(p, c).map(|t| t.width_mm);
+        assert_eq!(w(Some(&p), 4), Some(3.5));
+        assert_eq!(tape_by_status_width(Some(&p), 24).unwrap().pin_count, 128);
+        assert_eq!(w(Some(&p), 0), None);
+        assert_eq!(w(Some(&p), 36), None);
+        let p950 = profile("brother-pt-p950nw");
+        assert_eq!(
+            tape_by_status_width(Some(&p950), 36).unwrap().pin_count,
+            454
+        );
+        assert_eq!(w(None, 4), Some(3.5));
+        assert_eq!(w(None, 36), Some(36.0));
+        assert_eq!(w(None, 7), None);
     }
 }

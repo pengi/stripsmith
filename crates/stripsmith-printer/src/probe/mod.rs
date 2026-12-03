@@ -14,7 +14,7 @@ pub mod snmp;
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use stripsmith_model::TapeSpec;
+use stripsmith_model::{DeviceProfile, TapeSpec};
 
 use crate::brother::{cassette, status::Status};
 use crate::error::{Error, Result};
@@ -82,17 +82,31 @@ impl ProbeResult {
         self
     }
 
-    /// Adds a status block and the tape it describes. The width from IPP
-    /// (exact for tubes, e.g. `roll_current_17.7x0mm`) resolves the tube
-    /// size; the status block alone gives a whole-mm code (18 for HS
-    /// 17.7 mm), and SNMP's media name rounds the same way (`18mm(0.70")`).
-    /// The detected tape's width replaces `loaded_width_mm`, so width
-    /// checks and tape checks agree.
-    pub fn with_cassette(mut self, status: Option<Status>) -> Self {
+    /// Adds a status block and the tape it describes, read with the profile
+    /// of the model the block names; see [`ProbeResult::with_cassette_for`].
+    pub fn with_cassette(self, status: Option<Status>) -> Self {
+        self.with_cassette_for(status, None)
+    }
+
+    /// Adds a status block and the tape it describes. Widths come from the
+    /// tape rows of the model the block names (byte 4), else of `fallback`,
+    /// the configured model. The width from IPP (exact for tubes, e.g.
+    /// `roll_current_17.7x0mm`) resolves the tube size; the status block
+    /// alone gives a whole-mm code (18 for HS 17.7 mm), and SNMP's media
+    /// name rounds the same way (`18mm(0.70")`). The detected tape's width
+    /// replaces `loaded_width_mm`, so width checks and tape checks agree.
+    pub fn with_cassette_for(
+        mut self,
+        status: Option<Status>,
+        fallback: Option<&DeviceProfile>,
+    ) -> Self {
         let hint = self
             .loaded_width_mm
             .or_else(|| self.media_name.as_deref().and_then(width_from_media_name));
-        self.loaded_tape = status.as_ref().and_then(|s| cassette::loaded_tape(s, hint));
+        self.loaded_tape = status.as_ref().and_then(|s| {
+            let profile = cassette::profile_for(s, fallback);
+            cassette::loaded_tape(s, profile.as_ref(), hint)
+        });
         if let Some(t) = &self.loaded_tape {
             self.loaded_width_mm = Some(t.width_mm);
         }
@@ -174,6 +188,9 @@ pub struct NetworkProbe {
     pub timeout: Duration,
     /// Reads the status block after IPP answered.
     pub read_cassette: bool,
+    /// Configured model: reads a status block whose model code the printer
+    /// tables lack.
+    pub profile: Option<DeviceProfile>,
     /// Set after the status block GET got no reply; later probes skip it.
     snmp_silent: bool,
 }
@@ -188,8 +205,15 @@ impl NetworkProbe {
             community: "public".to_owned(),
             timeout: PROBE_TIMEOUT,
             read_cassette: true,
+            profile: None,
             snmp_silent: false,
         }
+    }
+
+    /// Sets the configured model, the fallback for unknown model codes.
+    pub fn with_profile(mut self, profile: DeviceProfile) -> Self {
+        self.profile = Some(profile);
+        self
     }
 
     /// Reads the status block; `None` when SNMP gives none. A malformed
@@ -215,7 +239,7 @@ impl Probe for NetworkProbe {
         let ipp_err = match self.ipp.probe() {
             Ok(r) => {
                 let block = self.cassette();
-                return Ok(r.with_cassette(block));
+                return Ok(r.with_cassette_for(block, self.profile.as_ref()));
             }
             Err(e) => e,
         };
@@ -224,7 +248,13 @@ impl Probe for NetworkProbe {
         if matches!(ipp_err, Error::Unreachable { .. }) {
             return Err(ipp_err);
         }
-        snmp::probe(&self.host, &self.community, self.timeout).map_err(|snmp_err| {
+        snmp::probe(
+            &self.host,
+            &self.community,
+            self.timeout,
+            self.profile.as_ref(),
+        )
+        .map_err(|snmp_err| {
             Error::Probe(format!(
                 "Cannot read printer status at {}: IPP: {}; SNMP: {}",
                 self.host,

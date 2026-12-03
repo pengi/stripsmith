@@ -1,25 +1,30 @@
-//! Placement of bitmap rows on the 128-pin head (manual p. 19–20, p. 36).
+//! Placement of bitmap rows on the print head (manual p. 19–20, p. 36).
+
+use stripsmith_model::TapeWidth;
 
 use super::Error;
-use super::media::{RASTER_LINE_BYTES, TapeGeometry};
 
-/// Places one bitmap row (dots across the tape) into a 16-byte raster line.
+/// Places one bitmap row (dots across the tape) into a raster line of
+/// `line_bytes` bytes.
 ///
-/// Dot `i` of `row` goes to head pin `left_margin_pins + i`. Pin `p` is bit
+/// Dot `i` of `row` goes to head pin `pin_offset + i`. Pin `p` is bit
 /// `7 - p % 8` of byte `p / 8` (MSB first, p. 19). The manual's figures
 /// disagree on whether pin 0 is the first or the last byte (p. 20 vs p. 36);
-/// since the margins are symmetric, the choice only mirrors the image across
-/// the tape, which the first test print settles.
-pub fn place_row(tape: &TapeGeometry, row: &[bool]) -> Result<[u8; RASTER_LINE_BYTES], Error> {
-    let max = usize::from(tape.print_area_dots);
+/// with the symmetric margins of the 128-pin heads the choice only mirrors
+/// the image across the tape. The PT-P900 family's ranges sit 8 pins off
+/// centre, so there the choice shifts the print by 16 pins.
+// TODO(hardware): verify which tape edge pin 0 faces on a PT-P900-family
+// printer (pending test print).
+pub fn place_row(tape: &TapeWidth, line_bytes: usize, row: &[bool]) -> Result<Vec<u8>, Error> {
+    let max = tape.pin_count as usize;
     if row.len() > max {
         return Err(Error::RowTooWide {
             got: row.len(),
             max,
         });
     }
-    let mut line = [0u8; RASTER_LINE_BYTES];
-    let offset = usize::from(tape.left_margin_pins);
+    let mut line = vec![0u8; line_bytes];
+    let offset = tape.pin_offset as usize;
     for (i, _) in row.iter().enumerate().filter(|(_, on)| **on) {
         let pin = offset + i;
         line[pin / 8] |= 0x80 >> (pin % 8);
@@ -27,47 +32,61 @@ pub fn place_row(tape: &TapeGeometry, row: &[bool]) -> Result<[u8; RASTER_LINE_B
     Ok(line)
 }
 
-/// Returns whether head pin `pin` is set in `line`.
-pub fn pin_is_set(line: &[u8; RASTER_LINE_BYTES], pin: usize) -> bool {
-    line[pin / 8] & (0x80 >> (pin % 8)) != 0
+/// Returns whether head pin `pin` is set in `line`; pins past the line are
+/// unset.
+pub fn pin_is_set(line: &[u8], pin: usize) -> bool {
+    line.get(pin / 8)
+        .is_some_and(|b| b & (0x80 >> (pin % 8)) != 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::brother::media::{TZE_TAPES, tze_by_status_width};
+    use stripsmith_model::{TapeFamily, device_profile, pt_p750w};
 
     #[test]
     fn full_row_covers_exactly_the_print_area() {
-        for tape in &TZE_TAPES {
-            let row = vec![true; usize::from(tape.print_area_dots)];
-            let line = place_row(tape, &row).unwrap();
-            let first = usize::from(tape.left_margin_pins);
-            let last = first + usize::from(tape.print_area_dots);
-            for pin in 0..128 {
-                assert_eq!(
-                    pin_is_set(&line, pin),
-                    (first..last).contains(&pin),
-                    "{} pin {pin}",
-                    tape.name
-                );
+        for id in ["brother-pt-p750w", "brother-pt-p950nw"] {
+            let p = device_profile(id).unwrap();
+            let bytes = p.protocol.line_bytes as usize;
+            for tape in &p.tape_widths {
+                let row = vec![true; tape.pin_count as usize];
+                let line = place_row(tape, bytes, &row).unwrap();
+                assert_eq!(line.len(), bytes);
+                let first = tape.pin_offset as usize;
+                let last = first + tape.pin_count as usize;
+                for pin in 0..p.head_pins as usize {
+                    assert_eq!(
+                        pin_is_set(&line, pin),
+                        (first..last).contains(&pin),
+                        "{id} {} mm pin {pin}",
+                        tape.width_mm
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn twelve_mm_first_dot() {
-        let tape = tze_by_status_width(12).unwrap();
-        let line = place_row(tape, &[true]).unwrap();
+        let p = pt_p750w();
+        let tape = p.tape_geometry(TapeFamily::Tape, 12.0).unwrap();
+        let line = place_row(tape, 16, &[true]).unwrap();
         // Pin 29 = byte 3, bit 5 from MSB.
         assert_eq!(line[3], 0x04);
+        // PT-P950NW, 12 mm: pin 197 = byte 24, bit 5 from MSB.
+        let p = device_profile("brother-pt-p950nw").unwrap();
+        let tape = p.tape_geometry(TapeFamily::Tape, 12.0).unwrap();
+        let line = place_row(tape, 70, &[true]).unwrap();
+        assert_eq!(line[24], 0x04);
     }
 
     #[test]
     fn rejects_wide_row() {
-        let tape = tze_by_status_width(6).unwrap();
+        let p = pt_p750w();
+        let tape = p.tape_geometry(TapeFamily::Tape, 6.0).unwrap();
         assert_eq!(
-            place_row(tape, &[false; 33]),
+            place_row(tape, 16, &[false; 33]),
             Err(Error::RowTooWide { got: 33, max: 32 })
         );
     }

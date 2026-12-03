@@ -1,7 +1,7 @@
 //! Status blocks read over SNMP from a PT-P750W with three cassettes
 //! (plan.md "Cassette detection over SNMP"), and damaged blocks.
 
-use stripsmith_model::{Color, MediaKind, TapeSpec};
+use stripsmith_model::{Color, MediaKind, TapeSpec, device_profile};
 use stripsmith_printer::brother::status::{MediaType, Status};
 use stripsmith_printer::probe::snmp::{self, Response, Value};
 use stripsmith_printer::{PrinterState, ProbeResult, ProbeSource};
@@ -162,4 +162,52 @@ fn malformed_blocks() {
         .unwrap();
     assert_eq!(t.tape_color, Color::Other("tape colour 77h".into()));
     assert_eq!(t.media, MediaKind::Other("media type 05h".into()));
+}
+
+/// A block whose model code the tables lack is read with the configured
+/// model's rows; a known code always uses its own model's rows.
+#[test]
+fn unknown_model_uses_configured_profile() {
+    let p950 = device_profile("brother-pt-p950nw").unwrap();
+    let mut b = HSE_241;
+    b[4] = 0x7A;
+    b[10] = 9;
+    let block = || Some(Status::decode(&b).unwrap());
+    let r = idle_ipp(None, None).with_cassette_for(block(), Some(&p950));
+    assert_eq!(r.loaded_tape, Some(tube(8.8)));
+    assert_eq!(
+        r.cassette.unwrap().summary(),
+        "Unknown (7Ah), width code 9, Heat-Shrink Tube (HS 2:1) (11h), White (Heat-shrink Tube) (70h) tape, \
+         Black (08h) text, errors: none"
+    );
+    // No configured model: tubes do not resolve.
+    assert_eq!(
+        idle_ipp(None, None).with_cassette(block()).loaded_tape,
+        None
+    );
+    // A PT-P750W block keeps its own rows whatever the configuration says.
+    let r = idle_ipp(None, None)
+        .with_cassette_for(Some(Status::decode(&HSE_241).unwrap()), Some(&p950));
+    assert_eq!(r.loaded_tape, Some(tube(17.7)));
+}
+
+/// A PT-E560BT on HS 3:1 5.2 mm (code 5, PT-E310BT reference p. 29), and
+/// on battery.
+#[test]
+fn e560bt_tube() {
+    let mut b = HSE_241;
+    b[4] = 0x7F;
+    b[6] = 0x22;
+    b[10] = 5;
+    b[11] = 0x17;
+    let s = Status::decode(&b).unwrap();
+    assert_eq!(s.battery.unwrap().to_string(), "Level 2 (half) (22h)");
+    let r = idle_ipp(None, None).with_cassette(Some(s));
+    assert_eq!(
+        r.loaded_tape,
+        Some(TapeSpec {
+            media: MediaKind::HeatShrink3To1,
+            ..tube(5.2)
+        })
+    );
 }

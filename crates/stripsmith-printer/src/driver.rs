@@ -73,8 +73,8 @@ impl CompletionPolicy {
     }
 }
 
-/// Driver of Brother P-touch printers that speak the PT-E550W/P750W/P710BT
-/// raster protocol.
+/// Driver of Brother P-touch printers that speak the P-touch raster
+/// protocol; every model-specific value comes from the profile.
 pub struct BrotherPt {
     connector: Box<dyn Connector + Send + Sync>,
     profile: DeviceProfile,
@@ -95,10 +95,13 @@ impl std::fmt::Debug for BrotherPt {
 
 impl BrotherPt {
     /// Returns a driver for `uri`: a TCP printer gets a [`NetworkProbe`] on
-    /// the same host, a `file://` dump none.
+    /// the same host, which falls back to `profile` for status blocks of
+    /// unknown models; a `file://` dump gets none.
     pub fn new(uri: &PrinterUri, profile: DeviceProfile) -> Self {
         let probe: Option<Box<dyn Probe + Send>> = match uri {
-            PrinterUri::Tcp { host, .. } => Some(Box::new(NetworkProbe::new(host))),
+            PrinterUri::Tcp { host, .. } => Some(Box::new(
+                NetworkProbe::new(host).with_profile(profile.clone()),
+            )),
             PrinterUri::File { .. } => None,
         };
         Self::with_parts(connector_for(uri), profile, probe)

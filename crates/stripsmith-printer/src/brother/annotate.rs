@@ -3,8 +3,9 @@
 
 use std::ops::Range;
 
-use super::commands::{self, AdvancedMode, ESC, PrintInfo, VariousMode, esc_i};
-use super::media::{HEAD_PINS, RASTER_LINE_BYTES};
+use stripsmith_model::RasterProtocol;
+
+use super::commands::{self, AdvancedMode, ESC, PageKind, PrintInfo, VariousMode, esc_i};
 use super::packbits;
 use super::raster::pin_is_set;
 
@@ -18,8 +19,12 @@ pub struct Item {
     pub pins: Option<String>,
 }
 
-/// Splits `stream` into commands. Unknown bytes become one item each.
-pub fn annotate(stream: &[u8]) -> Vec<Item> {
+/// Splits `stream` into commands of a model speaking `protocol`, whose
+/// raster command and line length decode the raster lines. Unknown bytes
+/// become one item each.
+pub fn annotate(stream: &[u8], protocol: &RasterProtocol) -> Vec<Item> {
+    let line_bytes = protocol.line_bytes as usize;
+    let raster_command = protocol.raster_command.byte();
     let mut items = Vec::new();
     let mut tiff = false;
     let mut i = 0;
@@ -81,18 +86,19 @@ pub fn annotate(stream: &[u8]) -> Vec<Item> {
                     format!("Select compression mode (M): {mode}"),
                 ));
             }
-            commands::RASTER_GRAPHICS if rest.len() >= 3 => {
+            c if c == raster_command && rest.len() >= 3 => {
                 let k = usize::from(u16::from_le_bytes([rest[1], rest[2]]));
+                let name = char::from(c);
                 let Some(data) = rest.get(3..3 + k) else {
                     i = stream.len();
                     items.push(item(
                         start..i,
-                        format!("Raster graphics transfer (G) k={k}: truncated"),
+                        format!("Raster graphics transfer ({name}) k={k}: truncated"),
                     ));
                     continue;
                 };
                 i += 3 + k;
-                items.push(raster_item(start..i, k, data, tiff));
+                items.push(raster_item(start..i, name, k, data, tiff, line_bytes));
             }
             ESC if rest.len() >= 2 && rest[1] == b'@' => {
                 i += 2;
@@ -112,33 +118,41 @@ pub fn annotate(stream: &[u8]) -> Vec<Item> {
     items
 }
 
-fn raster_item(range: Range<usize>, k: usize, data: &[u8], tiff: bool) -> Item {
+fn raster_item(
+    range: Range<usize>,
+    name: char,
+    k: usize,
+    data: &[u8],
+    tiff: bool,
+    line_bytes: usize,
+) -> Item {
     let expanded = if tiff {
         packbits::decode(data)
     } else {
         Ok(data.to_vec())
     };
-    let mut line = [0u8; RASTER_LINE_BYTES];
+    let mut line = vec![0u8; line_bytes];
     let note = match expanded {
         Ok(bytes) => {
             // Over-long data is cut off and short data zero-filled (p. 37).
-            let n = bytes.len().min(RASTER_LINE_BYTES);
+            let n = bytes.len().min(line_bytes);
             line[..n].copy_from_slice(&bytes[..n]);
-            if bytes.len() == RASTER_LINE_BYTES {
+            if bytes.len() == line_bytes {
                 String::new()
             } else {
-                format!(" [expands to {} bytes, expected 16]", bytes.len())
+                format!(" [expands to {} bytes, expected {line_bytes}]", bytes.len())
             }
         }
         Err(e) => format!(" [{e}]"),
     };
-    let on = (0..HEAD_PINS).filter(|&p| pin_is_set(&line, p)).count();
-    let pins: String = (0..HEAD_PINS)
+    let head_pins = line_bytes * 8;
+    let on = (0..head_pins).filter(|&p| pin_is_set(&line, p)).count();
+    let pins: String = (0..head_pins)
         .map(|p| if pin_is_set(&line, p) { '#' } else { '.' })
         .collect();
     Item {
         range,
-        text: format!("Raster graphics transfer (G) k={k}, {on} pins on{note}"),
+        text: format!("Raster graphics transfer ({name}) k={k}, {on} pins on{note}"),
         pins: Some(pins),
     }
 }
@@ -264,10 +278,11 @@ fn describe_print_info(pi: &PrintInfo) -> String {
         pi.width_mm,
         pi.length_mm,
         pi.raster_lines,
-        if pi.starting_page {
-            "starting page"
-        } else {
-            "other page"
+        match pi.page {
+            PageKind::Starting => "starting page".to_owned(),
+            PageKind::Other => "other page".to_owned(),
+            PageKind::Last => "last page".to_owned(),
+            PageKind::Unknown(b) => format!("unknown page kind {b}"),
         }
     )
 }
@@ -281,13 +296,15 @@ mod tests {
     use super::*;
     use crate::brother::commands::Compression;
     use crate::brother::page::{PageSettings, encode_page, job_start};
+    use stripsmith_model::{RasterCommand, device_profile, pt_p750w};
 
     #[test]
     fn annotates_full_job() {
         let settings = PageSettings {
-            media_type: Some(1),
+            media_type: 1,
+            check_media_type: true,
             width_mm: 12,
-            starting_page: true,
+            page: PageKind::Starting,
             various: VariousMode {
                 auto_cut: true,
                 mirror: false,
@@ -295,14 +312,15 @@ mod tests {
             cut_every: Some(1),
             advanced: AdvancedMode::default(),
             margin_dots: 14,
-            compression: Compression::Tiff,
+            compression: Some(Compression::Tiff),
+            raster_command: RasterCommand::UpperG,
             last_page: true,
         };
         let mut line = [0u8; 16];
         line[3] = 0x04;
-        let mut stream = job_start();
+        let mut stream = job_start(100);
         stream.extend(encode_page(&settings, &[[0; 16], [0; 16], line]));
-        let items = annotate(&stream);
+        let items = annotate(&stream, &pt_p750w().protocol);
         let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(texts[0], "Invalidate (NULL) x100");
         assert_eq!(texts[1], "Initialize (ESC @)");
@@ -319,8 +337,46 @@ mod tests {
     }
 
     #[test]
+    fn annotates_wide_lower_g_and_last_page() {
+        // `g` lines decode only for a model that uses `g`.
+        let h500 = device_profile("brother-pt-h500").unwrap();
+        let items = annotate(&[0x4D, 0x02, 0x67, 0x02, 0x00, 0xF1, 0x00], &h500.protocol);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].text, "Raster graphics transfer (g) k=2, 0 pins on");
+        assert_eq!(
+            annotate(&[0x67], &pt_p750w().protocol)[0].text,
+            "Unknown byte 67h"
+        );
+
+        let p950 = device_profile("brother-pt-p950nw").unwrap();
+        let mut line = vec![0u8; 70];
+        line[69] = 0x01;
+        let mut stream = vec![0x4D, 0x02];
+        stream.extend(crate::brother::commands::raster_line(
+            &line,
+            Compression::Tiff,
+            RasterCommand::UpperG,
+        ));
+        let items = annotate(&stream, &p950.protocol);
+        assert_eq!(items[1].text, "Raster graphics transfer (G) k=4, 1 pins on");
+        let pins = items[1].pins.as_ref().unwrap();
+        assert_eq!((pins.len(), pins.find('#')), (560, Some(559)));
+
+        let mut info = vec![
+            0x1B, 0x69, 0x7A, 0x84, 0x00, 0x18, 0x00, 0xAA, 0x02, 0x00, 0x00,
+        ];
+        info.extend([0x02, 0x00]);
+        let items = annotate(&info, &p950.protocol);
+        assert!(
+            items[0].text.ends_with("682 raster lines, last page"),
+            "{}",
+            items[0].text
+        );
+    }
+
+    #[test]
     fn unknown_bytes_do_not_stall() {
-        let items = annotate(&[0xAB, 0x1B, 0x69, 0x55, 0x4A]);
+        let items = annotate(&[0xAB, 0x1B, 0x69, 0x55, 0x4A], &pt_p750w().protocol);
         assert_eq!(items.len(), 3);
         assert!(items[1].text.contains("ESC i 55h"));
     }

@@ -1,38 +1,56 @@
 //! Byte stream of whole print jobs: label pages, margins and the finish page.
 //!
-//! Job layout (manual p. 5–7 and the PT-P750W driver sample on p. 11):
+//! Job layout (manual p. 5–7 and the PT-P750W driver sample on p. 11; the
+//! PT-H500, PT-P900 and PT-E310BT references give the same sequence):
 //! invalidate + `ESC @` once, then per page the full set of control codes
 //! (`ESC i a`, `ESC i z`, `ESC i M`, `ESC i A`, `ESC i K`, `ESC i d`, `M`),
 //! the raster lines and `FF`; the last page ends with `Control-Z`.
-//! `ESC i z` n9 is 0 on the first page and 1 on the others (p. 32).
+//! `ESC i z` n9 is 0 on the first page and 1 on the others (p. 32); models
+//! with a last-page value mark the last page, and a one-page job, with 2.
+//! Every model-specific value comes from the [`DeviceProfile`]: line
+//! length, invalidate length, raster command, media codes, limits and the
+//! commands the model lacks (`ESC i A`, half cut, high resolution).
 //!
 //! Margins: the printer feeds the `ESC i d` amount before and after the
 //! printed lines (p. 17, p. 34; the plan's print experiments measured
 //! trailing + leading margin = 4 mm between chained labels with 14 dots).
 //! A label's template margins are produced with that feed where possible:
-//! the feed is the smaller of the two margins, at least the 2 mm minimum
+//! the feed is the smaller of the two margins, at least the model's minimum
 //! (p. 17), and the same number of blank lines is removed from each end of
 //! the raster. The rest of the larger margin stays as blank lines, so the
 //! label on tape has the length of the preview.
 
-use stripsmith_model::{DeviceProfile, MediaKind, TapeFamily, TapeWidth, mm_to_dots};
-
-use super::commands::{AdvancedMode, Compression, VariousMode};
-use super::media::{
-    self, HEAD_PINS, LENGTH_HEAT_SHRINK, LENGTH_TZE_HIGH_RES, LENGTH_TZE_NORMAL, LengthLimits,
-    MARGIN_HIGH_RES, MARGIN_NORMAL, MarginLimits, RASTER_LINE_BYTES,
+use stripsmith_model::{
+    DeviceProfile, DotRange, MediaKind, ProfileWarning, TapeFamily, TapeWidth, mm_to_dots,
 };
+
+use super::commands::{AdvancedMode, Compression, PageKind, VariousMode};
+use super::media;
 use super::page::{self, PageSettings};
 use crate::error::{Error, Mm, Result};
 use crate::job::{CutMode, JobOptions, Label, blank_ends};
 
-/// Raster lines of the finish page. The cutter sits a little over 25 mm
-/// behind the print head, so the page must be longer than that distance:
-/// the boundary between the waiting label and the page then reaches the
-/// cutter during this job and cuts the label. The page is chained so the
-/// blank itself is not cut off (verification run 4); it stays in the
-/// printer as the lead-in of the next job.
+/// Raster lines of the finish page on the PT-P750W, at 180 dpi (28.2 mm).
+/// The cutter sits a little over 25 mm behind the print head, so the page
+/// must be longer than that distance: the boundary between the waiting
+/// label and the page then reaches the cutter during this job and cuts the
+/// label. The page is chained so the blank itself is not cut off
+/// (verification run 4); it stays in the printer as the lead-in of the next
+/// job. Other models get the same overrun beyond their own minimum feed
+/// ([`finish_lines`]).
 pub const FINISH_LINES: usize = 200;
+
+/// Length of the finish page beyond the model's minimum feed (the cutter
+/// distance), mm: [`FINISH_LINES`] at 180 dpi is 3.7 mm beyond the
+/// PT-P750W's 24.5 mm.
+pub const FINISH_OVERRUN_MM: f64 = 3.7;
+
+/// Returns the raster lines of the finish page at the model's normal
+/// resolution: the minimum feed plus [`FINISH_OVERRUN_MM`], rounded up
+/// ([`FINISH_LINES`] on the PT-P750W).
+pub fn finish_lines(profile: &DeviceProfile) -> usize {
+    mm_to_dots(profile.min_feed_mm + FINISH_OVERRUN_MM, profile.dpi_x).ceil() as usize
+}
 
 /// Encoded job ready to send.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,24 +64,25 @@ pub struct EncodedJob {
 
 /// Per-job settings derived from the profile and options.
 struct Setup<'p> {
+    profile: &'p DeviceProfile,
     tape: &'p TapeWidth,
     width_code: u8,
-    media_type: Option<u8>,
+    /// `ESC i z` n2 and whether the KIND flag is set.
+    media_type: u8,
+    check_media_type: bool,
     dpi: u32,
-    margins: MarginLimits,
-    lengths: LengthLimits,
+    margins: DotRange,
+    lengths: DotRange,
     min_margin_dots: usize,
 }
 
-/// Returns the `ESC i z` media type code (p. 32) of a media kind, if the
-/// manual defines one.
-pub fn media_type_code(media: &MediaKind) -> Option<u8> {
-    match media {
-        MediaKind::Laminated => Some(0x01),
-        MediaKind::NonLaminated => Some(0x03),
-        MediaKind::HeatShrink => Some(0x11),
-        MediaKind::HeatShrink3To1 => Some(0x17),
-        _ => None,
+impl Setup<'_> {
+    fn line_bytes(&self) -> usize {
+        self.profile.protocol.line_bytes as usize
+    }
+
+    fn head_pins(&self) -> usize {
+        self.profile.head_pins as usize
     }
 }
 
@@ -79,39 +98,44 @@ fn setup<'p>(
     opts: &JobOptions,
     warnings: &mut Vec<String>,
 ) -> Result<Setup<'p>> {
-    if profile.head_pins as usize != HEAD_PINS {
+    let protocol = &profile.protocol;
+    if protocol.line_bytes * 8 != profile.head_pins {
         return Err(Error::InvalidJob(format!(
-            "Unsupported print head of {} pins, expected {HEAD_PINS}",
-            profile.head_pins
+            "Invalid profile {}: {} pins in {}-byte raster lines",
+            profile.id, profile.head_pins, protocol.line_bytes
         )));
     }
     let family = job_family(opts);
+    let unknown_width = || {
+        let what = match family {
+            TapeFamily::Tape => "tape".to_owned(),
+            tube => tube.to_string(),
+        };
+        Error::InvalidJob(format!(
+            "Unknown {what} width {} mm for {}",
+            Mm(opts.tape_width_mm),
+            profile.name
+        ))
+    };
     let tape = profile
         .tape_geometry(family, opts.tape_width_mm)
-        .ok_or_else(|| {
-            let what = match family {
-                TapeFamily::Tape => "tape".to_owned(),
-                tube => tube.to_string(),
-            };
-            Error::InvalidJob(format!(
-                "Unknown {what} width {} mm for {}",
-                Mm(opts.tape_width_mm),
-                profile.name
-            ))
-        })?;
-    let width_code = if family == TapeFamily::Tape {
-        // Status width codes are whole millimetres; 3.5 mm tape is code 4
-        // (p. 27).
-        let code = tape.width_mm.round() as u8;
-        if media::tze_by_status_width(code).is_none() {
-            return Err(super::Error::UnknownTapeWidth(code).into());
+        .ok_or_else(unknown_width)?;
+    if let Some(code) = media::tube_status_media_type(family)
+        && !protocol.status_media_types.contains(&code)
+    {
+        // The tables share tube rows per family; a model that reports no
+        // such media (PT-P910BT) takes no tubes.
+        return Err(unknown_width());
+    }
+    let width_code = match (family, tape.status_width_code) {
+        (_, Some(code)) => code,
+        (TapeFamily::Tape, None) => {
+            return Err(super::Error::UnknownTapeWidth(tape.width_mm.round() as u8).into());
         }
-        code
-    } else {
-        // p. 32 asks for the width in mm; a tube reports its nearest whole
-        // mm (HS 17.7 mm: 18). Only verified codes are sent; 0 leaves the
-        // WIDTH flag off, so the printer does not check the width.
-        media::geometry(family, tape.width_mm).map_or(0, |g| g.status_width_mm)
+        // p. 32 asks for the width in mm; tubes without a confirmed code
+        // send 0, which leaves the WIDTH flag off, so the printer does not
+        // check the width.
+        (_, None) => 0,
     };
     if family != TapeFamily::Tape {
         // Tubes take full cuts only: the cutter must sever the sleeve.
@@ -129,32 +153,27 @@ fn setup<'p>(
             }
         }
         if opts.high_res {
-            // p. 18 lists only 180 x 180 dpi limits for tubes.
+            // p. 18 lists only normal resolution limits for tubes.
             return Err(Error::InvalidJob(format!(
                 "Unsupported high resolution on {family}"
             )));
         }
     }
-    let media_type = match &opts.media {
-        None => None,
-        Some(m) => {
-            let code = media_type_code(m);
-            if code.is_none() {
-                warnings.push(format!(
-                    "Media {m} has no printer media code; media type not checked by printer"
-                ));
-            }
-            code
-        }
-    };
     if opts.cut == CutMode::HalfCut {
-        let media_ok = opts.media.as_ref().is_none_or(MediaKind::supports_half_cut);
-        if !profile.supports_half_cut || !media_ok {
-            let what = opts
-                .media
-                .as_ref()
-                .map_or_else(|| profile.name.clone(), |m| format!("{m} tape"));
-            return Err(Error::InvalidJob(format!("Cannot half cut on {what}")));
+        if !profile.supports_half_cut {
+            return Err(Error::InvalidJob(format!(
+                "Cannot half cut on {}",
+                profile.name
+            )));
+        }
+        if let Some(m) = opts.media.as_ref().filter(|m| !m.supports_half_cut()) {
+            return Err(Error::InvalidJob(format!("Cannot half cut on {m} tape")));
+        }
+        if profile
+            .warnings
+            .contains(&ProfileWarning::HalfCutUnconfirmed)
+        {
+            warnings.push(format!("Unconfirmed half cut on {}", profile.name));
         }
     }
     if opts.chain && !profile.supports_chain_printing {
@@ -163,26 +182,92 @@ fn setup<'p>(
             profile.name
         )));
     }
+    let limits = &protocol.limits;
     let (dpi, margins, lengths) = if family != TapeFamily::Tape {
-        (profile.dpi_x, MARGIN_NORMAL, LENGTH_HEAT_SHRINK)
+        (
+            profile.dpi_x,
+            limits.margin,
+            limits.length_tube.unwrap_or(limits.length),
+        )
     } else if opts.high_res {
-        let dpi = profile.high_res_dpi_x.ok_or_else(|| {
-            Error::InvalidJob(format!("Unsupported high resolution on {}", profile.name))
-        })?;
-        (dpi, MARGIN_HIGH_RES, LENGTH_TZE_HIGH_RES)
+        let unsupported =
+            || Error::InvalidJob(format!("Unsupported high resolution on {}", profile.name));
+        let dpi = profile.high_res_dpi_x.ok_or_else(unsupported)?;
+        let margins = limits.margin_high_res.ok_or_else(unsupported)?;
+        let lengths = limits.length_high_res.ok_or_else(unsupported)?;
+        // The PT-P900 and PT-E310BT families print high resolution on
+        // laminated tape only and code it as its own media type.
+        if protocol.media_type_high_res.is_some()
+            && let Some(m) = opts.media.as_ref().filter(|m| **m != MediaKind::Laminated)
+        {
+            return Err(Error::InvalidJob(format!(
+                "Unsupported high resolution on {m} tape: laminated tape only"
+            )));
+        }
+        if profile
+            .warnings
+            .contains(&ProfileWarning::HighResUnconfirmed)
+        {
+            warnings.push(format!("Unconfirmed high resolution on {}", profile.name));
+        }
+        (dpi, margins, lengths)
     } else {
-        (profile.dpi_x, MARGIN_NORMAL, LENGTH_TZE_NORMAL)
+        (profile.dpi_x, limits.margin, limits.length)
     };
+    let (media_type, check_media_type) = match &opts.media {
+        // No media confirmed: no KIND flag. High resolution still needs its
+        // media type on the models that code it so ("Please set to 09h").
+        None => (high_res_media(profile, opts).unwrap_or(0), false),
+        Some(m) => match media::media_type_code(profile, m, opts.high_res) {
+            Some(code) => (code, true),
+            None => {
+                warnings.push(format!(
+                    "Media {m} has no printer media code; media type not checked by printer"
+                ));
+                (high_res_media(profile, opts).unwrap_or(0), false)
+            }
+        },
+    };
+    let off_centre = pin_asymmetry(profile, tape);
+    if off_centre > 0
+        && profile
+            .warnings
+            .contains(&ProfileWarning::PinOrientationUnverified)
+    {
+        // Were pin 0 at the other tape edge, the off-centre range would
+        // print mirrored about the centre: twice the offset away.
+        warnings.push(format!(
+            "Unverified print position across tape on {}: may be shifted {} mm",
+            profile.name,
+            Mm(profile.y_dots_to_mm(f64::from(2 * off_centre)))
+        ));
+    }
     let profile_min = mm_to_dots(tape.min_margin_mm, dpi).round().max(0.0) as usize;
     Ok(Setup {
+        profile,
         tape,
         width_code,
         media_type,
+        check_media_type,
         dpi,
         margins,
         lengths,
-        min_margin_dots: profile_min.max(usize::from(margins.min_dots)),
+        min_margin_dots: profile_min.max(margins.min as usize),
     })
+}
+
+/// Returns the high-resolution media type of a high-resolution job, where
+/// the model codes one.
+fn high_res_media(profile: &DeviceProfile, opts: &JobOptions) -> Option<u8> {
+    opts.high_res
+        .then_some(profile.protocol.media_type_high_res)
+        .flatten()
+}
+
+/// Returns how many pins the tape's print range sits off the head centre.
+fn pin_asymmetry(profile: &DeviceProfile, tape: &TapeWidth) -> u32 {
+    let after = profile.head_pins - tape.pin_offset - tape.pin_count;
+    after.abs_diff(tape.pin_offset) / 2
 }
 
 fn page_settings(
@@ -192,6 +277,8 @@ fn page_settings(
     index: usize,
     count: usize,
 ) -> PageSettings {
+    let profile = s.profile;
+    let protocol = &profile.protocol;
     let last = index + 1 == count;
     // A feed-and-cut job ends with no chain printing on its last page; the
     // printer then feeds and full-cuts after it even with auto cut off
@@ -200,10 +287,18 @@ fn page_settings(
     // on there would turn a strip's last half cut into a full cut.
     let end_cut = last && opts.feed_and_cut;
     let auto_cut = opts.cut == CutMode::FullCut;
+    let page = if last && protocol.last_page_flag {
+        PageKind::Last
+    } else if index == 0 {
+        PageKind::Starting
+    } else {
+        PageKind::Other
+    };
     PageSettings {
         media_type: s.media_type,
+        check_media_type: s.check_media_type,
         width_mm: s.width_code,
-        starting_page: index == 0,
+        page,
         various: VariousMode {
             auto_cut,
             mirror: false,
@@ -211,23 +306,26 @@ fn page_settings(
         // `ESC i A` with auto cut on makes every label its own piece; with
         // half cut, auto cut stays off and the command is omitted, or the
         // labels get separated and padded (plan.md "Verification run 2").
-        cut_every: auto_cut.then_some(1),
+        // Models without `ESC i A` cut after every label with auto cut on,
+        // the command's default of 1.
+        cut_every: (auto_cut && profile.supports_cut_every).then_some(1),
         advanced: AdvancedMode {
-            half_cut: opts.cut == CutMode::HalfCut,
+            half_cut: opts.cut == CutMode::HalfCut && profile.supports_half_cut,
             no_chain_printing: end_cut || !opts.chain,
             special_tape: false,
-            high_resolution: opts.high_res,
+            high_resolution: opts.high_res && profile.high_res_dpi_x.is_some(),
             no_buffer_clearing: false,
         },
         margin_dots,
-        compression: Compression::Tiff,
+        compression: protocol.compression.then_some(Compression::Tiff),
+        raster_command: protocol.raster_command,
         last_page: last,
     }
 }
 
 /// One label prepared for its page.
 struct PreparedPage {
-    lines: Vec<[u8; RASTER_LINE_BYTES]>,
+    lines: Vec<Vec<u8>>,
     margin_dots: usize,
     /// Lines on tape: printed lines plus feed before and after.
     tape_dots: usize,
@@ -240,9 +338,10 @@ fn prepare(
     warnings: &mut Vec<String>,
 ) -> Result<PreparedPage> {
     let bitmap = label.bitmap;
-    if bitmap.width() != HEAD_PINS {
+    let head_pins = s.head_pins();
+    if bitmap.width() != head_pins {
         return Err(Error::InvalidJob(format!(
-            "Invalid raster width of label {number}: {} pins, expected {HEAD_PINS}",
+            "Invalid raster width of label {number}: {} pins, expected {head_pins}",
             bitmap.width()
         )));
     }
@@ -267,10 +366,10 @@ fn prepare(
     let last = first + s.tape.pin_count as usize;
     let mut lines = Vec::with_capacity(bitmap.length() * scale);
     for (i, row) in bitmap.lines().enumerate() {
-        let mut line = [0u8; RASTER_LINE_BYTES];
-        line.copy_from_slice(row);
-        if let Some(pin) = (0..HEAD_PINS)
-            .find(|&p| (p < first || p >= last) && super::raster::pin_is_set(&line, p))
+        // `bitmap.width() == head_pins`, so a row has the line length.
+        debug_assert_eq!(row.len(), s.line_bytes());
+        if let Some(pin) =
+            (0..head_pins).find(|&p| (p < first || p >= last) && super::raster::pin_is_set(row, p))
         {
             return Err(Error::InvalidJob(format!(
                 "Invalid label {number}: dot on pin {pin} at line {i}, outside printable pins {first}-{} of {} mm tape",
@@ -279,7 +378,7 @@ fn prepare(
             )));
         }
         for _ in 0..scale {
-            lines.push(line);
+            lines.push(row.to_vec());
         }
     }
 
@@ -291,7 +390,7 @@ fn prepare(
     let lead = (label.leading_dots * scale).min(blank_lead);
     let trail =
         (label.trailing_dots * scale).min(if all_blank { total - lead } else { blank_trail });
-    let max_margin = usize::from(s.margins.max_dots);
+    let max_margin = s.margins.max as usize;
     let margin = lead.min(trail).clamp(s.min_margin_dots, max_margin);
 
     // Blank lines that may go; at least one line stays, since the printer
@@ -306,7 +405,8 @@ fn prepare(
     let mut cut_lead = margin.min(cap_lead);
     let cut_trail = (want - cut_lead).min(cap_trail);
     cut_lead = (want - cut_trail).min(cap_lead);
-    let lines: Vec<_> = lines[cut_lead..total - cut_trail].to_vec();
+    lines.truncate(total - cut_trail);
+    lines.drain(..cut_lead);
 
     let mm = |dots: usize| dots as f64 * 25.4 / f64::from(s.dpi);
     let shortfall = want - cut_lead - cut_trail;
@@ -326,18 +426,18 @@ fn prepare(
     }
 
     let tape_dots = lines.len() + want;
-    if tape_dots > s.lengths.max_dots as usize {
+    if tape_dots > s.lengths.max as usize {
         return Err(Error::InvalidJob(format!(
             "Invalid length of label {number}: {} mm, maximum {} mm",
             Mm(mm(tape_dots)),
-            Mm(mm(s.lengths.max_dots as usize))
+            Mm(mm(s.lengths.max as usize))
         )));
     }
-    if tape_dots < s.lengths.min_dots as usize {
+    if tape_dots < s.lengths.min as usize {
         warnings.push(format!(
             "Label {number}: {} mm shorter than printer minimum {} mm",
             Mm(mm(tape_dots)),
-            Mm(mm(s.lengths.min_dots as usize))
+            Mm(mm(s.lengths.min as usize))
         ));
     }
     Ok(PreparedPage {
@@ -363,10 +463,10 @@ pub fn encode_job(
         .enumerate()
         .map(|(i, l)| prepare(&s, l, i + 1, &mut warnings))
         .collect::<Result<Vec<_>>>()?;
-    let mut bytes = page::job_start();
+    let mut bytes = page::job_start(profile.protocol.invalidate_bytes as usize);
     let mut tape_dots = 0;
     for (i, p) in pages.iter().enumerate() {
-        // margin_dots <= MarginLimits::max_dots, which fits u16.
+        // margin_dots <= DotLimits margin max (3600 at most), which fits u16.
         let settings = page_settings(&s, opts, p.margin_dots as u16, i, pages.len());
         bytes.extend(page::encode_page(&settings, &p.lines));
         tape_dots += p.tape_dots;
@@ -379,11 +479,12 @@ pub fn encode_job(
     })
 }
 
-/// Encodes the finish job: one blank page of [`FINISH_LINES`] lines with
-/// chain printing, auto cut and `ESC i A 1`, half cut off, at normal
-/// resolution with the minimum margins, as verified on the printer. The
-/// cut at the boundary before the page follows the settings of the page,
-/// so auto cut is on. Only `tape_width_mm` and `media` of `opts` apply.
+/// Encodes the finish job: one blank page of [`finish_lines`] lines with
+/// chain printing, auto cut and `ESC i A 1` (where the model has it), half
+/// cut off, at normal resolution with the minimum margins, as verified on
+/// the PT-P750W. The cut at the boundary before the page follows the
+/// settings of the page, so auto cut is on. Only `tape_width_mm` and
+/// `media` of `opts` apply.
 pub fn encode_finish(profile: &DeviceProfile, opts: &JobOptions) -> Result<EncodedJob> {
     let opts = JobOptions {
         chain: true,
@@ -394,14 +495,14 @@ pub fn encode_finish(profile: &DeviceProfile, opts: &JobOptions) -> Result<Encod
     };
     let mut warnings = Vec::new();
     let s = setup(profile, &opts, &mut warnings)?;
-    let lines = vec![[0u8; RASTER_LINE_BYTES]; FINISH_LINES];
-    let margin = usize::from(s.margins.min_dots);
+    let lines = finish_lines(profile);
+    let blank = vec![vec![0u8; s.line_bytes()]; lines];
+    let margin = s.margins.min as usize;
     let settings = page_settings(&s, &opts, margin as u16, 0, 1);
-    let mut bytes = page::job_start();
-    bytes.extend(page::encode_page(&settings, &lines));
+    let mut bytes = page::job_start(profile.protocol.invalidate_bytes as usize);
+    bytes.extend(page::encode_page(&settings, &blank));
     // The printer feeds at least the cutter distance (p. 18).
-    let tape_mm =
-        ((FINISH_LINES + 2 * margin) as f64 * 25.4 / f64::from(s.dpi)).max(profile.min_feed_mm);
+    let tape_mm = ((lines + 2 * margin) as f64 * 25.4 / f64::from(s.dpi)).max(profile.min_feed_mm);
     Ok(EncodedJob {
         bytes,
         pages: 1,
@@ -414,7 +515,7 @@ pub fn encode_finish(profile: &DeviceProfile, opts: &JobOptions) -> Result<Encod
 mod tests {
     use super::*;
     use crate::brother::annotate::annotate;
-    use stripsmith_model::{Bitmap, pt_p750w};
+    use stripsmith_model::{Bitmap, device_profile, pt_p750w};
 
     /// Returns a 9 mm label raster of `len` lines with ink on lines
     /// `ink` (pin 50, inside 39..89).
@@ -427,7 +528,10 @@ mod tests {
     }
 
     fn texts(bytes: &[u8]) -> Vec<String> {
-        annotate(bytes).into_iter().map(|i| i.text).collect()
+        annotate(bytes, &pt_p750w().protocol)
+            .into_iter()
+            .map(|i| i.text)
+            .collect()
     }
 
     fn margins_of(bytes: &[u8]) -> Vec<String> {
@@ -789,6 +893,145 @@ mod tests {
                 modes("40h", Some("1"), "08h")
             ]
         );
+    }
+
+    #[test]
+    fn finish_length_follows_min_feed() {
+        let lines = |id: &str| finish_lines(&device_profile(id).unwrap());
+        assert_eq!(finish_lines(&pt_p750w()), FINISH_LINES);
+        assert_eq!(lines("brother-pt-h500"), FINISH_LINES);
+        // 24.7 mm + 3.7 mm at 180 dpi; 27 mm + 3.7 mm at 360 dpi.
+        assert_eq!(lines("brother-pt-e560bt"), 202);
+        assert_eq!(lines("brother-pt-p950nw"), 436);
+    }
+
+    /// PT-P710BT: no half cut, no `ESC i A` (PT-P750W reference p. 5,
+    /// p. 33), high resolution unconfirmed.
+    #[test]
+    fn p710bt_without_half_cut_and_cut_every() {
+        let p = device_profile("brother-pt-p710bt").unwrap();
+        let b = raster(60, 14..46);
+        let l = Label::new(&b, 180);
+        let opts = |cut, high_res| JobOptions {
+            chain: true,
+            cut,
+            high_res,
+            media: Some(MediaKind::Laminated),
+            ..JobOptions::new(9.0)
+        };
+        assert_eq!(
+            encode_job(&p, &[l], &opts(CutMode::HalfCut, false))
+                .unwrap_err()
+                .to_string(),
+            "[job error]: Cannot half cut on Brother PT-P710BT"
+        );
+        let job = encode_job(&p, &[l, l], &opts(CutMode::FullCut, false)).unwrap();
+        assert_eq!(
+            page_modes(&job.bytes),
+            [modes("40h", None, "00h"), modes("40h", None, "00h")]
+        );
+        assert!(job.warnings.is_empty());
+        let job = encode_job(&p, &[l], &opts(CutMode::FullCut, true)).unwrap();
+        assert_eq!(
+            job.warnings,
+            ["Unconfirmed high resolution on Brother PT-P710BT"]
+        );
+        let finish = encode_finish(&p, &JobOptions::new(9.0)).unwrap();
+        assert_eq!(page_modes(&finish.bytes), [modes("40h", None, "00h")]);
+    }
+
+    #[test]
+    fn rejects_jobs_that_do_not_fit_the_model() {
+        let p950 = device_profile("brother-pt-p950nw").unwrap();
+        let err = |p: &DeviceProfile, b: &Bitmap, dpi, o: JobOptions| {
+            encode_job(p, &[Label::new(b, dpi)], &o)
+                .unwrap_err()
+                .to_string()
+        };
+        // A 128-pin raster on the 560-pin head.
+        assert_eq!(
+            err(&p950, &raster(100, 14..86), 360, JobOptions::new(12.0)),
+            "[job error]: Invalid raster width of label 1: 128 pins, expected 560"
+        );
+        // 12 mm tape prints on pins 197..347 of the PT-P950NW.
+        let mut b = Bitmap::new(560, 100);
+        b.set(50, 196, true);
+        assert!(
+            err(&p950, &b, 360, JobOptions::new(12.0))
+                .contains("dot on pin 196 at line 50, outside printable pins 197-346")
+        );
+        assert!(err(&p950, &b, 300, JobOptions::new(12.0)).contains("300 dpi, expected 360 dpi"));
+        let mut long = Bitmap::new(560, 14200);
+        long.set(0, 250, true);
+        long.set(14199, 250, true);
+        assert!(
+            err(&p950, &long, 360, JobOptions::new(12.0))
+                .starts_with("[job error]: Invalid length of label 1: 1003")
+        );
+        assert_eq!(
+            err(&p950, &b, 360, JobOptions::new(48.0)),
+            "[job error]: Unknown tape width 48 mm for Brother PT-P950NW"
+        );
+        // The PT-P910BT reports no tubes; the PT-H500 has no high resolution.
+        let p910 = device_profile("brother-pt-p910bt").unwrap();
+        let mut b = Bitmap::new(560, 100);
+        b.set(50, 250, true);
+        let tube = JobOptions {
+            media: Some(MediaKind::HeatShrink),
+            ..JobOptions::new(17.7)
+        };
+        assert_eq!(
+            err(&p910, &b, 360, tube),
+            "[job error]: Unknown heat-shrink tube 2:1 width 17.7 mm for Brother PT-P910BT"
+        );
+        let h500 = device_profile("brother-pt-h500").unwrap();
+        assert_eq!(
+            err(
+                &h500,
+                &raster(100, 14..86),
+                180,
+                JobOptions {
+                    high_res: true,
+                    ..JobOptions::new(9.0)
+                }
+            ),
+            "[job error]: Unsupported high resolution on Brother PT-H500"
+        );
+    }
+
+    /// Tubes on the PT-P900 and PT-E310BT families send their confirmed
+    /// width codes; a P750W HS 2:1 11.7 mm sends 12 from the table.
+    #[test]
+    fn tube_width_codes_from_the_rows() {
+        let tube_info = |id: &str, media, width: f64| {
+            let p = device_profile(id).unwrap();
+            let t = p.tape_geometry(MediaKind::family(&media), width).unwrap();
+            let mut b = Bitmap::new(p.head_pins as usize, 200);
+            b.set(100, (t.pin_offset + 1) as usize, true);
+            let o = JobOptions {
+                media: Some(media),
+                ..JobOptions::new(width)
+            };
+            let job = encode_job(&p, &[Label::new(&b, p.dpi_x)], &o).unwrap();
+            annotate(&job.bytes, &p.protocol)
+                .into_iter()
+                .find(|i| i.text.contains("ESC i z"))
+                .unwrap()
+                .text
+        };
+        let t = tube_info("brother-pt-p950nw", MediaKind::HeatShrink, 8.8);
+        assert!(
+            t.contains("valid 86h") && t.contains("media type 11h, width 9 mm"),
+            "{t}"
+        );
+        let t = tube_info("brother-pt-e560bt", MediaKind::HeatShrink3To1, 5.2);
+        assert!(t.contains("media type 17h, width 5 mm"), "{t}");
+        let t = tube_info("brother-pt-e560bt", MediaKind::HeatShrink3To1, 11.2);
+        assert!(t.contains("valid 82h") && t.contains("width 0 mm"), "{t}");
+        let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink, 11.7);
+        assert!(t.contains("valid 86h") && t.contains("width 12 mm"), "{t}");
+        let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink, 8.8);
+        assert!(t.contains("valid 82h") && t.contains("width 0 mm"), "{t}");
     }
 
     #[test]

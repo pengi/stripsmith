@@ -3,9 +3,10 @@
 //! Over Wi-Fi the PT-P750W never answers `ESC i S`, but SNMP serves the
 //! same 32-byte block (plan.md "Cassette detection over SNMP"). Codes the
 //! model has no variant for map to `Other` with the manual's name, so no
-//! code is lost.
+//! code is lost. Widths resolve through the tape rows of the reporting
+//! model's profile.
 
-use stripsmith_model::{Color, MediaKind, TapeFamily, TapeSpec};
+use stripsmith_model::{Color, DeviceProfile, MediaKind, TapeFamily, TapeSpec};
 
 use super::media;
 use super::status::{MediaType, Status, TapeColour, TextColour};
@@ -17,10 +18,22 @@ pub fn media_kind(m: MediaType) -> Option<MediaKind> {
         MediaType::NoMedia | MediaType::Incompatible => None,
         MediaType::LaminatedTape => Some(MediaKind::Laminated),
         MediaType::NonLaminatedTape => Some(MediaKind::NonLaminated),
+        MediaType::FabricTape => Some(MediaKind::Fabric),
+        MediaType::FlexibleIdTape => Some(MediaKind::FlexibleId),
+        MediaType::SatinTape => Some(MediaKind::Satin),
         MediaType::HeatShrink2to1 => Some(MediaKind::HeatShrink),
         MediaType::HeatShrink3to1 => Some(MediaKind::HeatShrink3To1),
+        MediaType::FleTape | MediaType::SelfLaminatingTape => {
+            Some(MediaKind::Other(m.name().to_lowercase()))
+        }
         MediaType::Unknown(c) => Some(MediaKind::Other(format!("media type {c:02X}h"))),
     }
+}
+
+/// Returns the profile whose tape rows describe a status block: the
+/// reporting model's (byte 4), else `fallback`, the configured model.
+pub fn profile_for(status: &Status, fallback: Option<&DeviceProfile>) -> Option<DeviceProfile> {
+    status.model.profile().or_else(|| fallback.cloned())
 }
 
 fn other(name: &str) -> Color {
@@ -72,28 +85,41 @@ pub fn text_color(c: TextColour) -> Color {
     }
 }
 
-/// Returns the nominal width of the loaded tape, or `None` when the code
-/// matches no width of the family.
+/// Returns the nominal width of the loaded tape on a model, or `None` when
+/// the code matches no width of the family.
 ///
-/// Flat tape: the code is the width in mm, 3.5 mm tape reports 4 (p. 27).
-/// Tubes: the manual lists no codes; see [`media::tube_by_status_width`].
+/// Flat tape: the code is the width in mm, 3.5 mm tape reports 4 (p. 27);
+/// a code without a row reads as mm. Tubes: see
+/// [`media::tube_by_status_width`]; without a profile no tube resolves.
 /// `hint_mm` is the exact width from IPP `media-ready`, if known.
-pub fn width_mm(family: TapeFamily, width_code: u8, hint_mm: Option<f64>) -> Option<f64> {
+pub fn width_mm(
+    profile: Option<&DeviceProfile>,
+    family: TapeFamily,
+    width_code: u8,
+    hint_mm: Option<f64>,
+) -> Option<f64> {
     if width_code == 0 {
         return None;
     }
     match family {
         TapeFamily::Tape => Some(
-            media::tze_by_status_width(width_code).map_or(f64::from(width_code), |t| t.width_mm()),
+            media::tape_by_status_width(profile, width_code)
+                .map_or(f64::from(width_code), |t| t.width_mm),
         ),
-        tube => media::tube_by_status_width(tube, width_code, hint_mm).map(|t| t.width_mm()),
+        tube => profile
+            .and_then(|p| media::tube_by_status_width(p, tube, width_code, hint_mm))
+            .map(|t| t.width_mm),
     }
 }
 
-/// Returns the tape a status block describes. `None` without media, with
-/// incompatible tape, with the "No media" error bit, or with an unknown
-/// width.
-pub fn loaded_tape(status: &Status, hint_mm: Option<f64>) -> Option<TapeSpec> {
+/// Returns the tape a status block describes, with widths from `profile`
+/// (see [`profile_for`]). `None` without media, with incompatible tape,
+/// with the "No media" error bit, or with an unknown width.
+pub fn loaded_tape(
+    status: &Status,
+    profile: Option<&DeviceProfile>,
+    hint_mm: Option<f64>,
+) -> Option<TapeSpec> {
     // Error information 1, bit 0: no media (p. 26).
     if status.error1 & 0x01 != 0 {
         return None;
@@ -108,7 +134,7 @@ pub fn loaded_tape(status: &Status, hint_mm: Option<f64>) -> Option<TapeSpec> {
     {
         media = MediaKind::FlexibleId;
     }
-    let width_mm = width_mm(media.family(), status.media_width_mm, hint_mm)?;
+    let width_mm = width_mm(profile, media.family(), status.media_width_mm, hint_mm)?;
     Some(TapeSpec {
         width_mm,
         media,
@@ -121,6 +147,7 @@ pub fn loaded_tape(status: &Status, hint_mm: Option<f64>) -> Option<TapeSpec> {
 mod tests {
     use super::*;
     use crate::brother::status::STATUS_LEN;
+    use stripsmith_model::{device_profile, pt_p750w};
 
     /// Status blocks read over SNMP (plan.md "Cassette detection over SNMP").
     const TZE_241: [u8; STATUS_LEN] = [
@@ -172,26 +199,85 @@ mod tests {
             media_kind(MediaType::from_code(0x05)),
             Some(MediaKind::Other("media type 05h".into()))
         );
+        assert_eq!(
+            media_kind(MediaType::from_code(0x04)),
+            Some(MediaKind::Fabric)
+        );
+        assert_eq!(
+            media_kind(MediaType::from_code(0x14)),
+            Some(MediaKind::FlexibleId)
+        );
+        assert_eq!(
+            media_kind(MediaType::from_code(0x15)),
+            Some(MediaKind::Satin)
+        );
+        assert_eq!(
+            media_kind(MediaType::from_code(0x13)),
+            Some(MediaKind::Other("fle tape".into()))
+        );
+        assert_eq!(
+            media_kind(MediaType::from_code(0x16)),
+            Some(MediaKind::Other("self-laminating tape".into()))
+        );
     }
 
     #[test]
     fn widths() {
-        assert_eq!(width_mm(TapeFamily::Tape, 4, None), Some(3.5));
-        assert_eq!(width_mm(TapeFamily::Tape, 36, None), Some(36.0));
-        assert_eq!(width_mm(TapeFamily::Tape, 0, Some(9.0)), None);
-        assert_eq!(width_mm(TapeFamily::HeatShrink2To1, 18, None), Some(17.7));
+        let p = pt_p750w();
+        let p = Some(&p);
+        assert_eq!(width_mm(p, TapeFamily::Tape, 4, None), Some(3.5));
+        assert_eq!(width_mm(p, TapeFamily::Tape, 36, None), Some(36.0));
+        assert_eq!(width_mm(p, TapeFamily::Tape, 0, Some(9.0)), None);
         assert_eq!(
-            width_mm(TapeFamily::HeatShrink2To1, 18, Some(17.7)),
+            width_mm(p, TapeFamily::HeatShrink2To1, 18, None),
             Some(17.7)
         );
-        assert_eq!(width_mm(TapeFamily::HeatShrink3To1, 9, None), Some(9.0));
+        assert_eq!(
+            width_mm(p, TapeFamily::HeatShrink2To1, 18, Some(17.7)),
+            Some(17.7)
+        );
+        assert_eq!(width_mm(p, TapeFamily::HeatShrink3To1, 9, None), Some(9.0));
+        // PT-P900 family: HS 3:1 31 mm exists there only.
+        let p950 = device_profile("brother-pt-p950nw").unwrap();
+        assert_eq!(
+            width_mm(Some(&p950), TapeFamily::HeatShrink3To1, 31, None),
+            Some(31.0)
+        );
+        assert_eq!(
+            width_mm(p, TapeFamily::HeatShrink3To1, 31, None),
+            Some(21.0)
+        );
+        // Without a profile: flat tape still resolves, tubes do not.
+        assert_eq!(width_mm(None, TapeFamily::Tape, 4, None), Some(3.5));
+        assert_eq!(width_mm(None, TapeFamily::HeatShrink2To1, 18, None), None);
+    }
+
+    #[test]
+    fn profile_follows_reporting_model() {
+        let fallback = device_profile("brother-pt-h500").unwrap();
+        let s = Status::decode(&TZE_241).unwrap();
+        assert_eq!(profile_for(&s, Some(&fallback)).unwrap().model, "PT-P750W");
+        let mut b = TZE_241;
+        b[4] = 0x7A;
+        let s = Status::decode(&b).unwrap();
+        assert_eq!(profile_for(&s, Some(&fallback)).unwrap().model, "PT-H500");
+        assert!(profile_for(&s, None).is_none());
+        // 36 mm on a PT-P950NW (70h).
+        let mut b = TZE_241;
+        b[4] = 0x70;
+        b[10] = 36;
+        let s = Status::decode(&b).unwrap();
+        let p = profile_for(&s, None);
+        let t = loaded_tape(&s, p.as_ref(), None).unwrap();
+        assert_eq!((t.width_mm, t.media), (36.0, MediaKind::Laminated));
     }
 
     #[test]
     fn flex_id_colour_sets_media() {
         let mut b = TZE_241;
         b[24] = 0x91;
-        let t = loaded_tape(&Status::decode(&b).unwrap(), None).unwrap();
+        let p = pt_p750w();
+        let t = loaded_tape(&Status::decode(&b).unwrap(), Some(&p), None).unwrap();
         assert_eq!(
             (t.media, t.tape_color),
             (MediaKind::FlexibleId, Color::Yellow)
@@ -205,12 +291,14 @@ mod tests {
 
     #[test]
     fn no_media_bit_hides_tape() {
+        let p = pt_p750w();
+        let tape = |b: &[u8; STATUS_LEN]| loaded_tape(&Status::decode(b).unwrap(), Some(&p), None);
         let mut b = TZE_241;
-        assert!(loaded_tape(&Status::decode(&b).unwrap(), None).is_some());
+        assert!(tape(&b).is_some());
         b[8] = 0x01;
-        assert!(loaded_tape(&Status::decode(&b).unwrap(), None).is_none());
+        assert!(tape(&b).is_none());
         let mut b = TZE_241;
         b[11] = 0x00;
-        assert!(loaded_tape(&Status::decode(&b).unwrap(), None).is_none());
+        assert!(tape(&b).is_none());
     }
 }

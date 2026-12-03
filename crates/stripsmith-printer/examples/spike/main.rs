@@ -13,13 +13,11 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use stripsmith_model::{DeviceProfile, TapeWidth, pt_p750w};
 use stripsmith_printer::brother::commands::{
-    self, AdvancedMode, CommandMode, Compression, VariousMode,
+    self, AdvancedMode, CommandMode, Compression, PageKind, VariousMode,
 };
-use stripsmith_printer::brother::media::{
-    self, DPI, HIGH_RES_FEED_DPI, LENGTH_TZE_HIGH_RES, LENGTH_TZE_NORMAL, MARGIN_HIGH_RES,
-    MARGIN_NORMAL, RASTER_LINE_BYTES, TapeGeometry,
-};
+use stripsmith_printer::brother::media;
 use stripsmith_printer::brother::status::{ERROR1_BITS, ERROR2_BITS, Status, StatusType};
 use stripsmith_printer::brother::{self, annotate, page, raster};
 use stripsmith_printer::probe::{ipp, snmp};
@@ -100,6 +98,11 @@ impl SpikeError {
     }
 }
 
+/// Returns the profile the spike speaks: the PT-P750W it was written for.
+fn profile() -> DeviceProfile {
+    pt_p750w()
+}
+
 /// Formats bytes as space-separated hex.
 pub fn hex(b: &[u8]) -> String {
     b.iter()
@@ -167,7 +170,7 @@ fn cmd_status(mut a: Args) -> Result<(), SpikeError> {
     let mut req = if no_init {
         Vec::new()
     } else {
-        page::job_start()
+        page::job_start(profile().protocol.invalidate_bytes as usize)
     };
     if raster_mode {
         req.extend_from_slice(&commands::switch_command_mode(CommandMode::Raster));
@@ -180,7 +183,11 @@ fn cmd_status(mut a: Args) -> Result<(), SpikeError> {
 
 /// Sends (invalidate + ESC @ +) ESC i S and reads the 32-byte reply.
 fn query_status(s: &mut TcpStream, init: bool) -> Result<Status, SpikeError> {
-    let req = if init { page::job_start() } else { Vec::new() };
+    let req = if init {
+        page::job_start(profile().protocol.invalidate_bytes as usize)
+    } else {
+        Vec::new()
+    };
     query_status_with(s, req)
 }
 
@@ -189,7 +196,7 @@ fn query_status_with(s: &mut TcpStream, mut req: Vec<u8>) -> Result<Status, Spik
     req.extend_from_slice(&commands::STATUS_REQUEST);
     println!(
         "sending: {}",
-        annotate::annotate(&req)
+        annotate::annotate(&req, &profile().protocol)
             .iter()
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
@@ -322,13 +329,15 @@ fn print_status(s: &Status) {
     for (off, name, value) in rows {
         println!("  [{off:2}] {name:<24} {value}");
     }
-    match media::tze_by_status_width(s.media_width_mm) {
+    let p = profile();
+    match media::tape_by_status_width(Some(&p), s.media_width_mm) {
         Some(t) => println!(
-            "  => TZe {}: print area {} pins, pins {}..{} of 128",
-            t.name,
-            t.print_area_dots,
-            t.left_margin_pins,
-            t.left_margin_pins + t.print_area_dots - 1
+            "  => TZe {} mm: print area {} pins, pins {}..{} of {}",
+            t.width_mm,
+            t.pin_count,
+            t.pin_offset,
+            t.pin_offset + t.pin_count - 1,
+            p.head_pins
         ),
         None => println!("  => no TZe geometry for width {} mm", s.media_width_mm),
     }
@@ -613,8 +622,8 @@ fn parse_width(s: &str) -> Result<u8, SpikeError> {
             .parse::<u8>()
             .map_err(|_| SpikeError::Usage(format!("Invalid tape width `{other}`")))?,
     };
-    media::tze_by_status_width(code)
-        .map(|t| t.status_width_mm)
+    media::tape_by_status_width(Some(&profile()), code)
+        .and_then(|t| t.status_width_code)
         .ok_or(SpikeError::Brother(brother::Error::UnknownTapeWidth(code)))
 }
 
@@ -652,16 +661,19 @@ fn parse_job_opts(a: &mut Args) -> Result<JobOpts, SpikeError> {
         (false, None) => None,
     };
     let high_res = a.flag("high-res");
+    let profile_limits = profile().protocol.limits;
     let limits = if high_res {
-        MARGIN_HIGH_RES
+        profile_limits
+            .margin_high_res
+            .unwrap_or(profile_limits.margin)
     } else {
-        MARGIN_NORMAL
+        profile_limits.margin
     };
-    let margin_dots = a.parse("margin-dots")?.unwrap_or(limits.min_dots);
-    if !(limits.min_dots..=limits.max_dots).contains(&margin_dots) {
+    let margin_dots: u16 = a.parse("margin-dots")?.unwrap_or(limits.min as u16);
+    if !(limits.min..=limits.max).contains(&u32::from(margin_dots)) {
         eprintln!(
             "warning: margin {margin_dots} dots outside the manual's range {}..{} (p. 17)",
-            limits.min_dots, limits.max_dots
+            limits.min, limits.max
         );
     }
     Ok(JobOpts {
@@ -711,13 +723,14 @@ impl PagePos {
         }
     }
 
-    /// Returns (starting page flag of ESC i z n9, ends with Control-Z).
-    fn flags(self) -> (bool, bool) {
+    /// Returns (ESC i z n9, ends with Control-Z). The PT-P750W has no
+    /// last-page value.
+    fn flags(self) -> (PageKind, bool) {
         match self {
-            Self::Only => (true, true),
-            Self::First => (true, false),
-            Self::Middle => (false, false),
-            Self::Last => (false, true),
+            Self::Only => (PageKind::Starting, true),
+            Self::First => (PageKind::Starting, false),
+            Self::Middle => (PageKind::Other, false),
+            Self::Last => (PageKind::Other, true),
         }
     }
 
@@ -735,16 +748,17 @@ impl PagePos {
 
 /// Media resolved for the job: from the status reply or the options.
 struct Media {
-    tape: &'static TapeGeometry,
+    tape: TapeWidth,
     media_type: Option<u8>,
 }
 
 fn page_settings(o: &JobOpts, m: &Media, pos: PagePos) -> page::PageSettings {
-    let (starting_page, last_page) = pos.flags();
+    let (page, last_page) = pos.flags();
     page::PageSettings {
-        media_type: m.media_type,
-        width_mm: m.tape.status_width_mm,
-        starting_page,
+        media_type: m.media_type.unwrap_or(0),
+        check_media_type: m.media_type.is_some(),
+        width_mm: m.tape.status_width_code.unwrap_or(0),
+        page,
         various: VariousMode {
             auto_cut: o.auto_cut,
             mirror: o.mirror,
@@ -758,34 +772,33 @@ fn page_settings(o: &JobOpts, m: &Media, pos: PagePos) -> page::PageSettings {
             no_buffer_clearing: o.no_buffer_clearing,
         },
         margin_dots: o.margin_dots,
-        compression: o.compression,
+        compression: Some(o.compression),
+        raster_command: profile().protocol.raster_command,
         last_page,
     }
 }
 
 /// Builds the raster lines of the test label for page `page_no`.
-fn label_lines(
-    o: &JobOpts,
-    tape: &TapeGeometry,
-    page_no: usize,
-) -> Result<Vec<[u8; RASTER_LINE_BYTES]>, SpikeError> {
-    let (dpi, limits) = if o.high_res {
-        (HIGH_RES_FEED_DPI, LENGTH_TZE_HIGH_RES)
-    } else {
-        (DPI, LENGTH_TZE_NORMAL)
+fn label_lines(o: &JobOpts, tape: &TapeWidth, page_no: usize) -> Result<Vec<Vec<u8>>, SpikeError> {
+    let p = profile();
+    let l = p.protocol.limits;
+    let (dpi, limits) = match (o.high_res, p.high_res_dpi_x, l.length_high_res) {
+        (true, Some(dpi), Some(limits)) => (dpi, limits),
+        _ => (p.dpi_x, l.length),
     };
     let total = media::mm_to_dots(o.length_mm, dpi);
-    if total < limits.min_dots {
+    if total < limits.min {
         eprintln!(
             "warning: label {total} dots shorter than the manual's minimum {} dots (p. 18)",
-            limits.min_dots
+            limits.min
         );
     }
     let lines = total.saturating_sub(2 * u32::from(o.margin_dots)).max(1) as usize;
     let scale = if o.high_res { 2 } else { 1 };
-    let bmp = label::test_bitmap(usize::from(tape.print_area_dots), lines, page_no, scale);
+    let bmp = label::test_bitmap(tape.pin_count as usize, lines, page_no, scale);
+    let line_bytes = p.protocol.line_bytes as usize;
     bmp.iter()
-        .map(|row| raster::place_row(tape, row).map_err(SpikeError::from))
+        .map(|row| raster::place_row(tape, line_bytes, row).map_err(SpikeError::from))
         .collect()
 }
 
@@ -806,9 +819,10 @@ fn open_session(target: &Target, o: &JobOpts) -> Result<Session, SpikeError> {
             let w = o.width_mm.ok_or_else(|| {
                 SpikeError::Usage("Missing `--width-mm` (required with `--dump`)".into())
             })?;
-            let tape = media::tze_by_status_width(w).ok_or(brother::Error::UnknownTapeWidth(w))?;
+            let tape = media::tape_by_status_width(Some(&profile()), w)
+                .ok_or(brother::Error::UnknownTapeWidth(w))?;
             let mut dump = if o.init {
-                page::job_start()
+                page::job_start(profile().protocol.invalidate_bytes as usize)
             } else {
                 Vec::new()
             };
@@ -853,8 +867,10 @@ fn open_session(target: &Target, o: &JobOpts) -> Result<Session, SpikeError> {
                 }
             } else {
                 if o.init {
-                    s.write_all(&page::job_start())
-                        .map_err(|e| SpikeError::io("Cannot send job start", e))?;
+                    s.write_all(&page::job_start(
+                        profile().protocol.invalidate_bytes as usize,
+                    ))
+                    .map_err(|e| SpikeError::io("Cannot send job start", e))?;
                 }
                 None
             };
@@ -888,8 +904,8 @@ fn open_session(target: &Target, o: &JobOpts) -> Result<Session, SpikeError> {
                     widths[0].0
                 )));
             }
-            let tape =
-                media::tze_by_status_width(width).ok_or(brother::Error::UnknownTapeWidth(width))?;
+            let tape = media::tape_by_status_width(Some(&profile()), width)
+                .ok_or(brother::Error::UnknownTapeWidth(width))?;
             Ok(Session {
                 conn: Some(s),
                 dump: Vec::new(),
@@ -994,7 +1010,7 @@ fn run_pages(
     let n = positions.len();
     let mut result = Ok(());
     for (i, &pos) in positions.iter().enumerate() {
-        let lines = label_lines(o, session.media.tape, i + 1)?;
+        let lines = label_lines(o, &session.media.tape, i + 1)?;
         let bytes = page::encode_page(&page_settings(o, &session.media, pos), &lines);
         marks.push((
             session.dump.len(),
@@ -1073,7 +1089,7 @@ fn cmd_feed_cut(mut a: Args) -> Result<(), SpikeError> {
     let variant = a.value("variant")?.unwrap_or_else(|| "empty".into());
     let blank_lines: usize = a
         .parse("lines")?
-        .unwrap_or(LENGTH_TZE_NORMAL.min_dots as usize);
+        .unwrap_or(profile().protocol.limits.length.min as usize);
     a.finish()?;
     // Feeding and cutting after the last label needs "no chain printing"
     // (ESC i K bit 3, p. 33) and auto cut (ESC i M bit 6). `--chain` keeps
@@ -1090,9 +1106,11 @@ fn cmd_feed_cut(mut a: Args) -> Result<(), SpikeError> {
         None => None,
     };
     let bytes = match variant.as_str() {
-        "empty" => page::encode_page(&page_settings(&o, &session.media, PagePos::Only), &[]),
+        "empty" => {
+            page::encode_page::<Vec<u8>>(&page_settings(&o, &session.media, PagePos::Only), &[])
+        }
         "blank" => {
-            let lines = vec![[0u8; RASTER_LINE_BYTES]; blank_lines];
+            let lines = vec![vec![0u8; profile().protocol.line_bytes as usize]; blank_lines];
             page::encode_page(&page_settings(&o, &session.media, PagePos::Only), &lines)
         }
         "ctrl-z" => {
@@ -1122,7 +1140,7 @@ fn cmd_feed_cut(mut a: Args) -> Result<(), SpikeError> {
 
 fn print_listing(stream: &[u8], marks: &[(usize, String)]) {
     let mut marks = marks.iter().peekable();
-    for item in annotate::annotate(stream) {
+    for item in annotate::annotate(stream, &profile().protocol) {
         while let Some((off, text)) = marks.peek() {
             if *off > item.range.start {
                 break;

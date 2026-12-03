@@ -9,6 +9,8 @@ use std::net::UdpSocket;
 use std::time::Duration;
 
 use super::{PrinterState, ProbeResult, ProbeSource, width_from_media_name};
+use stripsmith_model::DeviceProfile;
+
 use crate::brother::status::Status;
 use crate::error::{Error, Result};
 use crate::transport::resolve;
@@ -544,6 +546,16 @@ const ERROR_BITS: [(&str, bool); 15] = [
 /// Turns a status GET reply into a probe result. A status block in the
 /// reply ([`probe_oids`]) adds the cassette; a malformed one is dropped.
 pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
+    status_from_response_for(resp, None)
+}
+
+/// Turns a status GET reply into a probe result like
+/// [`status_from_response`], reading a status block of an unknown model
+/// with `fallback`, the configured model.
+pub fn status_from_response_for(
+    resp: &Response,
+    fallback: Option<&DeviceProfile>,
+) -> Result<ProbeResult> {
     if resp.error_status != 0 {
         return Err(Error::Probe(format!(
             "SNMP error-status {} at index {}",
@@ -587,14 +599,19 @@ pub fn status_from_response(resp: &Response) -> Result<ProbeResult> {
         cassette: None,
         loaded_tape: None,
     }
-    .with_cassette(status_block_from_response(resp).ok().flatten()))
+    .with_cassette_for(status_block_from_response(resp).ok().flatten(), fallback))
 }
 
 /// Reads printer state, loaded media and the status block with one SNMP
-/// v2c GET.
-pub fn probe(host: &str, community: &str, timeout: Duration) -> Result<ProbeResult> {
+/// v2c GET; `fallback` reads a block of an unknown model.
+pub fn probe(
+    host: &str,
+    community: &str,
+    timeout: Duration,
+    fallback: Option<&DeviceProfile>,
+) -> Result<ProbeResult> {
     let mut c = Client::new(host, community, Version::V2c, timeout)?;
-    status_from_response(&c.get(&probe_oids())?)
+    status_from_response_for(&c.get(&probe_oids())?, fallback)
 }
 
 #[cfg(test)]
