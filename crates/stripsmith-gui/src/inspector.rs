@@ -15,7 +15,8 @@ use stripsmith_model::{
     Rotation, TapeSpec, Template,
 };
 
-use stripsmith_app::{DocId, Workspace};
+use stripsmith_app::DocId;
+use stripsmith_mcp::SharedWorkspace;
 
 use crate::actions::{self, EditAction};
 use crate::fields::{self, RenamePrompt};
@@ -28,7 +29,7 @@ use crate::theme;
 /// Width of the inspector panel, points.
 pub const WIDTH: f32 = 284.0;
 
-const MEDIA: [MediaKind; 7] = [
+pub(crate) const MEDIA: [MediaKind; 7] = [
     MediaKind::Laminated,
     MediaKind::NonLaminated,
     MediaKind::Fabric,
@@ -167,7 +168,7 @@ pub(crate) struct Form<'a> {
     /// Field names of the template, for placeholder hints.
     pub fields: Vec<String>,
     /// Workspace and document, for font samples.
-    pub workspace: &'a mut Workspace,
+    pub workspace: &'a SharedWorkspace,
     pub doc: &'a DocId,
     pub fonts: &'a mut FontsState,
     pub products: &'a mut ProductsState,
@@ -257,7 +258,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let profile = editor.profile();
     let selection = editor.selection.clone();
     let embedded: Vec<(String, usize)> = editor
-        .workspace
+        .ws()
         .document(&editor.doc)
         .map(|d| {
             d.resources
@@ -270,7 +271,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let doc = editor.doc.clone();
     // Lists fonts once per document, for the selector and the font status
     // of the template settings.
-    editor.fonts.families(&mut editor.workspace, &doc);
+    editor.fonts.families(&editor.workspace, &doc);
     let Editor {
         inspector,
         workspace,
@@ -468,7 +469,7 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
 }
 
 /// Returns the nominal widths of the media's family on the device.
-fn family_widths(profile: Option<&DeviceProfile>, media: &MediaKind) -> Vec<f64> {
+pub(crate) fn family_widths(profile: Option<&DeviceProfile>, media: &MediaKind) -> Vec<f64> {
     profile
         .map(|p| {
             p.widths(media.family())
@@ -488,7 +489,7 @@ fn rotation_text(r: Rotation) -> &'static str {
     }
 }
 
-fn color_combo(ui: &mut Ui, salt: &str, label: Id, current: &Color) -> Option<Color> {
+pub(crate) fn color_combo(ui: &mut Ui, salt: &str, label: Id, current: &Color) -> Option<Color> {
     let mut sel = current.clone();
     ui.horizontal(|ui| {
         products::swatch(ui, current, 16.0);

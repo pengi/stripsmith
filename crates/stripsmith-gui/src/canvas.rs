@@ -73,28 +73,25 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
     if editor.preview.key.as_ref() == Some(&key) {
         return;
     }
-    let cache = &mut editor.preview;
-    cache.key = Some(key);
-    cache.error = None;
-    cache.data = data.clone();
+    editor.preview.key = Some(key);
+    editor.preview.error = None;
+    editor.preview.data = data.clone();
 
-    let template = editor
-        .workspace
-        .template(&editor.doc)
-        .expect("editor document stays open");
     let mut issues = editor
-        .workspace
-        .profile(&editor.doc)
-        .map(|p| validate(template, &p, None).len())
+        .profile()
+        .map(|p| validate(editor.template(), &p, None).len())
         .unwrap_or(0);
-    issues += editor
-        .workspace
-        .document(&editor.doc)
-        .map(|d| d.missing_assets().len())
-        .unwrap_or(0);
-
     let started = Instant::now();
-    match editor.workspace.render_labels(&editor.doc, &[data]) {
+    let rendered = {
+        let mut ws = editor.ws();
+        issues += ws
+            .document(&editor.doc)
+            .map(|d| d.missing_assets().len())
+            .unwrap_or(0);
+        ws.render_labels(&editor.doc, &[data])
+    };
+    let cache = &mut editor.preview;
+    match rendered {
         Ok(labels) => {
             let Some(label) = labels.into_iter().next() else {
                 return;

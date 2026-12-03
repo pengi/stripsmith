@@ -4,12 +4,13 @@
 //! implements the rmcp `ServerHandler`. The binary serves it on stdio
 //! ([`serve_stdio`]); a GUI can host the same tools on its own workspace by
 //! passing the handle it already holds and any rmcp transport to
-//! `ServiceExt::serve`.
+//! `ServiceExt::serve`, or over streamable HTTP with [`serve_http`].
 //!
 //! Tool failures are `is_error` results whose text is the library's
 //! `[code]: message`; request-level problems use `[mcp error]`.
 
 mod document_tools;
+mod http;
 mod print_tools;
 mod util;
 
@@ -21,6 +22,7 @@ use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, tool_handler};
 use stripsmith_app::{DocId, Workspace};
 
+pub use http::{HttpEndpoint, MCP_PATH, http_url, serve_http};
 pub use util::ToolError;
 
 /// Workspace handle shared between the server and its host.
@@ -49,6 +51,9 @@ every command); call render_preview to look at the result and fix issues; \
 save_template writes it. Elements are text, barcode, qr, image, rect and \
 line; text can use `{{ field }}` placeholders filled from `data`. \
 list_tape_products gives the tape of a cassette by order code (e.g. TZe-241). \
+A document listed with `pinned: true` is open in the stripsmith editor \
+window: the user sees every change live and undoes it there; it cannot \
+be closed. \
 Printer tools exist only when the server runs with --allow-print; they \
 consume tape, so confirm with the user before printing.";
 

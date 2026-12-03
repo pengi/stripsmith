@@ -340,3 +340,62 @@ fn save_keeps_directory_bundle_named_strip() {
     assert!(dir.is_dir());
     assert!(dir.join("template.json").is_file());
 }
+
+#[test]
+fn pinned_document_cannot_close() {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, "gui");
+    ws.set_pinned(&id, true).unwrap();
+    assert!(ws.list()[0].pinned);
+    let err = ws.close(&id).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("[workspace error]: Cannot close `{id}`: open in the editor window")
+    );
+    ws.set_pinned(&id, false).unwrap();
+    assert!(!ws.list()[0].pinned);
+    let r0 = ws.revision(&id).unwrap();
+    ws.apply(&id, vec![rect()]).unwrap();
+    assert!(ws.revision(&id).unwrap() > r0);
+    ws.close(&id).unwrap();
+}
+
+#[test]
+fn tape_check_matches_print_refusals() {
+    use stripsmith_app::{PrinterStateFile, TapeSource, tape_check};
+    use stripsmith_model::{PT_P750W_ID, device_profile};
+    use stripsmith_printer::{PrinterState, ProbeResult, ProbeSource};
+
+    let t = stripsmith_app::new_template("t", 12.0);
+    let profile = device_profile(PT_P750W_ID).unwrap();
+    let state = PrinterStateFile::default();
+
+    // Status block: a yellow 12 mm tape refuses a white target.
+    let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
+    probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::Yellow, Color::Black));
+    probe.loaded_width_mm = Some(12.0);
+    let check = tape_check(&t, &profile, Some(&probe), &state);
+    assert_eq!(check.loaded.as_ref().unwrap().source, TapeSource::Detected);
+    assert!(check.refused());
+    assert!(
+        check.issues[0]
+            .to_string()
+            .starts_with("[validation error]: Expected white tape, loaded yellow"),
+        "{}",
+        check.issues[0]
+    );
+
+    // Width only, nothing confirmed: the colours are unknown.
+    probe.loaded_tape = None;
+    let check = tape_check(&t, &profile, Some(&probe), &state);
+    assert_eq!(
+        check.loaded.unwrap_err().to_string(),
+        "[tape mismatch]: Unconfirmed tape colours for 12 mm tape: run `stripsmith tape set`"
+    );
+
+    // No status channel: the template's tape is assumed.
+    let check = tape_check(&t, &profile, None, &state);
+    assert_eq!(check.loaded.as_ref().unwrap().source, TapeSource::Assumed);
+    assert!(!check.refused());
+    assert_eq!(check.warnings.len(), 1);
+}

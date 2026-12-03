@@ -78,6 +78,8 @@ pub struct OpenDocument {
     /// Assets or fonts changed since the last save. These changes are not
     /// part of the undo history.
     resources_dirty: bool,
+    /// Open in a host editor; [`Workspace::close`] refuses it.
+    pinned: bool,
 }
 
 impl OpenDocument {
@@ -88,6 +90,7 @@ impl OpenDocument {
             path: None,
             extra: BTreeMap::new(),
             resources_dirty: false,
+            pinned: false,
         }
     }
 
@@ -119,6 +122,10 @@ pub struct DocumentInfo {
     pub can_undo: bool,
     pub can_redo: bool,
     pub tape_width_mm: f64,
+    /// Open in a host editor (the GUI); the user sees changes live, and
+    /// the document cannot be closed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Result of [`Workspace::apply`].
@@ -203,6 +210,8 @@ pub struct Workspace {
     renderer: Renderer,
     /// Fonts of `font_dirs`, keyed by file name.
     extra_fonts: BTreeMap<String, Vec<u8>>,
+    /// The renderer loads installed fonts.
+    system_fonts: bool,
 }
 
 impl fmt::Debug for Workspace {
@@ -322,6 +331,7 @@ impl Workspace {
                 system_fonts: options.system_fonts,
             }),
             extra_fonts: read_font_dirs(&options.font_dirs)?,
+            system_fonts: options.system_fonts,
         })
     }
 
@@ -442,10 +452,30 @@ impl Workspace {
     }
 
     /// Closes a document; unsaved changes are discarded. Front ends ask the
-    /// user first (see [`OpenDocument::is_dirty`]).
+    /// user first (see [`OpenDocument::is_dirty`]). Refuses a pinned
+    /// document.
     pub fn close(&mut self, id: &DocId) -> Result<OpenDocument> {
         let idx = self.index(id)?;
+        if self.docs[idx].1.pinned {
+            return Err(AppError::workspace(format!(
+                "Cannot close `{id}`: open in the editor window"
+            )));
+        }
         Ok(self.docs.remove(idx).1)
+    }
+
+    /// Marks a document as open in a host editor, or releases it. A pinned
+    /// document cannot be closed, so other clients of a shared workspace
+    /// (MCP) cannot remove it under the editor.
+    pub fn set_pinned(&mut self, id: &DocId, pinned: bool) -> Result<()> {
+        let idx = self.index(id)?;
+        self.docs[idx].1.pinned = pinned;
+        Ok(())
+    }
+
+    /// Returns the revision of a document; see [`DocumentInfo::revision`].
+    pub fn revision(&self, id: &DocId) -> Result<u64> {
+        Ok(self.document(id)?.document.revision())
     }
 
     /// Lists open documents in the order they were opened.
@@ -461,6 +491,7 @@ impl Workspace {
                 can_undo: d.document.can_undo(),
                 can_redo: d.document.can_redo(),
                 tape_width_mm: d.document.template.tape.width_mm,
+                pinned: d.pinned,
             })
             .collect()
     }
@@ -741,6 +772,36 @@ impl Workspace {
         ))
     }
 
+    /// Copies what printing the document needs: template, assets, the
+    /// workspace and document fonts, and `rows` as (1-based row number,
+    /// row); no rows prints one label with field defaults. The snapshot
+    /// prints without the workspace, so a shared workspace stays unlocked
+    /// while the printer is contacted.
+    pub fn print_snapshot(&self, id: &DocId, rows: Vec<(usize, Row)>) -> Result<PrintSnapshot> {
+        let doc = self.document(id)?;
+        let mut resources = MemoryResources {
+            assets: doc.resources.assets.clone(),
+            fonts: self.extra_fonts.clone(),
+        };
+        resources.fonts.extend(
+            doc.resources
+                .fonts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        Ok(PrintSnapshot {
+            template: doc.document.template.clone(),
+            resources,
+            missing_assets: doc.missing_assets(),
+            rows: if rows.is_empty() {
+                vec![(1, Row::new())]
+            } else {
+                rows
+            },
+            system_fonts: self.system_fonts,
+        })
+    }
+
     /// Prints the open document, saved or not, on `printer` (name or URI;
     /// the configured default when `None`). One label per row; no rows
     /// prints one label with field defaults. See [`printing::print`].
@@ -763,6 +824,38 @@ impl Workspace {
                 }),
                 missing_assets: doc.missing_assets(),
                 rows: numbered(rows),
+            })
+        })
+    }
+}
+
+/// Owned print input of a document; see [`Workspace::print_snapshot`].
+#[derive(Debug, Clone)]
+pub struct PrintSnapshot {
+    pub template: Template,
+    /// Assets of the document; fonts of the workspace directories and the
+    /// document, the document's taking precedence on equal names.
+    pub resources: MemoryResources,
+    pub missing_assets: Vec<String>,
+    /// Rows as (1-based row number, row); never empty.
+    pub rows: Vec<(usize, Row)>,
+    /// Installed fonts take part, as in the workspace's renderer.
+    pub system_fonts: bool,
+}
+
+impl PrintSnapshot {
+    /// Prints the snapshot like [`Workspace::print`], with a renderer of
+    /// its own (loading installed fonts takes a moment).
+    pub fn print(self, printer: Option<&str>, opts: &PrintOptions) -> Result<PrintOutcome> {
+        let mut renderer = Renderer::new(RendererOptions {
+            system_fonts: self.system_fonts,
+        });
+        printing::print(printer, opts, &mut renderer, move || {
+            Ok(PrintInput {
+                template: Cow::Owned(self.template),
+                resources: Box::new(self.resources),
+                missing_assets: self.missing_assets,
+                rows: self.rows,
             })
         })
     }

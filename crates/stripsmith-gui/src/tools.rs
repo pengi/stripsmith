@@ -229,8 +229,8 @@ pub fn add_image_asset(editor: &mut Editor, path: &Path) -> Result<String, Strin
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let base = asset_path_for(&name);
-    let assets = &editor
-        .workspace
+    let mut ws = editor.ws();
+    let assets = &ws
         .document(&editor.doc)
         .map_err(|e| e.to_string())?
         .resources
@@ -251,10 +251,10 @@ pub fn add_image_asset(editor: &mut Editor, path: &Path) -> Result<String, Strin
             None => break,
         }
     }
-    editor
-        .workspace
-        .add_asset(&editor.doc, &candidate, bytes)
+    ws.add_asset(&editor.doc, &candidate, bytes)
         .map_err(|e| e.to_string())?;
+    drop(ws);
+    editor.refresh();
     Ok(candidate)
 }
 

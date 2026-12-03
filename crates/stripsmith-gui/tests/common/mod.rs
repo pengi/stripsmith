@@ -30,6 +30,29 @@ pub fn harness_fonts(
     theme: ThemePreference,
     extra: Vec<PathBuf>,
 ) -> Harness<'static, StripsmithApp> {
+    harness_opts(path, theme, extra, false)
+}
+
+/// Returns the app like [`harness_with`] with printer integration on: it
+/// reads `STRIPSMITH_CONFIG_DIR` and polls the selected printer. Only for
+/// child processes with temporary configuration and state directories.
+pub fn harness_printers(
+    path: Option<PathBuf>,
+    theme: ThemePreference,
+) -> Harness<'static, StripsmithApp> {
+    assert!(
+        std::env::var_os("STRIPSMITH_CONFIG_DIR").is_some(),
+        "printer tests run with a temporary configuration"
+    );
+    harness_opts(path, theme, Vec::new(), true)
+}
+
+fn harness_opts(
+    path: Option<PathBuf>,
+    theme: ThemePreference,
+    extra: Vec<PathBuf>,
+    printers: bool,
+) -> Harness<'static, StripsmithApp> {
     let mut font_dirs = vec![crates_dir().join("stripsmith-render/tests/fixtures/fonts")];
     font_dirs.extend(extra);
     let options = AppOptions {
@@ -40,6 +63,7 @@ pub fn harness_fonts(
         },
         theme: Some(theme),
         prefs: Default::default(),
+        printers,
     };
     // The harness sets its own theme after building the app.
     let harness_theme = match theme {
@@ -87,7 +111,7 @@ pub fn screen_of(h: &Harness<'_, StripsmithApp>, x: f64, y: f64) -> Pos2 {
 
 pub fn undo_len(h: &Harness<'_, StripsmithApp>) -> usize {
     let e = &h.state().editor;
-    e.workspace.document(&e.doc).unwrap().document.undo.len()
+    e.ws().document(&e.doc).unwrap().document.undo.len()
 }
 
 pub fn click(h: &mut Harness<'_, StripsmithApp>, pos: Pos2, modifiers: Modifiers) {
@@ -126,4 +150,24 @@ pub fn drag_with(h: &mut Harness<'_, StripsmithApp>, from: Pos2, by: Vec2, modif
 
 pub fn drag(h: &mut Harness<'_, StripsmithApp>, from: Pos2, by: Vec2) {
     drag_with(h, from, by, Modifiers::NONE);
+}
+
+/// Steps frames until `done` holds, sleeping between them; background
+/// threads (status, print jobs, MCP) finish meanwhile. Panics after 10 s.
+pub fn wait_for(
+    h: &mut Harness<'_, StripsmithApp>,
+    what: &str,
+    done: impl Fn(&StripsmithApp) -> bool,
+) {
+    let start = std::time::Instant::now();
+    while !done(h.state()) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
+    // Lets layouts that depend on the new state settle.
+    h.run_steps(3);
 }

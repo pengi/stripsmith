@@ -1,0 +1,327 @@
+//! Printer integration: status pill, tape adaptation, print dialog and
+//! session, against a `file://` printer with a fake probe.
+//!
+//! Configuration and printer state live in `STRIPSMITH_CONFIG_DIR` and
+//! `STRIPSMITH_STATE_DIR`; `STRIPSMITH_FAKE_PROBE` fixes the probe answer.
+//! Setting environment variables in-process needs `unsafe` in edition
+//! 2024, so each test re-runs itself as a child process with them set.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command as Process;
+
+use common::*;
+use eframe::egui::accesskit::Role;
+use eframe::egui::{Key, Modifiers, ThemePreference};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
+use stripsmith_app::{PrinterStore, Row};
+use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::print_dialog::{JobResult, PrintMode, run_job};
+use stripsmith_gui::printer_panel::{TapeMatch, evaluate};
+use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, Frame, TapeSpec, TextProps};
+
+const CHILD: &str = "STRIPSMITH_GUI_TEST_CHILD";
+const PRINTER: &str = "dump";
+
+/// Re-runs test `name` in a child process with temporary directories and
+/// `probe` as fake probe answer. Returns the temporary directory inside
+/// the child, `None` in the parent after the child passed.
+fn in_child(name: &str, probe: &str) -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(CHILD) {
+        return Some(PathBuf::from(dir));
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let out = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+        .env(CHILD, dir.path())
+        .env("STRIPSMITH_CONFIG_DIR", dir.path().join("config"))
+        .env("STRIPSMITH_STATE_DIR", dir.path().join("state"))
+        .env("STRIPSMITH_FAKE_PROBE", probe)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    None
+}
+
+fn dump_path(dir: &Path) -> PathBuf {
+    dir.join("dump.bin")
+}
+
+/// Configures the `file://` printer and returns the app with a 12 mm
+/// template of one text field and `rows` data rows, after the first
+/// status arrived.
+fn setup(dir: &Path, rows: usize) -> Harness<'static, StripsmithApp> {
+    let uri = format!("file://{}", dump_path(dir).display());
+    stripsmith_app::add_printer(PRINTER, &uri, None, true).unwrap();
+    let mut h = harness_printers(None, ThemePreference::Light);
+    let editor = &mut h.state_mut().editor;
+    assert!(editor.apply(vec![
+        Command::AddField {
+            field: Field::new("x"),
+            index: None,
+        },
+        Command::AddElement {
+            kind: ElementKind::Text(TextProps {
+                content: "{{ x }}".into(),
+                font: FontRef {
+                    family: "DejaVu Sans".into(),
+                    ..FontRef::default()
+                },
+                ..TextProps::default()
+            }),
+            frame: Frame::new(0.0, 0.0, 20.0, 6.0),
+            name: None,
+            id: None,
+            index: None,
+        },
+    ]));
+    let data: Vec<Row> = (1..=rows)
+        .map(|i| serde_json::from_value(json!({ "x": format!("L{i}") })).unwrap())
+        .collect();
+    editor.data.set_rows(data);
+    wait_for(&mut h, "first status", |a| a.printers.status.is_some());
+    h
+}
+
+/// Counts job starts (100 NUL bytes, then `ESC @`).
+fn count_jobs(dump: &[u8]) -> usize {
+    let mut marker = vec![0u8; 100];
+    marker.extend([0x1b, b'@']);
+    dump.windows(marker.len()).filter(|w| *w == marker).count()
+}
+
+fn summary(h: &Harness<'_, StripsmithApp>) -> stripsmith_gui::printer_panel::Summary {
+    let app = h.state();
+    let catalogue = stripsmith_app::tape_products().unwrap().products;
+    evaluate(
+        app.printers.status.as_deref(),
+        app.editor.template(),
+        &catalogue,
+    )
+}
+
+fn open_print_dialog(h: &mut Harness<'_, StripsmithApp>) {
+    h.key_press_modifiers(Modifiers::COMMAND, Key::P);
+    h.run_steps(4);
+    assert!(h.state().print.open, "Ctrl+P opens the print dialog");
+}
+
+fn print_and_wait(h: &mut Harness<'_, StripsmithApp>) {
+    h.get_by_role_and_label(Role::Button, "Print").click();
+    h.step();
+    wait_for(h, "print job", |a| a.print.report.is_some());
+}
+
+#[test]
+fn pill_shows_idle_and_match() {
+    let Some(dir) = in_child(
+        "pill_shows_idle_and_match",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let h = setup(&dir, 1);
+    h.get_by_label_contains("Printer: dump  ·  Idle");
+    assert_eq!(summary(&h).tape_match, TapeMatch::Match);
+}
+
+#[test]
+fn pill_shows_stopped_reason() {
+    let Some(dir) = in_child(
+        "pill_shows_stopped_reason",
+        "state=stopped,reasons=cover-open",
+    ) else {
+        return;
+    };
+    let h = setup(&dir, 1);
+    h.get_by_label_contains("Stopped: cover open");
+}
+
+#[test]
+fn pill_shows_offline() {
+    let Some(dir) = in_child("pill_shows_offline", "unreachable") else {
+        return;
+    };
+    let h = setup(&dir, 1);
+    h.get_by_label_contains("Offline or asleep");
+}
+
+#[test]
+fn adapt_to_loaded_tape_is_one_undo_step() {
+    let Some(dir) = in_child(
+        "adapt_to_loaded_tape_is_one_undo_step",
+        "state=idle,tape=9:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    let TapeMatch::Mismatch { switch_to, .. } = summary(&h).tape_match else {
+        panic!("mismatch expected");
+    };
+    assert!(
+        switch_to.starts_with("Switch tape to TZe-231")
+            && switch_to.ends_with(" / 12 mm laminated, black on white"),
+        "{switch_to}"
+    );
+    let before = undo_len(&h);
+    h.get_by_label_contains("Printer: dump").click();
+    h.run();
+    h.get_by_label_contains("Switch tape to TZe-231");
+    h.get_by_label_contains("Adapt template to loaded tape")
+        .click();
+    h.run();
+    let tape = h.state().editor.template().tape.clone();
+    assert_eq!(tape, TapeSpec::laminated(9.0, Color::Yellow, Color::Black));
+    assert_eq!(undo_len(&h), before + 1);
+    assert_eq!(summary(&h).tape_match, TapeMatch::Match);
+    h.state_mut().editor.undo();
+    assert_eq!(h.state().editor.template().tape.width_mm, 12.0);
+}
+
+#[test]
+fn print_and_cut_sends_chained_job_and_finish() {
+    let Some(dir) = in_child(
+        "print_and_cut_sends_chained_job_and_finish",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 3);
+    open_print_dialog(&mut h);
+    assert_eq!(h.state().print.mode, PrintMode::PrintAndCut);
+    h.get_by_label_contains("Ready: 12 mm laminated");
+    assert!(!dump_path(&dir).exists(), "nothing sent before Print");
+    print_and_wait(&mut h);
+    let report = h.state().print.report.clone().unwrap();
+    assert_eq!(
+        report.result,
+        JobResult::Printed(
+            "Printed 3 labels on 12 mm tape, then fed and cut (completion unconfirmed)".into()
+        ),
+        "{report:?}"
+    );
+    assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 2);
+    let state = PrinterStore::unlocked(PRINTER).load().unwrap();
+    assert!(state.session.is_none() && !state.chain_open);
+}
+
+#[test]
+fn keep_in_printer_leaves_session_until_finish() {
+    let Some(dir) = in_child(
+        "keep_in_printer_leaves_session_until_finish",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 3);
+    open_print_dialog(&mut h);
+    h.get_by_label("Keep in printer").click();
+    h.run();
+    print_and_wait(&mut h);
+    let report = h.state().print.report.clone().unwrap();
+    assert!(
+        matches!(&report.result, JobResult::Printed(t) if t.contains("last label stays in the printer")),
+        "{report:?}"
+    );
+    assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 1);
+    let state = PrinterStore::unlocked(PRINTER).load().unwrap();
+    assert_eq!(state.session.as_ref().unwrap().labels_printed, 3);
+    assert!(state.chain_open);
+
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    h.run();
+    wait_for(&mut h, "session in status", |a| a.printers.session_open());
+    h.get_by_label_contains("Session open, 3 labels, last label in printer");
+    h.get_by_role_and_label(Role::Button, "Finish").click();
+    h.step();
+    wait_for(&mut h, "finish", |a| {
+        a.printers.task.is_none() && !a.printers.session_open()
+    });
+    assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 2);
+    let state = PrinterStore::unlocked(PRINTER).load().unwrap();
+    assert!(state.session.is_none() && !state.chain_open);
+    assert!(
+        h.state()
+            .printers
+            .message
+            .as_deref()
+            .unwrap()
+            .starts_with("Session finished: 3 labels in 1 job, last label fed and cut")
+    );
+}
+
+#[test]
+fn refused_print_shows_mismatch_and_sends_nothing() {
+    let Some(dir) = in_child(
+        "refused_print_shows_mismatch_and_sends_nothing",
+        "state=idle,tape=9:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 3);
+    open_print_dialog(&mut h);
+    h.get_by_label_contains(
+        "[validation error]: Expected tape width 12 mm, loaded 9 mm: switch to 12 mm laminated, black on white tape",
+    );
+    assert!(
+        h.get_by_role_and_label(Role::Button, "Print")
+            .accesskit_node()
+            .is_disabled(),
+        "Print stays disabled on a refusal"
+    );
+
+    // The library refuses as well when the check runs on stale status.
+    let editor = &h.state().editor;
+    let rows = vec![(1, editor.data.rows[0].clone())];
+    let snapshot = editor.ws().print_snapshot(&editor.doc, rows).unwrap();
+    let report = run_job(PRINTER, snapshot, true, PrintMode::PrintAndCut);
+    assert_eq!(report.result, JobResult::Refused);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.starts_with("[validation error]: Expected tape width 12 mm")),
+        "{report:?}"
+    );
+    assert!(!dump_path(&dir).exists(), "no bytes written");
+}
+
+#[test]
+fn confirm_tape_dialog_sets_loaded_tape() {
+    let Some(dir) = in_child(
+        "confirm_tape_dialog_sets_loaded_tape",
+        "state=idle,width=12",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    assert!(matches!(summary(&h).tape_match, TapeMatch::Unconfirmed(_)));
+    h.get_by_label_contains("Printer: dump").click();
+    h.run();
+    h.get_by_label_contains("Confirm loaded tape").click();
+    h.run();
+    assert!(h.state().printers.confirm.is_some());
+    h.get_by_role_and_label(Role::Button, "Confirm").click();
+    h.step();
+    wait_for(&mut h, "confirmation", |a| {
+        a.printers.confirm.is_none() && a.printers.task.is_none()
+    });
+    wait_for(&mut h, "status after confirmation", |a| {
+        a.printers.state_file().is_some_and(|s| s.tape.is_some())
+    });
+    assert_eq!(summary(&h).tape_match, TapeMatch::Match);
+    let tape = PrinterStore::unlocked(PRINTER)
+        .load()
+        .unwrap()
+        .tape
+        .unwrap();
+    assert_eq!((tape.width_mm, tape.tape_color), (12.0, Color::White));
+}

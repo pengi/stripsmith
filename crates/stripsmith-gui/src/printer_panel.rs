@@ -1,0 +1,953 @@
+//! Printer selection and status: configured printers (shared with the
+//! CLI's `config.toml`), the status pill of the toolbar with its details
+//! popup, the tape comparison with the template, and the print session.
+//!
+//! Printer operations (status, tape confirmation, finish) run off the UI
+//! thread: status through [`StatusWorker`], the others as [`Task`]s.
+
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
+use egui_phosphor::regular as icon;
+use stripsmith_app::{
+    Config, FinishAction, PrinterStateFile, Session, TapeSource, describe_spec, tape_check,
+};
+use stripsmith_model::{DeviceProfile, TapeProduct, TapeSpec, Template, device_profile};
+use stripsmith_printer::error::{Mm, describe_reasons};
+use stripsmith_printer::{PrinterState, ProbeResult};
+
+use crate::printer_dialogs::{AddPrinterDialog, ConfirmTapeDialog};
+use crate::state::Editor;
+use crate::status_worker::{StatusUpdate, StatusWorker};
+use crate::task::Task;
+use crate::theme;
+
+/// Severity of the pill colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    /// Ready and the tape matches.
+    Ok,
+    /// Needs attention: tape mismatch, unconfirmed tape.
+    Warn,
+    /// Stopped or failing.
+    Error,
+    /// Unknown, offline or nothing to compare.
+    Neutral,
+}
+
+/// Comparison of the loaded tape with the template's target tape.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TapeMatch {
+    /// Nothing to compare: no tape information.
+    Unknown,
+    /// The loaded tape satisfies the template's requirements.
+    Match,
+    /// The loaded tape differs in enforced attributes.
+    Mismatch {
+        /// One line per differing attribute.
+        lines: Vec<String>,
+        /// `Switch tape to TZe-231 / 12 mm laminated, black on white`.
+        switch_to: String,
+        /// Tape to adapt the template to.
+        loaded: TapeSpec,
+    },
+    /// Printing refuses before comparing (tape colours unconfirmed); the
+    /// library message.
+    Unconfirmed(String),
+}
+
+/// Session state from the printer's state file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    pub session: Option<Session>,
+    /// A chained label waits in the printer.
+    pub chain_open: bool,
+}
+
+/// What the pill and the print dialog show about the selected printer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    /// Overall colour: printer state and tape comparison.
+    pub level: Level,
+    /// Colour of the printer state alone.
+    pub state_level: Level,
+    /// `Idle`, `Stopped: cover open`, `Offline or asleep`, …
+    pub state: String,
+    /// Error or detail behind the state, for the tooltip.
+    pub detail: Option<String>,
+    /// Loaded tape with its source, e.g. `12 mm laminated, black on white
+    /// (detected)`.
+    pub tape: Option<String>,
+    /// Product codes of the detected tape.
+    pub products: Vec<String>,
+    pub tape_match: TapeMatch,
+    /// The printer serves no status block: the user confirms the tape.
+    pub needs_confirmation: bool,
+    pub session: Option<SessionInfo>,
+}
+
+impl Summary {
+    fn plain(level: Level, state: &str) -> Self {
+        Self {
+            level,
+            state_level: level,
+            state: state.to_owned(),
+            detail: None,
+            tape: None,
+            products: Vec::new(),
+            tape_match: TapeMatch::Unknown,
+            needs_confirmation: false,
+            session: None,
+        }
+    }
+}
+
+/// Returns the human state of a probe answer and whether it blocks
+/// printing.
+fn state_text(s: &ProbeResult) -> (String, Level) {
+    let blocking = s.blocking_reasons();
+    if s.state == PrinterState::Stopped || !blocking.is_empty() {
+        let reasons = if blocking.is_empty() {
+            &s.reasons
+        } else {
+            &blocking
+        };
+        return (
+            format!("Stopped: {}", describe_reasons(reasons)),
+            Level::Error,
+        );
+    }
+    match s.state {
+        PrinterState::Idle => ("Idle".to_owned(), Level::Ok),
+        PrinterState::Processing => ("Printing".to_owned(), Level::Ok),
+        _ => ("State unknown".to_owned(), Level::Neutral),
+    }
+}
+
+/// Returns `TZe-231 / 12 mm laminated, black on white`: codes of
+/// catalogue products holding the target tape, then the enforced
+/// attributes.
+fn switch_text(t: &Template, catalogue: &[TapeProduct]) -> String {
+    let codes: Vec<&str> = catalogue
+        .iter()
+        .filter(|p| p.matches(&t.tape))
+        .map(|p| p.code.as_str())
+        .take(2)
+        .collect();
+    let target = t.requirements.describe_target(&t.tape);
+    if codes.is_empty() {
+        format!("Switch tape to {target}")
+    } else {
+        format!("Switch tape to {} / {target}", codes.join(", "))
+    }
+}
+
+/// Evaluates a status update for template `t`. `catalogue` names the
+/// target tape's products.
+pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapeProduct]) -> Summary {
+    let Some(update) = update else {
+        return Summary::plain(Level::Neutral, "Checking…");
+    };
+    let report = match &update.result {
+        Ok(r) => r,
+        Err(e) => {
+            let mut s = Summary::plain(Level::Error, "Unavailable");
+            s.detail = Some(e.clone());
+            return s;
+        }
+    };
+    let session = Some(SessionInfo {
+        session: report.state.session.clone(),
+        chain_open: report.state.chain_open,
+    });
+    let probe = match &report.probe {
+        Ok(p) => p.as_ref(),
+        Err(e) => {
+            let mut s = Summary::plain(Level::Neutral, "Offline or asleep");
+            s.detail = Some(e.to_string());
+            s.session = session;
+            return s;
+        }
+    };
+    let (state, mut level) = match probe {
+        Some(p) => state_text(p),
+        None => ("No status channel".to_owned(), Level::Neutral),
+    };
+    let profile: Option<DeviceProfile> =
+        device_profile(&report.target.device).or_else(|| device_profile(&t.device));
+    let mut summary = Summary {
+        level,
+        state_level: level,
+        state,
+        detail: None,
+        tape: None,
+        products: report.products.iter().map(|p| p.code.clone()).collect(),
+        tape_match: TapeMatch::Unknown,
+        needs_confirmation: probe.is_none_or(|p| p.loaded_tape.is_none()),
+        session,
+    };
+    if level == Level::Error {
+        // A stopped printer reports no reliable tape.
+        return summary;
+    }
+    let Some(profile) = profile else {
+        return summary;
+    };
+    let check = tape_check(t, &profile, probe, &report.state);
+    match check.loaded {
+        Err(e) => {
+            summary.tape = probe
+                .and_then(|p| p.loaded_width_mm)
+                .map(|w| format!("{} mm, colours unconfirmed", Mm(w)));
+            summary.tape_match = TapeMatch::Unconfirmed(e.to_string());
+            level = Level::Warn;
+        }
+        Ok(loaded) => {
+            let known_width = probe.and_then(|p| p.loaded_width_mm).is_some();
+            let source = match loaded.source {
+                TapeSource::Detected => "detected",
+                TapeSource::Confirmed => "confirmed",
+                TapeSource::Assumed => "assumed",
+            };
+            summary.tape = match loaded.source {
+                TapeSource::Assumed if known_width => {
+                    Some(format!("{} mm, colours unknown", Mm(loaded.spec.width_mm)))
+                }
+                TapeSource::Assumed => None,
+                _ => Some(format!("{} ({source})", describe_spec(&loaded.spec))),
+            };
+            if loaded.source != TapeSource::Assumed || known_width {
+                let mismatches = t.requirements.mismatches(&t.tape, &loaded.spec);
+                if mismatches.is_empty() {
+                    summary.tape_match = TapeMatch::Match;
+                } else {
+                    level = Level::Warn;
+                    summary.tape_match = TapeMatch::Mismatch {
+                        lines: mismatches.iter().map(ToString::to_string).collect(),
+                        switch_to: switch_text(t, catalogue),
+                        loaded: loaded.spec,
+                    };
+                }
+            } else {
+                level = Level::Neutral;
+            }
+        }
+    }
+    summary.level = level;
+    summary
+}
+
+/// Action the printer UI asks the app to perform on the document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PanelAction {
+    /// Makes the loaded tape the target tape (one undo step).
+    AdaptTemplate(TapeSpec),
+    /// Opens the print dialog.
+    OpenPrintDialog,
+}
+
+/// Configured printers, the selection and its status.
+pub struct PrinterPanel {
+    /// Printer integration is on: the configuration is read and the
+    /// selected printer polled. Off in tests that must not touch the
+    /// user's configuration.
+    pub enabled: bool,
+    pub config: Config,
+    /// Failure to read `config.toml`, library message.
+    pub config_error: Option<String>,
+    /// Selected printer name.
+    pub selected: Option<String>,
+    worker: Option<StatusWorker>,
+    /// Newest status of the selected printer.
+    pub status: Option<Arc<StatusUpdate>>,
+    pub add: Option<AddPrinterDialog>,
+    pub confirm: Option<ConfirmTapeDialog>,
+    /// Session or tape operation in progress; `Ok` carries its result text.
+    pub task: Option<Task<Result<String, String>>>,
+    /// Result text of the last operation.
+    pub message: Option<String>,
+}
+
+impl PrinterPanel {
+    /// Returns the panel; with `enabled` it reads the configuration and
+    /// selects `preferred` if configured, else the default printer.
+    pub fn new(enabled: bool, preferred: Option<String>) -> Self {
+        let mut panel = Self {
+            enabled,
+            config: Config::default(),
+            config_error: None,
+            selected: None,
+            worker: None,
+            status: None,
+            add: None,
+            confirm: None,
+            task: None,
+            message: None,
+        };
+        if enabled {
+            panel.reload_config();
+            panel.selected = preferred
+                .filter(|p| panel.config.printers.contains_key(p))
+                .or_else(|| panel.default_choice());
+        }
+        panel
+    }
+
+    fn default_choice(&self) -> Option<String> {
+        self.config
+            .default_printer
+            .clone()
+            .filter(|d| self.config.printers.contains_key(d))
+            .or_else(|| self.config.printers.keys().next().cloned())
+    }
+
+    /// Reads `config.toml` again; keeps the selection when it still exists.
+    pub fn reload_config(&mut self) {
+        match Config::load() {
+            Ok(c) => {
+                self.config = c;
+                self.config_error = None;
+            }
+            Err(e) => self.config_error = Some(e.to_string()),
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|s| !self.config.printers.contains_key(s))
+        {
+            self.select(self.default_choice());
+        }
+    }
+
+    /// Selects a printer and polls it at once.
+    pub fn select(&mut self, name: Option<String>) {
+        if name != self.selected {
+            self.selected = name.clone();
+            self.status = None;
+            if let Some(w) = &self.worker {
+                w.select(name);
+            }
+        }
+    }
+
+    /// Asks the worker for a status at once.
+    pub fn refresh(&self) {
+        if let Some(w) = &self.worker {
+            w.refresh();
+        }
+    }
+
+    /// Starts the worker, drains its results and finished operations, and
+    /// adapts the poll interval to the window focus. Call once per frame.
+    pub fn update(&mut self, ctx: &egui::Context, errors: &mut Vec<String>) {
+        if !self.enabled {
+            return;
+        }
+        let worker = self
+            .worker
+            .get_or_insert_with(|| StatusWorker::spawn(ctx.clone(), self.selected.clone()));
+        worker.set_focused(ctx.input(|i| i.viewport().focused.unwrap_or(true)));
+        if let Some(update) = worker.latest()
+            && Some(&update.printer) == self.selected.as_ref()
+        {
+            self.status = Some(update);
+        }
+        if let Some(result) = self.task.as_ref().and_then(Task::poll) {
+            self.task = None;
+            match result.and_then(|r| r) {
+                Ok(msg) => self.message = Some(msg),
+                Err(e) => errors.push(e),
+            }
+            self.refresh();
+        }
+        if let Some(d) = &mut self.add
+            && let Some(added) = d.poll()
+        {
+            self.add = None;
+            self.reload_config();
+            self.select(Some(added));
+        }
+        if let Some(d) = &mut self.confirm
+            && let Some(result) = d.poll()
+        {
+            match result {
+                Ok(msg) => {
+                    self.confirm = None;
+                    self.message = Some(msg);
+                    self.refresh();
+                }
+                Err(e) => d.error = Some(e),
+            }
+        }
+    }
+
+    /// Returns the selected printer's state file from the last status.
+    pub fn state_file(&self) -> Option<&PrinterStateFile> {
+        self.status
+            .as_ref()
+            .and_then(|u| u.result.as_ref().ok())
+            .map(|r| &r.state)
+    }
+
+    /// Returns the probe answer of the last status, `None` when the
+    /// printer has no status channel or the probe failed.
+    pub fn probe(&self) -> Option<&ProbeResult> {
+        self.status
+            .as_ref()
+            .and_then(|u| u.result.as_ref().ok())
+            .and_then(|r| r.probe.as_ref().ok())
+            .and_then(Option::as_ref)
+    }
+
+    /// Returns the device profile of the selected printer.
+    pub fn profile(&self) -> Option<DeviceProfile> {
+        let name = self.selected.as_ref()?;
+        let device = self
+            .config
+            .printers
+            .get(name)
+            .and_then(|p| p.device.clone())
+            .unwrap_or_else(|| stripsmith_model::PT_P750W_ID.to_owned());
+        device_profile(&device)
+    }
+
+    /// Returns whether a session is open on the selected printer.
+    pub fn session_open(&self) -> bool {
+        self.state_file().is_some_and(|s| s.session.is_some())
+    }
+
+    /// Runs `finish` for the selected printer in the background.
+    pub fn finish(&mut self, ctx: &egui::Context, defer: bool) {
+        let Some(name) = self.selected.clone() else {
+            return;
+        };
+        self.message = None;
+        self.task = Some(Task::spawn(ctx, "Finishing session", move || {
+            stripsmith_app::finish(Some(&name), defer)
+                .map(|out| {
+                    let mut msg = format!(
+                        "Session finished: {} label{} in {} job{}",
+                        out.session.labels_printed,
+                        if out.session.labels_printed == 1 {
+                            ""
+                        } else {
+                            "s"
+                        },
+                        out.session.jobs,
+                        if out.session.jobs == 1 { "" } else { "s" }
+                    );
+                    match out.action {
+                        FinishAction::FedAndCut => msg.push_str(", last label fed and cut"),
+                        FinishAction::Deferred => msg.push_str(", last label stays in the printer"),
+                        FinishAction::Nothing => {}
+                    }
+                    for w in &out.warnings {
+                        msg.push('\n');
+                        msg.push_str(&w.to_string());
+                    }
+                    msg
+                })
+                .map_err(|e| e.to_string())
+        }));
+    }
+}
+
+fn level_color(p: &theme::Palette, level: Level) -> Color32 {
+    match level {
+        Level::Ok => p.ok,
+        Level::Warn => p.warn,
+        Level::Error => p.error_text,
+        Level::Neutral => p.text_weak,
+    }
+}
+
+/// Short tape text of the pill: product code, else width and colours.
+fn pill_tape(summary: &Summary, t: &Template) -> Option<String> {
+    match &summary.tape_match {
+        TapeMatch::Match | TapeMatch::Mismatch { .. } => Some(
+            summary
+                .products
+                .first()
+                .cloned()
+                .or_else(|| summary.tape.as_ref().map(|s| short_tape(s)))
+                .unwrap_or_else(|| format!("{} mm", Mm(t.tape.width_mm))),
+        ),
+        TapeMatch::Unconfirmed(_) => Some("Tape unconfirmed".to_owned()),
+        TapeMatch::Unknown => None,
+    }
+}
+
+/// Drops the source suffix of a tape description.
+fn short_tape(s: &str) -> String {
+    s.split(" (").next().unwrap_or(s).to_owned()
+}
+
+/// Shows the status pill; a click opens the details popup. Returns an
+/// action for the document.
+pub fn pill(ui: &mut Ui, editor: &mut Editor, panel: &mut PrinterPanel) -> Option<PanelAction> {
+    if !panel.enabled {
+        return None;
+    }
+    let p = theme::current(ui);
+    let catalogue = editor
+        .products
+        .products()
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    let summary = match &panel.selected {
+        None => Summary::plain(Level::Neutral, "No printer"),
+        Some(_) => evaluate(panel.status.as_deref(), editor.template(), &catalogue),
+    };
+    let mut text = panel.selected.clone().unwrap_or_default();
+    for part in [
+        Some(summary.state.clone()),
+        pill_tape(&summary, editor.template()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !text.is_empty() {
+            text.push_str("  ·  ");
+        }
+        text.push_str(&part);
+    }
+    let glyph = match (&summary.tape_match, summary.level) {
+        (_, Level::Error) => icon::WARNING_OCTAGON,
+        (TapeMatch::Match, _) => icon::CHECK_CIRCLE,
+        (TapeMatch::Mismatch { .. } | TapeMatch::Unconfirmed(_), _) => icon::WARNING,
+        _ => icon::PRINTER,
+    };
+    let color = level_color(&p, summary.level);
+    let galley = ui.painter().layout_no_wrap(
+        format!("{glyph}  {text}"),
+        egui::FontId::proportional(12.5),
+        p.text,
+    );
+    let size = vec2(galley.size().x + 34.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Printer: {text}"))
+    });
+    let fill = if response.hovered() {
+        p.hover
+    } else {
+        p.surface
+    };
+    let radius = CornerRadius::same(13);
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, color.gamma_multiply(0.6)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .circle_filled(rect.left_center() + vec2(12.0, 0.0), 4.0, color);
+    ui.painter().galley(
+        rect.left_center() + vec2(22.0, -galley.size().y / 2.0),
+        galley,
+        p.text,
+    );
+    let response = match &summary.detail {
+        Some(d) => response.on_hover_text(d),
+        None => response.on_hover_text("Printer status and selection"),
+    };
+    let mut action = None;
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(380.0);
+            action = details(ui, editor, panel, &summary);
+        });
+    action
+}
+
+/// Shows the details popup: status, tape comparison, session, printers.
+fn details(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    panel: &mut PrinterPanel,
+    summary: &Summary,
+) -> Option<PanelAction> {
+    let p = theme::current(ui);
+    let ctx = ui.ctx().clone();
+    let mut action = None;
+    if let Some(name) = panel.selected.clone() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::PRINTER).size(16.0).color(p.accent));
+            ui.label(RichText::new(&name).family(theme::semibold()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
+                    .clicked()
+                {
+                    panel.refresh();
+                }
+            });
+        });
+        egui::Grid::new("printer-status-grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Status").color(p.text_weak));
+                ui.label(RichText::new(&summary.state).color(level_color(&p, summary.state_level)));
+                ui.end_row();
+                if let Some(d) = &summary.detail {
+                    ui.label("");
+                    ui.add(egui::Label::new(RichText::new(d).small().color(p.text_weak)).wrap());
+                    ui.end_row();
+                }
+                ui.label(RichText::new("Loaded").color(p.text_weak));
+                let mut loaded = summary.tape.clone().unwrap_or_else(|| "Unknown".to_owned());
+                if !summary.products.is_empty() {
+                    loaded.push_str(&format!(" — {}", summary.products.join(", ")));
+                }
+                ui.add(egui::Label::new(loaded).wrap());
+                ui.end_row();
+                ui.label(RichText::new("Template").color(p.text_weak));
+                ui.add(egui::Label::new(describe_spec(&editor.template().tape)).wrap());
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        match &summary.tape_match {
+            TapeMatch::Match => {
+                ui.label(
+                    RichText::new(format!("{}  Loaded tape matches the template", icon::CHECK))
+                        .color(p.ok),
+                );
+            }
+            TapeMatch::Mismatch {
+                lines,
+                switch_to,
+                loaded,
+            } => {
+                note(ui, &p, |ui| {
+                    for l in lines {
+                        ui.add(egui::Label::new(RichText::new(l).color(p.warn)).wrap());
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(switch_to).family(theme::semibold())).wrap(),
+                    );
+                    if ui
+                        .button(format!(
+                            "{}  Adapt template to loaded tape",
+                            icon::MAGIC_WAND
+                        ))
+                        .on_hover_text(if editor.inspector.scale_on_width_change {
+                            "Sets the target tape and scales the layout (Scale layout is on)"
+                        } else {
+                            "Sets the target tape; the layout keeps its size"
+                        })
+                        .clicked()
+                    {
+                        action = Some(PanelAction::AdaptTemplate(loaded.clone()));
+                        ui.close();
+                    }
+                });
+            }
+            TapeMatch::Unconfirmed(msg) => {
+                note(ui, &p, |ui| {
+                    ui.add(egui::Label::new(RichText::new(msg).color(p.warn)).wrap());
+                });
+            }
+            TapeMatch::Unknown => {}
+        }
+        if summary.needs_confirmation
+            && summary.level != Level::Error
+            && ui
+                .button(format!("{}  Confirm loaded tape…", icon::SCROLL))
+                .on_hover_text("The printer reports no cassette details: pick the loaded tape")
+                .clicked()
+        {
+            let width = panel.probe().and_then(|s| s.loaded_width_mm);
+            panel.confirm = Some(ConfirmTapeDialog::new(
+                name.clone(),
+                width,
+                &editor.template().tape,
+            ));
+            ui.close();
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        session_rows(ui, &ctx, panel, summary);
+        ui.separator();
+    }
+    printers_list(ui, panel);
+    if ui
+        .button(format!("{}  Print…", icon::PRINTER))
+        .on_hover_text("Ctrl+P")
+        .clicked()
+    {
+        action = Some(PanelAction::OpenPrintDialog);
+        ui.close();
+    }
+    action
+}
+
+/// Frames a warning note.
+fn note(ui: &mut Ui, p: &theme::Palette, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(p.warn_fill)
+        .corner_radius(CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Menus lay out justified, which would space out wrapped text.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), add);
+        });
+}
+
+/// Returns `Session open, 3 labels, last label in printer`; `None` without
+/// session or waiting label.
+pub fn session_text(info: &SessionInfo) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(s) = &info.session {
+        parts.push("Session open".to_owned());
+        parts.push(format!(
+            "{} label{}",
+            s.labels_printed,
+            if s.labels_printed == 1 { "" } else { "s" }
+        ));
+    }
+    if info.chain_open {
+        parts.push(if info.session.is_some() {
+            "last label in printer".to_owned()
+        } else {
+            "Last label waits in printer".to_owned()
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn session_rows(ui: &mut Ui, ctx: &egui::Context, panel: &mut PrinterPanel, summary: &Summary) {
+    let p = theme::current(ui);
+    let info = summary.session.clone();
+    match info.as_ref().and_then(session_text) {
+        Some(text) => {
+            ui.label(text);
+        }
+        None => {
+            ui.label(RichText::new("No session").color(p.text_weak));
+        }
+    }
+    if info.as_ref().is_some_and(|i| i.session.is_some()) {
+        session_buttons(ui, ctx, panel);
+    }
+    if let Some(t) = &panel.task {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(&t.label);
+        });
+    } else if let Some(m) = &panel.message {
+        ui.add(egui::Label::new(RichText::new(m).small().color(p.text_weak)).wrap());
+    }
+}
+
+/// Shows "Finish" and "Finish later" for an open session.
+pub fn session_buttons(ui: &mut Ui, ctx: &egui::Context, panel: &mut PrinterPanel) {
+    let busy = panel.task.is_some();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(!busy, egui::Button::new("Finish"))
+            .on_hover_text("Feed and cut the last label, end the session")
+            .clicked()
+        {
+            panel.finish(ctx, false);
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Finish later"))
+            .on_hover_text(
+                "End the session, keep the last label in the printer: the next print cuts it",
+            )
+            .clicked()
+        {
+            panel.finish(ctx, true);
+        }
+    });
+}
+
+fn printers_list(ui: &mut Ui, panel: &mut PrinterPanel) {
+    let p = theme::current(ui);
+    theme::section_heading(ui, "Printers");
+    if let Some(e) = &panel.config_error {
+        ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
+    }
+    let names: Vec<(String, String)> = panel
+        .config
+        .printers
+        .iter()
+        .map(|(n, e)| (n.clone(), e.uri.clone()))
+        .collect();
+    if names.is_empty() {
+        ui.label(RichText::new("No printers configured").color(p.text_weak));
+    }
+    let default = panel.config.default_printer.clone();
+    let mut pick = None;
+    for (name, uri) in &names {
+        let selected = panel.selected.as_ref() == Some(name);
+        let star = if default.as_ref() == Some(name) {
+            format!("  {}", icon::STAR)
+        } else {
+            String::new()
+        };
+        let r = ui
+            .add(
+                egui::Button::selectable(selected, format!("{name}{star}"))
+                    .shortcut_text(RichText::new(short_uri(uri)).small()),
+            )
+            .on_hover_text(if star.is_empty() {
+                uri.clone()
+            } else {
+                format!("{uri}\nDefault printer")
+            });
+        if r.clicked() {
+            pick = Some(name.clone());
+        }
+    }
+    if let Some(name) = pick {
+        panel.select(Some(name));
+    }
+    ui.horizontal(|ui| {
+        if ui.button(format!("{}  Add printer…", icon::PLUS)).clicked() {
+            panel.add = Some(AddPrinterDialog::default());
+            ui.close();
+        }
+        let sel = panel.selected.clone();
+        let is_default = sel.is_some() && sel == default;
+        if ui
+            .add_enabled(
+                sel.is_some() && !is_default,
+                egui::Button::new("Set default"),
+            )
+            .on_hover_text("Default printer of the CLI, MCP server and new sessions")
+            .clicked()
+            && let Some(name) = &sel
+        {
+            set_default(panel, name);
+        }
+        if ui
+            .add_enabled(sel.is_some(), egui::Button::new("Remove"))
+            .on_hover_text("Remove the selected printer from the configuration")
+            .clicked()
+            && let Some(name) = &sel
+        {
+            match stripsmith_app::remove_printer(name) {
+                Ok(()) => {
+                    panel.selected = None;
+                    panel.reload_config();
+                    let next = panel.default_choice();
+                    panel.select(next);
+                }
+                Err(e) => panel.config_error = Some(e.to_string()),
+            }
+        }
+    });
+}
+
+fn set_default(panel: &mut PrinterPanel, name: &str) {
+    let result = Config::load().and_then(|mut c| {
+        c.default_printer = Some(name.to_owned());
+        c.save()
+    });
+    match result {
+        Ok(()) => panel.reload_config(),
+        Err(e) => panel.config_error = Some(e.to_string()),
+    }
+}
+
+/// Shortens a URI for the printer list: host or file name.
+fn short_uri(uri: &str) -> String {
+    let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
+    if uri.starts_with("file://") {
+        return rest.rsplit('/').next().unwrap_or(rest).to_owned();
+    }
+    rest.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use stripsmith_app::{StatusReport, Target};
+    use stripsmith_model::Color;
+    use stripsmith_printer::ProbeSource;
+
+    fn report(probe: Option<ProbeResult>) -> StatusUpdate {
+        StatusUpdate {
+            printer: "p".into(),
+            result: Ok(StatusReport {
+                target: Target {
+                    name: "p".into(),
+                    uri: "file:///tmp/x.bin".parse().unwrap(),
+                    device: stripsmith_model::PT_P750W_ID.into(),
+                },
+                probe: Ok(probe),
+                state: PrinterStateFile::default(),
+                products: Vec::new(),
+                warnings: Vec::new(),
+            }),
+            at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn evaluates_match_mismatch_and_stop() {
+        let t = stripsmith_app::new_template("t", 12.0);
+        let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
+        probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::White, Color::Black));
+        probe.loaded_width_mm = Some(12.0);
+        let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
+        assert_eq!(
+            (s.level, s.tape_match.clone()),
+            (Level::Ok, TapeMatch::Match)
+        );
+
+        probe.loaded_tape = Some(TapeSpec::laminated(9.0, Color::Yellow, Color::Black));
+        probe.loaded_width_mm = Some(9.0);
+        let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
+        assert_eq!(s.level, Level::Warn);
+        let TapeMatch::Mismatch {
+            lines, switch_to, ..
+        } = s.tape_match
+        else {
+            panic!("mismatch expected");
+        };
+        assert_eq!(lines.len(), 2);
+        assert_eq!(switch_to, "Switch tape to 12 mm laminated, black on white");
+
+        probe.state = PrinterState::Stopped;
+        probe.reasons = vec!["cover-open".into()];
+        let s = evaluate(Some(&report(Some(probe))), &t, &[]);
+        assert_eq!(
+            (s.level, s.state.as_str()),
+            (Level::Error, "Stopped: cover open")
+        );
+
+        let s = evaluate(Some(&report(None)), &t, &[]);
+        assert!(s.needs_confirmation);
+        assert_eq!(s.tape_match, TapeMatch::Unknown);
+    }
+
+    #[test]
+    fn session_texts() {
+        let open = SessionInfo {
+            session: Some(Session {
+                started_at: String::new(),
+                labels_printed: 3,
+                jobs: 1,
+            }),
+            chain_open: true,
+        };
+        assert_eq!(
+            session_text(&open).unwrap(),
+            "Session open, 3 labels, last label in printer"
+        );
+        let none = SessionInfo {
+            session: None,
+            chain_open: false,
+        };
+        assert!(session_text(&none).is_none());
+        assert_eq!(short_uri("file:///tmp/a/dump.bin"), "dump.bin");
+        assert_eq!(short_uri("tcp://host:9100"), "host:9100");
+    }
+}

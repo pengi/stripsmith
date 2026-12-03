@@ -139,7 +139,7 @@ fn inspector_drag_is_one_undo_step() {
     assert_eq!(
         h.state()
             .editor
-            .workspace
+            .ws()
             .document(&h.state().editor.doc)
             .unwrap()
             .document

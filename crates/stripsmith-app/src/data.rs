@@ -11,7 +11,8 @@ use crate::error::AppError;
 pub type Row = Map<String, Value>;
 
 /// Reads rows from a `.csv` (header row = field names) or `.json` file
-/// (array of objects, or one object).
+/// (array of objects, or one object). Empty cells, empty JSON strings and
+/// `null` are left out of the row, so the field's default applies.
 pub fn read_rows(path: &Path) -> Result<Vec<Row>, AppError> {
     let ext = path
         .extension()
@@ -40,6 +41,7 @@ fn read_csv(path: &Path) -> Result<Vec<Row>, AppError> {
             headers
                 .iter()
                 .zip(record.iter())
+                .filter(|(_, v)| !v.is_empty())
                 .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
                 .collect(),
         );
@@ -86,6 +88,7 @@ fn read_json(path: &Path) -> Result<Vec<Row>, AppError> {
             for (k, v) in obj {
                 let text = match v {
                     Value::Null => continue,
+                    Value::String(s) if s.is_empty() => continue,
                     Value::String(s) => s,
                     Value::Number(_) | Value::Bool(_) => v.to_string(),
                     Value::Array(_) | Value::Object(_) => {
@@ -195,9 +198,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["name"], "Ada, \"the first\"");
-        assert_eq!(rows[0]["note"], "");
+        assert!(!rows[0].contains_key("note"));
         assert!(!rows[0].contains_key("extra"));
         assert_eq!(rows[1]["note"], "42");
+    }
+
+    #[test]
+    fn empty_values_are_absent() {
+        let dir = std::env::temp_dir().join(format!("stripsmith-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("rows.csv");
+        std::fs::write(&csv, "name,dept\n,R&D\nAda,\n").unwrap();
+        let json = dir.join("rows.json");
+        std::fs::write(&json, r#"[{"name": "", "dept": null, "n": 0}]"#).unwrap();
+        let from_csv = read_rows(&csv).unwrap();
+        let from_json = read_rows(&json).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!from_csv[0].contains_key("name"));
+        assert_eq!(from_csv[0]["dept"], "R&D");
+        assert!(!from_csv[1].contains_key("dept"));
+        assert_eq!(from_json[0].len(), 1);
+        assert_eq!(from_json[0]["n"], "0");
     }
 
     #[test]

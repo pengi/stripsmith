@@ -1,5 +1,6 @@
 //! UI preferences kept across sessions through eframe persistence: theme,
-//! zoom mode and recently used files.
+//! zoom mode, recently used files, the selected printer and the MCP
+//! endpoint settings.
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,30 @@ pub enum ZoomMode {
     Fixed { zoom: f32 },
 }
 
+/// Default port of the MCP endpoint.
+pub const DEFAULT_MCP_PORT: u16 = 7413;
+
+/// Settings of the GUI's MCP endpoint ("AI access").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpPrefs {
+    /// Serves the stripsmith tools on 127.0.0.1.
+    pub enabled: bool,
+    pub port: u16,
+    /// Registers the printer tools; they consume tape.
+    pub allow_print: bool,
+}
+
+impl Default for McpPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_MCP_PORT,
+            allow_print: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -59,6 +84,9 @@ pub struct Prefs {
     pub zoom: ZoomMode,
     /// Most recent first, at most [`MAX_RECENT`].
     pub recent: Vec<PathBuf>,
+    /// Printer selected last; the configured default when absent.
+    pub printer: Option<String>,
+    pub mcp: McpPrefs,
 }
 
 /// Moves `path` to the front of `recent`, dropping the oldest entries
@@ -91,6 +119,12 @@ mod tests {
             theme: ThemeChoice::Dark,
             zoom: ZoomMode::Fixed { zoom: 3.0 },
             recent: vec![PathBuf::from("/a.strip")],
+            printer: Some("p750w".into()),
+            mcp: McpPrefs {
+                enabled: true,
+                port: 8000,
+                allow_print: true,
+            },
         };
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Prefs>(&s).unwrap(), p);

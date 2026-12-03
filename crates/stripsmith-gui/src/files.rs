@@ -116,7 +116,8 @@ pub fn bundle_root(path: &Path) -> PathBuf {
 /// Opens a template in place of the current document. Returns whether it
 /// opened; failures go to the error banner.
 pub fn open_path(editor: &mut Editor, path: &Path) -> bool {
-    match editor.workspace.open(&bundle_root(path)) {
+    let opened = editor.ws().open(&bundle_root(path));
+    match opened {
         Ok(id) => {
             editor.switch_to(id);
             true
@@ -135,7 +136,9 @@ pub fn save(editor: &mut Editor) -> bool {
     if editor.info().path.is_none() {
         return save_as(editor);
     }
-    match editor.workspace.save(&editor.doc, None) {
+    let saved = editor.ws().save(&editor.doc, None);
+    editor.refresh();
+    match saved {
         Ok(_) => true,
         Err(e) => {
             editor.report(e);
@@ -176,7 +179,9 @@ pub fn save_to(editor: &mut Editor, path: &Path) -> bool {
     } else {
         path.to_path_buf()
     };
-    match editor.workspace.save(&editor.doc, Some(&path)) {
+    let saved = editor.ws().save(&editor.doc, Some(&path));
+    editor.refresh();
+    match saved {
         Ok(_) => true,
         Err(e) => {
             editor.report(e);
@@ -193,7 +198,7 @@ pub fn create(editor: &mut Editor, dialog: &NewDialog) {
     } else {
         dialog.name.trim()
     };
-    let id = editor.workspace.new_document(dialog.width_mm, name);
+    let id = editor.ws().new_document(dialog.width_mm, name);
     editor.switch_to(id);
 }
 

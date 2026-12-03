@@ -2,6 +2,7 @@
 //! handling.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
     self, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, RichText, ThemePreference,
@@ -11,9 +12,16 @@ use egui_phosphor::regular as icon;
 use stripsmith_app::{Workspace, WorkspaceOptions};
 
 use crate::files::{self, Action, FileState, UNTITLED};
-use crate::prefs::{self, Prefs};
+use crate::mcp_host::McpHost;
+use crate::prefs::{self, McpPrefs, Prefs};
+use crate::print_dialog::PrintDialog;
+use crate::printer_panel::{PanelAction, PrinterPanel};
+use crate::settings::SettingsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View};
-use crate::{canvas, data_panel, fields, inspector, theme, toolbar};
+use crate::{
+    canvas, data_panel, fields, inspector, print_dialog, printer_dialogs, products, settings,
+    theme, toolbar,
+};
 
 /// Start-up options.
 #[derive(Debug, Clone, Default)]
@@ -25,6 +33,10 @@ pub struct AppOptions {
     pub theme: Option<ThemePreference>,
     /// Preferences of the last session.
     pub prefs: Prefs,
+    /// Enables printer integration: reads the printer configuration and
+    /// polls the selected printer in the background. Off by default so
+    /// tests never touch the user's configuration or printers.
+    pub printers: bool,
 }
 
 /// The label editor application.
@@ -35,6 +47,13 @@ pub struct StripsmithApp {
     title: String,
     /// Document path seen last frame; a change feeds the recent list.
     last_path: Option<PathBuf>,
+    /// Configured printers, selection, status and session.
+    pub printers: PrinterPanel,
+    pub print: PrintDialog,
+    /// MCP endpoint and its settings.
+    pub mcp: McpHost,
+    pub mcp_prefs: McpPrefs,
+    pub settings: SettingsState,
 }
 
 impl StripsmithApp {
@@ -55,7 +74,7 @@ impl StripsmithApp {
             }
         };
         let doc = workspace.new_document(DEFAULT_TAPE_WIDTH_MM, UNTITLED);
-        let mut editor = Editor::new(workspace, doc);
+        let mut editor = Editor::new(Arc::new(Mutex::new(workspace)), doc);
         editor.errors = errors;
         editor.zoom_mode = options.prefs.zoom;
         editor.view = View::for_mode(editor.zoom_mode);
@@ -71,6 +90,45 @@ impl StripsmithApp {
             theme,
             title: String::new(),
             last_path: None,
+            printers: PrinterPanel::new(options.printers, options.prefs.printer.clone()),
+            print: PrintDialog::default(),
+            mcp: McpHost::default(),
+            mcp_prefs: options.prefs.mcp,
+            settings: SettingsState::default(),
+        }
+    }
+
+    /// Opens the print dialog.
+    pub fn open_print_dialog(&mut self) {
+        self.editor.commit_pending();
+        self.print
+            .show_dialog(self.printers.session_open(), self.editor.data.rows.len());
+        self.printers.refresh();
+    }
+
+    /// Returns whether a modal dialog has the keyboard.
+    fn modal_open(&self) -> bool {
+        self.files.modal_open()
+            || self.editor.inspector.rename.is_some()
+            || self.print.open
+            || self.settings.open
+            || self.printers.add.is_some()
+            || self.printers.confirm.is_some()
+    }
+
+    fn perform(&mut self, action: PanelAction) {
+        match action {
+            PanelAction::AdaptTemplate(tape) => {
+                let t = self.editor.template();
+                let cmd = products::spec_command(
+                    t,
+                    self.editor.profile().as_ref(),
+                    tape,
+                    self.editor.inspector.scale_on_width_change,
+                );
+                self.editor.apply(vec![cmd]);
+            }
+            PanelAction::OpenPrintDialog => self.open_print_dialog(),
         }
     }
 
@@ -80,6 +138,8 @@ impl StripsmithApp {
             theme: self.theme.into(),
             zoom: self.editor.view.mode(),
             recent: self.files.recent.clone(),
+            printer: self.printers.selected.clone(),
+            mcp: self.mcp_prefs.clone(),
         }
     }
 
@@ -96,20 +156,24 @@ impl StripsmithApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.files.modal_open() || self.editor.inspector.rename.is_some() {
+        if self.modal_open() {
             return;
         }
         let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         // Shift variants first: plain shortcuts also match with Shift held.
-        let (save_as, save, open, new) = ctx.input_mut(|i| {
+        let (save_as, save, open, new, print) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&sc(cmd_shift, Key::S)),
                 i.consume_shortcut(&sc(Modifiers::COMMAND, Key::S)),
                 i.consume_shortcut(&sc(Modifiers::COMMAND, Key::O)),
                 i.consume_shortcut(&sc(Modifiers::COMMAND, Key::N)),
+                i.consume_shortcut(&sc(Modifiers::COMMAND, Key::P)),
             )
         });
+        if print && self.printers.enabled {
+            self.open_print_dialog();
+        }
         if save_as {
             files::save_as(&mut self.editor);
         } else if save {
@@ -201,6 +265,18 @@ impl StripsmithApp {
 impl eframe::App for StripsmithApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Picks up changes of other workspace clients (MCP).
+        self.editor.refresh();
+        self.printers.update(&ctx, &mut self.editor.errors);
+        if self.print.poll(&mut self.editor.errors) {
+            self.printers.refresh();
+        }
+        self.mcp.apply(
+            &ctx,
+            &self.editor.workspace,
+            &self.mcp_prefs,
+            self.printers.selected.clone(),
+        );
         self.handle_close(&ctx);
         self.shortcuts(&ctx);
         let p = theme::current(ui);
@@ -211,13 +287,38 @@ impl eframe::App for StripsmithApp {
             .resizable(false)
             .frame(bar.inner_margin(Margin::symmetric(10, 0)))
             .show(ui, |ui| {
-                toolbar::top(ui, &mut self.editor, &mut self.files, &mut self.theme);
+                let out = toolbar::top(
+                    ui,
+                    &mut self.editor,
+                    &mut self.files,
+                    &mut self.theme,
+                    &mut self.printers,
+                );
+                if out.print {
+                    self.open_print_dialog();
+                }
+                if out.settings {
+                    self.settings.open = true;
+                }
+                if let Some(action) = out.action {
+                    self.perform(action);
+                }
             });
+        let mcp_status = self.mcp.status();
         Panel::bottom("status")
             .exact_size(theme::STATUS_HEIGHT)
             .resizable(false)
             .frame(bar.inner_margin(Margin::symmetric(12, 0)))
-            .show(ui, |ui| toolbar::status(ui, &self.editor));
+            .show(ui, |ui| {
+                toolbar::status(
+                    ui,
+                    &self.editor,
+                    &mut self.printers,
+                    &mut self.settings,
+                    &self.mcp_prefs,
+                    &mcp_status,
+                )
+            });
         Panel::left("tools")
             .exact_size(theme::ICON_BUTTON + 18.0)
             .resizable(false)
@@ -236,6 +337,9 @@ impl eframe::App for StripsmithApp {
 
         files::show_dialogs(&ctx, &mut self.editor, &mut self.files);
         fields::show_rename_prompt(&ctx, &mut self.editor);
+        printer_dialogs::show(&ctx, &mut self.printers, &mut self.editor.products);
+        print_dialog::show(&ctx, &mut self.editor, &mut self.printers, &mut self.print);
+        settings::show(&ctx, &mut self.settings, &mut self.mcp_prefs, &mcp_status);
         self.track_recent();
         self.editor.zoom_mode = self.editor.view.mode();
         self.update_title(&ctx);

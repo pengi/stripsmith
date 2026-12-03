@@ -4,6 +4,7 @@
 mod common;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
 use eframe::egui::accesskit::Role;
@@ -31,7 +32,12 @@ fn text_font(h: &Harness<'_, StripsmithApp>) -> FontRef {
 
 /// Returns a fresh directory below the system temp directory.
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("stripsmith-gui-{name}-{}", std::process::id()));
+    // Tests run in parallel and several share a name; the counter keeps one
+    // test from removing another's files.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("stripsmith-gui-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -261,12 +267,30 @@ fn data_panel_edits_and_saves_csv() {
     h.get_by_label_contains("Save data").click();
     h.run();
     let text = std::fs::read_to_string(&out).unwrap();
-    // Empty cells take the field default, so the CLI prints what the
-    // canvas shows.
+    // Empty cells stay empty; reading the file applies the field default
+    // like the canvas does.
     assert_eq!(
         text,
-        "name,dept\nGrace Hopper,Navy\nAlan Turing,Bletchley\nAda Lovelace,\n"
+        "name,dept\nGrace Hopper,Navy\nAlan Turing,Bletchley\n,\n"
     );
+    let rows = stripsmith_app::read_rows(&out).unwrap();
+    assert!(!rows[2].contains_key("name"));
+}
+
+#[test]
+fn field_rename_renames_data_column() {
+    let mut h = three_rows();
+    let rename = |from: &str, to: &str| Command::UpdateField {
+        name: from.into(),
+        properties: serde_json::from_value(json!({"name": to})).unwrap(),
+    };
+    let editor = &mut h.state_mut().editor;
+    assert!(editor.apply(vec![rename("dept", "team")]));
+    assert_eq!(editor.data.rows[0]["team"], "Navy");
+    assert!(!editor.data.rows[0].contains_key("dept"));
+    editor.undo();
+    assert_eq!(editor.data.rows[1]["dept"], "Bletchley");
+    assert!(!editor.data.rows[1].contains_key("team"));
 }
 
 #[test]
@@ -293,8 +317,12 @@ fn live_drag_renders_embedded_fonts_without_changing_document() {
     stripsmith_gui::fonts::embed(editor);
     let outcome = h.state().editor.fonts.last_embed.clone().unwrap();
     assert_eq!(outcome.embedded, ["DejaVuSans-Bold.ttf"]);
-    // Force a fresh preview so the render time allows live drags.
     h.run();
+    // The live gate compares the measured preview render time with
+    // LIVE_LIMIT_MS; debug builds under parallel test load land on either
+    // side of it, so pin the measurement. The frame above renders the
+    // current revision first, so no later refresh overwrites the pin.
+    h.state_mut().editor.preview.render_ms = Some(0.0);
     let revision = h.state().editor.info().revision;
     let start = center_of(&h, "text-1");
     h.event(egui::Event::ModifiersChanged(Modifiers::ALT));

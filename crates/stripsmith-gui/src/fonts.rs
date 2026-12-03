@@ -15,10 +15,12 @@ use eframe::egui::{
     Sense, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, vec2,
 };
 use egui_phosphor::regular as icon;
-use stripsmith_app::{DocId, EmbedOutcome, Workspace};
+use stripsmith_app::{DocId, EmbedOutcome};
+use stripsmith_mcp::SharedWorkspace;
 use stripsmith_model::{ElementKind, FontRef, Template};
 use stripsmith_render::{Embedding, FaceInfo, FontFamilyInfo, FontSource};
 
+use crate::state::lock_ws;
 use crate::theme;
 
 /// Generic families with their display names, listed above the installed
@@ -72,12 +74,13 @@ pub struct FontsState {
 impl FontsState {
     /// Returns the installed, workspace and embedded families available to
     /// `doc`, sorted by name.
-    pub fn families(&mut self, workspace: &mut Workspace, doc: &DocId) -> &[FontFamilyInfo] {
+    pub fn families(&mut self, workspace: &SharedWorkspace, doc: &DocId) -> &[FontFamilyInfo] {
         let stale = self.catalogue.as_ref().is_none_or(|(d, _)| d != doc);
         if stale {
             // A failed listing leaves the selector with the generic families.
-            let families = workspace.fonts(None, Some(doc)).unwrap_or_default();
-            self.embedded_files = workspace
+            let mut ws = lock_ws(workspace);
+            let families = ws.fonts(None, Some(doc)).unwrap_or_default();
+            self.embedded_files = ws
                 .document(doc)
                 .map(|d| d.resources.fonts.keys().cloned().collect())
                 .unwrap_or_default();
@@ -122,7 +125,7 @@ impl FontsState {
     fn sample(
         &mut self,
         ctx: &egui::Context,
-        workspace: &mut Workspace,
+        workspace: &SharedWorkspace,
         doc: &DocId,
         family: &str,
     ) -> Option<&Sample> {
@@ -142,7 +145,7 @@ impl FontsState {
                 family: family.to_owned(),
                 ..FontRef::default()
             };
-            let sample = workspace
+            let sample = lock_ws(workspace)
                 .font_sample(Some(doc), &font, family, SAMPLE_PT * ppp)
                 .ok()
                 .flatten()
@@ -233,7 +236,7 @@ impl Row<'_> {
 pub(crate) fn family_selector(
     ui: &mut Ui,
     fonts: &mut FontsState,
-    workspace: &mut Workspace,
+    workspace: &SharedWorkspace,
     doc: &DocId,
     current: &FontRef,
     label: Id,
@@ -305,7 +308,7 @@ pub(crate) fn family_selector(
 fn selector_popup(
     ui: &mut Ui,
     fonts: &mut FontsState,
-    workspace: &mut Workspace,
+    workspace: &SharedWorkspace,
     doc: &DocId,
     current: &FontRef,
     opened: bool,
@@ -370,7 +373,7 @@ fn selector_popup(
 fn family_row(
     ui: &mut Ui,
     fonts: &mut FontsState,
-    workspace: &mut Workspace,
+    workspace: &SharedWorkspace,
     doc: &DocId,
     row: &Row<'_>,
     selected: bool,
@@ -613,7 +616,9 @@ pub(crate) fn template_section(
 /// Embeds the document's fonts, keeps the result for the template
 /// settings and lists fonts again, since embedded faces changed.
 pub fn embed(editor: &mut crate::state::Editor) {
-    match editor.workspace.embed_fonts(&editor.doc) {
+    let result = editor.ws().embed_fonts(&editor.doc);
+    editor.refresh();
+    match result {
         Ok(out) => {
             editor.fonts.invalidate();
             editor.fonts.last_embed = Some(out);

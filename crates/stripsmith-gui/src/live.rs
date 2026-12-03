@@ -71,9 +71,7 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, frames: &[(String, Frame
     let layout = editor
         .profile()
         .and_then(|profile| LabelLayout::new(&template, &profile));
-    let label = editor
-        .workspace
-        .render_template(&editor.doc, &template, &data);
+    let label = editor.ws().render_template(&editor.doc, &template, &data);
     let (Ok(label), Some(layout)) = (label, layout) else {
         editor.live.off = true;
         return editor.live.is_showing();

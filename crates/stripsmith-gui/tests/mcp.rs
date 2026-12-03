@@ -1,0 +1,126 @@
+//! MCP endpoint of the GUI: an AI client over streamable HTTP edits the
+//! document open in the editor.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use eframe::egui::ThemePreference;
+use egui_kittest::Harness;
+use rmcp::RoleClient;
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, ContentBlock};
+use rmcp::service::RunningService;
+use rmcp::transport::StreamableHttpClientTransport;
+use serde_json::{Value, json};
+use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::mcp_host::HostStatus;
+use stripsmith_gui::prefs::McpPrefs;
+
+/// Starts the endpoint on an ephemeral port and returns its URL.
+fn start(h: &mut Harness<'_, StripsmithApp>, allow_print: bool) -> String {
+    h.state_mut().mcp_prefs = McpPrefs {
+        enabled: true,
+        port: 0,
+        allow_print,
+    };
+    h.step();
+    wait_for(h, "endpoint", |a| {
+        matches!(
+            a.mcp.status(),
+            HostStatus::Running(_) | HostStatus::Failed(_)
+        )
+    });
+    match h.state().mcp.status() {
+        HostStatus::Running(url) => url,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn connect(url: &str) -> RunningService<RoleClient, ()> {
+    ().serve(StreamableHttpClientTransport::from_uri(url.to_owned()))
+        .await
+        .unwrap()
+}
+
+async fn call(client: &RunningService<RoleClient, ()>, name: &str, args: Value) -> Value {
+    let r = client
+        .call_tool(
+            CallToolRequestParams::new(name.to_owned())
+                .with_arguments(args.as_object().cloned().unwrap_or_default()),
+        )
+        .await
+        .unwrap();
+    let text = r
+        .content
+        .iter()
+        .find_map(ContentBlock::as_text)
+        .map(|t| t.text.clone())
+        .unwrap_or_default();
+    assert_ne!(r.is_error, Some(true), "{name}: {text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn tool_names(client: &RunningService<RoleClient, ()>) -> Vec<String> {
+    client
+        .peer()
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect()
+}
+
+#[test]
+fn ai_edits_arrive_in_the_editor() {
+    let mut h = harness_with(None, ThemePreference::Light);
+    let url = start(&mut h, false);
+    assert!(
+        url.starts_with("http://127.0.0.1:") && url.ends_with("/mcp"),
+        "{url}"
+    );
+    let doc = h.state().editor.doc.to_string();
+    let revision = h.state().editor.info().revision;
+    let undo = undo_len(&h);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = rt.block_on(connect(&url));
+    let names = rt.block_on(tool_names(&client));
+    assert!(names.iter().any(|n| n == "apply_commands"));
+    assert!(!names.iter().any(|n| n == "print_labels"), "{names:?}");
+
+    let docs = rt.block_on(call(&client, "list_documents", json!({})));
+    assert_eq!(docs[0]["id"], doc);
+    assert_eq!(docs[0]["pinned"], true);
+
+    let commands = json!([{"op": "add_element", "kind": {"type": "rect"},
+                           "frame": {"x": 1, "y": 1, "w": 5, "h": 5}}]);
+    rt.block_on(call(
+        &client,
+        "apply_commands",
+        json!({"doc": doc, "commands": commands}),
+    ));
+    wait_for(&mut h, "AI edit in the editor", |a| {
+        a.editor.info().revision != revision
+    });
+    assert_eq!(h.state().editor.template().elements.len(), 1);
+    assert_eq!(undo_len(&h), undo + 1, "one undo step");
+    // The user undoes the AI's edit in the editor.
+    h.state_mut().editor.undo();
+    assert!(h.state().editor.template().elements.is_empty());
+    rt.block_on(async { client.cancel().await.unwrap() });
+
+    // Print tools appear only when allowed; the endpoint restarts.
+    let url = start(&mut h, true);
+    let client = rt.block_on(connect(&url));
+    let names = rt.block_on(tool_names(&client));
+    assert!(names.iter().any(|n| n == "print_labels"), "{names:?}");
+    rt.block_on(async { client.cancel().await.unwrap() });
+
+    h.state_mut().mcp_prefs.enabled = false;
+    h.step();
+    assert_eq!(h.state().mcp.status(), HostStatus::Off);
+    std::thread::sleep(Duration::from_millis(50));
+}

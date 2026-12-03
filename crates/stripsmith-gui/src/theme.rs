@@ -42,6 +42,10 @@ pub struct Palette {
     pub error_fill: Color32,
     pub error_text: Color32,
     pub warn: Color32,
+    /// Positive state: tape matches, printer ready, endpoint running.
+    pub ok: Color32,
+    /// Background of warning notes.
+    pub warn_fill: Color32,
     /// Thin outlines of unselected element frames on the canvas.
     pub frame_outline: Color32,
     /// Printable-area and margin guides on the canvas.
@@ -69,6 +73,8 @@ pub fn palette(theme: Theme) -> Palette {
             error_fill: Color32::from_rgb(253, 236, 236),
             error_text: Color32::from_rgb(176, 32, 32),
             warn: Color32::from_rgb(180, 110, 0),
+            ok: Color32::from_rgb(22, 140, 70),
+            warn_fill: Color32::from_rgb(254, 245, 225),
             frame_outline: Color32::from_rgba_unmultiplied(70, 90, 130, 110),
             guide: Color32::from_rgba_unmultiplied(37, 99, 235, 120),
             snap: Color32::from_rgb(219, 39, 119),
@@ -88,6 +94,8 @@ pub fn palette(theme: Theme) -> Palette {
             error_fill: Color32::from_rgb(64, 28, 30),
             error_text: Color32::from_rgb(255, 150, 150),
             warn: Color32::from_rgb(240, 180, 70),
+            ok: Color32::from_rgb(90, 210, 130),
+            warn_fill: Color32::from_rgb(58, 44, 20),
             frame_outline: Color32::from_rgba_unmultiplied(170, 185, 215, 110),
             guide: Color32::from_rgba_unmultiplied(96, 145, 255, 140),
             snap: Color32::from_rgb(244, 114, 182),

@@ -103,4 +103,17 @@ fn print_open_document_to_file_printer() {
     assert_eq!(done.session.jobs, 2);
 
     assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 3);
+
+    // A snapshot prints without the workspace: chained job plus finish.
+    let snapshot = ws.print_snapshot(&id, vec![(2, rows[1].clone())]).unwrap();
+    assert_eq!(snapshot.rows[0].0, 2);
+    let auto = PrintOptions {
+        auto: true,
+        ..PrintOptions::default()
+    };
+    let out = snapshot.print(printer, &auto).unwrap();
+    let job = out.job.expect("printed");
+    assert!(job.finished);
+    assert_eq!(job.labels, 1);
+    assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 5);
 }

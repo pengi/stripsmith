@@ -63,8 +63,15 @@ fn palette_creates_each_kind() {
             | (ElementKind::Rect(_), Tool::Rect) => {}
             (ElementKind::Image(i), Tool::Image) => {
                 assert_eq!(i.asset, "assets/sample_12mm.png");
-                let doc = h.state().editor.workspace.document(&h.state().editor.doc);
-                assert!(doc.unwrap().resources.assets.contains_key(&i.asset));
+                let editor = &h.state().editor;
+                let ws = editor.ws();
+                assert!(
+                    ws.document(&editor.doc)
+                        .unwrap()
+                        .resources
+                        .assets
+                        .contains_key(&i.asset)
+                );
             }
             (ElementKind::Line(l), Tool::Line) => {
                 // 14.4 mm along, 5.9 mm across: shallow enough for a

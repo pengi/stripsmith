@@ -8,8 +8,8 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 use stripsmith_model::{
-    Color, MediaKind, Severity, TapeFamily, TapeProduct, TapeSpec, Template, has_errors, validate,
-    widths_match,
+    Color, DeviceProfile, MediaKind, Severity, TapeFamily, TapeProduct, TapeSpec, Template,
+    has_errors, validate, widths_match,
 };
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{
@@ -504,6 +504,137 @@ pub fn finish(printer: Option<&str>, defer: bool) -> Result<FinishOutcome> {
     })
 }
 
+// ---- loaded tape -------------------------------------------------------
+
+/// Where the tape of a [`LoadedTape`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapeSource {
+    /// Read from the printer's status block.
+    Detected,
+    /// Confirmed by the user for the detected (or the template's) width.
+    Confirmed,
+    /// Neither detected nor confirmed: the template's tape at the detected
+    /// width, so only the width is checked.
+    Assumed,
+}
+
+/// Tape a print job is checked against.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LoadedTape {
+    pub spec: TapeSpec,
+    pub source: TapeSource,
+    /// Media sent to the printer for its own check; for a tube template
+    /// also its geometry.
+    pub media: Option<MediaKind>,
+}
+
+/// Resolves the tape printing checks `template` against, from a probe
+/// answer (`None`: no status channel) and the printer's state file. The
+/// status block is the first source; the confirmed tape counts only
+/// without one. Refuses with `[tape mismatch]` when the template enforces
+/// media or colours, the printer reports only a width and no tape of that
+/// width is confirmed.
+pub fn loaded_tape(
+    template: &Template,
+    status: Option<&ProbeResult>,
+    state: &PrinterStateFile,
+    warnings: &mut Vec<Warning>,
+) -> Result<LoadedTape> {
+    let detected = detected_width(status, warnings);
+    let detected_tape = status.and_then(|s| s.loaded_tape.clone());
+    let width = detected.unwrap_or(template.tape.width_mm);
+    let confirmed = confirmed_for(state, width);
+    let (spec, source, media) = match &detected_tape {
+        Some(t) => {
+            warnings.extend(conflict_warning(t, state));
+            (t.clone(), TapeSource::Detected, Some(t.media.clone()))
+        }
+        None => match confirmed {
+            Some(t) => (
+                TapeSpec {
+                    width_mm: width,
+                    ..confirmed_spec(t)
+                },
+                TapeSource::Confirmed,
+                Some(t.media.clone()),
+            ),
+            None => (
+                TapeSpec {
+                    width_mm: width,
+                    ..template.tape.clone()
+                },
+                TapeSource::Assumed,
+                None,
+            ),
+        },
+    };
+    // A tube template needs its media in the job for the tube geometry,
+    // even when nothing detected or confirmed it.
+    let media = media.or_else(|| {
+        (template.tape.media.family() != TapeFamily::Tape).then(|| template.tape.media.clone())
+    });
+    let req = &template.requirements;
+    let enforces = req.enforce_media || req.enforce_tape_color || req.enforce_text_color;
+    let width_ok = widths_match(width, template.tape.width_mm);
+    if detected_tape.is_none() && detected.is_some() && confirmed.is_none() && enforces && width_ok
+    {
+        return Err(AppError::Tape(format!(
+            "Unconfirmed tape colours for {} mm tape: run `stripsmith tape set`",
+            Mm(width)
+        )));
+    }
+    Ok(LoadedTape {
+        spec,
+        source,
+        media,
+    })
+}
+
+/// Tape check of a template against a printer, without contacting it.
+#[derive(Debug)]
+pub struct TapeCheck {
+    /// Loaded tape, or the refusal of [`loaded_tape`].
+    pub loaded: Result<LoadedTape>,
+    /// Model validation against the loaded tape; error severity refuses
+    /// the job.
+    pub issues: Vec<Issue>,
+    pub warnings: Vec<Warning>,
+}
+
+impl TapeCheck {
+    /// Returns whether printing would refuse the job: a tape refusal or an
+    /// issue with error severity.
+    pub fn refused(&self) -> bool {
+        self.loaded.is_err() || crate::issue::has_errors(&self.issues)
+    }
+}
+
+/// Checks `template` as [`print`] does before sending, for the printer's
+/// device `profile`, from an earlier probe answer and state file (see
+/// [`StatusReport`]). Rendering issues of data rows are not part of it.
+pub fn tape_check(
+    template: &Template,
+    profile: &DeviceProfile,
+    status: Option<&ProbeResult>,
+    state: &PrinterStateFile,
+) -> TapeCheck {
+    let mut warnings = Vec::new();
+    let loaded = loaded_tape(template, status, state, &mut warnings);
+    let issues = match &loaded {
+        Ok(l) => validate(template, profile, Some(&l.spec))
+            .into_iter()
+            .map(Issue::from_validation)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    TapeCheck {
+        loaded,
+        issues,
+        warnings,
+    }
+}
+
 // ---- print / auto ------------------------------------------------------
 
 /// Template, resources and data rows of a print job.
@@ -604,47 +735,13 @@ fn prepare(
 
     let mut warnings = Vec::new();
     let status = probe_ready(printer, &mut warnings)?;
-    let detected = detected_width(status.as_ref(), &mut warnings);
-    let detected_tape = status.as_ref().and_then(|s| s.loaded_tape.clone());
-    let width = detected.unwrap_or(template.tape.width_mm);
-    let confirmed = confirmed_for(state, width);
-    // The status block is the first source of the loaded tape; the tape
-    // the user confirmed counts only without one.
-    let (loaded, media) = match &detected_tape {
-        Some(t) => {
-            warnings.extend(conflict_warning(t, state));
-            (t.clone(), Some(t.media.clone()))
-        }
-        None => {
-            let loaded = match confirmed {
-                Some(t) => TapeSpec {
-                    width_mm: width,
-                    ..confirmed_spec(t)
-                },
-                None => TapeSpec {
-                    width_mm: width,
-                    ..template.tape.clone()
-                },
-            };
-            (loaded, confirmed.map(|t| t.media.clone()))
-        }
-    };
+    let resolved = loaded_tape(&template, status.as_ref(), state, &mut warnings);
     push_warnings(notes, warnings);
-    // A tube template needs its media in the job for the tube geometry,
-    // even when nothing detected or confirmed it.
-    let media = media.or_else(|| {
-        (template.tape.media.family() != TapeFamily::Tape).then(|| template.tape.media.clone())
-    });
-    let req = &template.requirements;
-    let enforces = req.enforce_media || req.enforce_tape_color || req.enforce_text_color;
-    let width_ok = widths_match(width, template.tape.width_mm);
-    if detected_tape.is_none() && detected.is_some() && confirmed.is_none() && enforces && width_ok
-    {
-        return Err(AppError::Tape(format!(
-            "Unconfirmed tape colours for {} mm tape: run `stripsmith tape set`",
-            Mm(width)
-        )));
-    }
+    let LoadedTape {
+        spec: loaded,
+        media,
+        ..
+    } = resolved?;
 
     let mut ok = true;
     for path in &input.missing_assets {

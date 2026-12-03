@@ -172,6 +172,18 @@ impl DataState {
         self.thumbs.clear();
     }
 
+    /// Moves the values of column `old` to `new` after a field rename.
+    pub fn rename_column(&mut self, old: &str, new: &str) {
+        for row in &mut self.rows {
+            if !row.contains_key(new)
+                && let Some(v) = row.remove(old)
+            {
+                row.insert(new.to_owned(), v);
+            }
+        }
+        self.thumbs.clear();
+    }
+
     /// Resets to one empty row for a newly opened document.
     pub fn reset(&mut self) {
         self.set_rows(Vec::new());
@@ -195,7 +207,8 @@ pub fn pick_dialog(dialog: DataDialog) -> Option<PathBuf> {
 }
 
 /// Loads rows from a CSV or JSON file like the CLI's `--data`: header or
-/// keys are field names. Empty values are dropped, so defaults apply.
+/// keys are field names; empty values are absent, so defaults apply
+/// (`read_rows`).
 pub fn load(editor: &mut Editor, path: &Path) {
     match read_rows(path) {
         Ok(rows) => {
@@ -229,27 +242,16 @@ pub fn load(editor: &mut Editor, path: &Path) {
 }
 
 /// Saves the rows as CSV with one column per template field. Empty cells
-/// are written with the field's default, so the CLI prints what the
-/// canvas shows.
+/// stay empty; reading the file back (GUI or CLI) applies the field
+/// defaults to them.
 pub fn save(editor: &mut Editor, path: &Path) {
-    let t = editor.template();
-    let columns: Vec<String> = t.fields.iter().map(|f| f.name.clone()).collect();
-    let rows: Vec<Row> = editor
-        .data
-        .rows
+    let columns: Vec<String> = editor
+        .template()
+        .fields
         .iter()
-        .map(|row| {
-            let mut out = bound_data(row);
-            for f in &t.fields {
-                if !out.contains_key(&f.name)
-                    && let Some(d) = &f.default
-                {
-                    out.insert(f.name.clone(), Value::String(d.clone()));
-                }
-            }
-            out
-        })
+        .map(|f| f.name.clone())
         .collect();
+    let rows: Vec<Row> = editor.data.rows.iter().map(bound_data).collect();
     if let Err(e) = write_csv(path, &columns, &rows) {
         editor.report(e);
     }
@@ -558,7 +560,8 @@ fn ensure_thumb(ctx: &egui::Context, editor: &mut Editor, i: usize, key: (DocId,
     }
     editor.data.budget.1 -= 1;
     let data = bound_data(&editor.data.rows[i]);
-    let thumb = match editor.workspace.render_labels(&editor.doc, &[data]) {
+    let rendered = editor.ws().render_labels(&editor.doc, &[data]);
+    let thumb = match rendered {
         Ok(mut labels) if !labels.is_empty() => {
             let label = labels.remove(0);
             let img = label.preview(&PreviewOptions {

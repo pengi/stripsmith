@@ -5,9 +5,23 @@ use egui_phosphor::regular as icon;
 
 use crate::actions::{self, EditAction};
 use crate::files::{self, Action, FileState};
+use crate::mcp_host::HostStatus;
+use crate::prefs::McpPrefs;
+use crate::printer_panel::{self, PanelAction, PrinterPanel};
+use crate::settings::{self, SettingsState};
 use crate::state::Editor;
 use crate::theme::{self, IconButton};
 use crate::tools::Tool;
+
+/// Requests of the toolbar to the app.
+#[derive(Debug, Default)]
+pub struct TopOutput {
+    /// Open the print dialog.
+    pub print: bool,
+    /// Open the settings dialog.
+    pub settings: bool,
+    pub action: Option<PanelAction>,
+}
 
 /// Shows the top toolbar.
 pub fn top(
@@ -15,7 +29,9 @@ pub fn top(
     editor: &mut Editor,
     files_state: &mut FileState,
     theme_pref: &mut ThemePreference,
-) {
+    printers: &mut PrinterPanel,
+) -> TopOutput {
+    let mut out = TopOutput::default();
     let info = editor.info();
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -118,14 +134,27 @@ pub fn top(
                 *theme_pref = theme::next_preference(*theme_pref);
                 ui.ctx().set_theme(*theme_pref);
             }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("stripsmith")
-                    .color(p.text_weak)
-                    .family(theme::semibold()),
-            );
+            if ui.add(IconButton::new(icon::GEAR, "Settings")).clicked() {
+                out.settings = true;
+            }
+            theme::toolbar_separator(ui);
+            ui.add_space(4.0);
+            out.action = printer_panel::pill(ui, editor, printers);
+            ui.add_space(4.0);
+            let tip = if printers.enabled {
+                "Print… (Ctrl+P)"
+            } else {
+                "Printing is off in this window"
+            };
+            if ui
+                .add_enabled(printers.enabled, IconButton::new(icon::PRINTER, tip))
+                .clicked()
+            {
+                out.print = true;
+            }
         });
     });
+    out
 }
 
 /// Shows the caret button next to "Open" with the recent files menu.
@@ -219,7 +248,14 @@ pub fn palette(ui: &mut Ui, editor: &mut Editor) {
 }
 
 /// Shows the status bar.
-pub fn status(ui: &mut Ui, editor: &Editor) {
+pub fn status(
+    ui: &mut Ui,
+    editor: &Editor,
+    printers: &mut PrinterPanel,
+    settings_state: &mut SettingsState,
+    mcp: &McpPrefs,
+    mcp_status: &HostStatus,
+) {
     let p = theme::current(ui);
     let template = editor.template();
     let weak = |s: String| RichText::new(s).color(p.text_weak).size(12.0);
@@ -250,10 +286,58 @@ pub fn status(ui: &mut Ui, editor: &Editor) {
             .size(12.0),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            settings::indicator(ui, settings_state, mcp, mcp_status);
             let n = editor.selection.len();
             if n > 0 {
                 ui.label(weak(format!("{n} selected")));
             }
+            session_status(ui, printers);
         });
     });
+}
+
+/// Shows the session of the selected printer with "Finish" and "Finish
+/// later" (right to left).
+fn session_status(ui: &mut Ui, printers: &mut PrinterPanel) {
+    let Some(state) = printers.state_file() else {
+        return;
+    };
+    let info = printer_panel::SessionInfo {
+        session: state.session.clone(),
+        chain_open: state.chain_open,
+    };
+    let Some(text) = printer_panel::session_text(&info) else {
+        return;
+    };
+    let p = theme::current(ui);
+    let ctx = ui.ctx().clone();
+    if info.session.is_some() {
+        let busy = printers.task.is_some();
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let small = |t: &str| egui::Button::new(RichText::new(t).size(12.0)).small();
+        if ui
+            .add_enabled(!busy, small("Finish later"))
+            .on_hover_text(
+                "End the session, keep the last label in the printer: the next print cuts it",
+            )
+            .clicked()
+        {
+            printers.finish(&ctx, true);
+        }
+        if ui
+            .add_enabled(!busy, small("Finish"))
+            .on_hover_text("Feed and cut the last label, end the session")
+            .clicked()
+        {
+            printers.finish(&ctx, false);
+        }
+        if busy {
+            ui.spinner();
+        }
+    }
+    ui.label(
+        RichText::new(format!("{}  {text}", icon::SCROLL))
+            .size(12.0)
+            .color(p.accent),
+    );
 }

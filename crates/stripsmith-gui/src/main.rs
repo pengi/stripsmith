@@ -30,6 +30,7 @@ fn main() -> ExitCode {
     }
     match run(AppOptions {
         path,
+        printers: true,
         ..AppOptions::default()
     }) {
         Ok(()) => ExitCode::SUCCESS,

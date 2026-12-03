@@ -82,7 +82,17 @@ pub fn tape_command(
     product: &TapeProduct,
     scale: bool,
 ) -> Command {
-    let tape = product.spec();
+    spec_command(t, profile, product.spec(), scale)
+}
+
+/// Returns the command that makes `tape` the target tape: with `scale` and
+/// a different printable height, the layout scales with it.
+pub fn spec_command(
+    t: &Template,
+    profile: Option<&DeviceProfile>,
+    tape: TapeSpec,
+    scale: bool,
+) -> Command {
     let heights = profile.map(|p| {
         (
             p.printable_height_for(&t.tape),

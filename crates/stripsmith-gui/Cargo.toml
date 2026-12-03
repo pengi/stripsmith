@@ -14,6 +14,8 @@ path = "src/lib.rs"
 
 [dependencies]
 stripsmith-app = { path = "../stripsmith-app" }
+stripsmith-mcp = { path = "../stripsmith-mcp" }
+stripsmith-printer = { path = "../stripsmith-printer" }
 stripsmith-model = { path = "../stripsmith-model" }
 stripsmith-render = { path = "../stripsmith-render" }
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "glow", "wgpu", "links", "persistence", "wayland", "x11"] }
@@ -22,9 +24,12 @@ rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 ttf-parser = "0.25.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
+rmcp = { version = "3.12.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

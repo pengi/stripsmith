@@ -75,7 +75,7 @@ pub fn now_utc() -> String {
 }
 
 /// Active print session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub started_at: String,
     #[serde(default)]

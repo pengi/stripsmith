@@ -9,8 +9,13 @@
 //! [`mapping`] (mm ↔ screen), [`inspector`] and [`properties`] (property
 //! forms), [`fonts`] (font selector), [`products`] (tape product picker),
 //! [`fields`] (fields editor), [`data_panel`] (data rows, batch preview),
-//! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences) and
-//! [`ui_font`] (UI font preparation).
+//! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences),
+//! [`ui_font`] (UI font preparation), [`printer_panel`] (printer
+//! selection, status pill, session), [`printer_dialogs`] (add printer,
+//! confirm tape), [`status_worker`] (background status polling),
+//! [`print_dialog`] (print dialog and job), [`task`] (background
+//! operations), [`mcp_host`] (MCP endpoint) and [`settings`] (settings
+//! dialog, MCP indicator).
 
 pub mod actions;
 pub mod app;
@@ -24,11 +29,18 @@ pub mod inspector;
 pub mod interact;
 pub mod live;
 pub mod mapping;
+pub mod mcp_host;
 pub mod prefs;
+pub mod print_dialog;
+pub mod printer_dialogs;
+pub mod printer_panel;
 pub mod products;
 pub mod properties;
+pub mod settings;
 pub mod snap;
 pub mod state;
+pub mod status_worker;
+pub mod task;
 pub mod theme;
 pub mod toolbar;
 pub mod tools;

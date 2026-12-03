@@ -1,10 +1,18 @@
-//! Editor state: the workspace with the open document, selection, view and
-//! error messages. Every template change goes through [`Editor::apply`],
-//! so it lands in the document's undo history.
+//! Editor state: the shared workspace with the open document, selection,
+//! view and error messages. Every template change goes through
+//! [`Editor::apply`], so it lands in the document's undo history.
+//!
+//! The workspace is shared with the MCP endpoint (`Arc<Mutex<_>>`). The
+//! editor locks it per operation and never across a frame; it keeps a copy
+//! of the document's template and summary, refreshed by
+//! [`Editor::refresh`] after its own changes and at the start of each
+//! frame, which picks up changes made by other clients.
 
 use std::path::PathBuf;
+use std::sync::{MutexGuard, PoisonError};
 
 use stripsmith_app::{DocId, DocumentInfo, Workspace};
+use stripsmith_mcp::SharedWorkspace;
 use stripsmith_model::{Command, DeviceProfile, Template};
 
 use crate::canvas::{CanvasState, PreviewCache};
@@ -91,14 +99,67 @@ impl View {
     }
 }
 
+/// Locks the shared workspace. A panic while it was held poisons the
+/// mutex; the workspace stays consistent because commands apply
+/// atomically, so the poison is ignored.
+pub fn lock_ws(ws: &SharedWorkspace) -> MutexGuard<'_, Workspace> {
+    ws.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Copy of the open document's state, valid between refreshes.
+struct DocCache {
+    info: DocumentInfo,
+    template: Template,
+    profile: Option<DeviceProfile>,
+}
+
+impl DocCache {
+    fn read(ws: &Workspace, doc: &DocId) -> Self {
+        let info = ws
+            .list()
+            .into_iter()
+            .find(|d| d.id == *doc)
+            .expect("editor document stays open");
+        Self {
+            info,
+            template: ws
+                .template(doc)
+                .expect("editor document stays open")
+                .clone(),
+            profile: ws.profile(doc).ok(),
+        }
+    }
+}
+
+/// Returns the fields renamed between two versions of a template: same
+/// position, a name that left and a name that is new. Renames from the
+/// inspector, undo, redo and other clients all show this way.
+pub fn field_renames(before: &Template, after: &Template) -> Vec<(String, String)> {
+    if before.fields.len() != after.fields.len() {
+        return Vec::new();
+    }
+    let has = |t: &Template, n: &str| t.fields.iter().any(|f| f.name == n);
+    before
+        .fields
+        .iter()
+        .zip(&after.fields)
+        .filter(|(a, b)| a.name != b.name && !has(after, &a.name) && !has(before, &b.name))
+        .map(|(a, b)| (a.name.clone(), b.name.clone()))
+        .collect()
+}
+
 /// Asks for an image file; tests replace the native dialog.
 pub type ImagePicker = Box<dyn FnMut() -> Option<PathBuf>>;
 
 /// State of the editor window apart from dialogs.
 pub struct Editor {
-    pub workspace: Workspace,
-    /// The open document; the editor always has exactly one.
+    /// Workspace shared with the MCP endpoint; lock it with [`lock_ws`]
+    /// for single operations only.
+    pub workspace: SharedWorkspace,
+    /// The open document; the editor always has exactly one, pinned in the
+    /// workspace so other clients cannot close it.
     pub doc: DocId,
+    cache: DocCache,
     /// Selected element ids in selection order.
     pub selection: Vec<String>,
     pub view: View,
@@ -124,10 +185,17 @@ pub struct Editor {
 
 impl Editor {
     /// Returns an editor on `workspace` showing `doc`.
-    pub fn new(workspace: Workspace, doc: DocId) -> Self {
+    pub fn new(workspace: SharedWorkspace, doc: DocId) -> Self {
+        let cache = {
+            let mut ws = lock_ws(&workspace);
+            ws.set_pinned(&doc, true)
+                .expect("editor document is open in the workspace");
+            DocCache::read(&ws, &doc)
+        };
         Self {
             workspace,
             doc,
+            cache,
             selection: Vec::new(),
             view: View::default(),
             errors: Vec::new(),
@@ -145,24 +213,48 @@ impl Editor {
         }
     }
 
+    /// Locks the shared workspace for one operation.
+    pub fn ws(&self) -> MutexGuard<'_, Workspace> {
+        lock_ws(&self.workspace)
+    }
+
+    /// Re-reads the document's summary and, when its revision changed, its
+    /// template. Returns whether anything changed.
+    pub fn refresh(&mut self) -> bool {
+        let ws = lock_ws(&self.workspace);
+        let Some(info) = ws.list().into_iter().find(|d| d.id == self.doc) else {
+            return false;
+        };
+        if info == self.cache.info {
+            return false;
+        }
+        if info.revision != self.cache.info.revision {
+            let cache = DocCache::read(&ws, &self.doc);
+            drop(ws);
+            for (old, new) in field_renames(&self.cache.template, &cache.template) {
+                self.data.rename_column(&old, &new);
+            }
+            self.cache = cache;
+            self.prune_selection();
+        } else {
+            self.cache.info = info;
+        }
+        true
+    }
+
+    /// Returns the template as of the last [`Editor::refresh`].
     pub fn template(&self) -> &Template {
-        self.workspace
-            .template(&self.doc)
-            .expect("editor document stays open")
+        &self.cache.template
     }
 
     /// Returns the profile of the document's device, `None` for an unknown
     /// device id.
     pub fn profile(&self) -> Option<DeviceProfile> {
-        self.workspace.profile(&self.doc).ok()
+        self.cache.profile.clone()
     }
 
     pub fn info(&self) -> DocumentInfo {
-        self.workspace
-            .list()
-            .into_iter()
-            .find(|d| d.id == self.doc)
-            .expect("editor document stays open")
+        self.cache.info.clone()
     }
 
     /// Returns the display name: file name if saved, else template name.
@@ -178,10 +270,7 @@ impl Editor {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.workspace
-            .document(&self.doc)
-            .map(|d| d.is_dirty())
-            .unwrap_or(false)
+        self.cache.info.dirty
     }
 
     /// Applies commands as one undo step; failures go to the error banner.
@@ -197,9 +286,10 @@ impl Editor {
         if commands.is_empty() {
             return None;
         }
-        match self.workspace.apply(&self.doc, commands) {
+        let result = self.ws().apply(&self.doc, commands);
+        match result {
             Ok(outcome) => {
-                self.prune_selection();
+                self.refresh();
                 Some(outcome.new_element_ids)
             }
             Err(e) => {
@@ -219,16 +309,22 @@ impl Editor {
 
     pub fn undo(&mut self) {
         self.commit_pending();
-        match self.workspace.undo(&self.doc) {
-            Ok(_) => self.prune_selection(),
+        let result = self.ws().undo(&self.doc);
+        match result {
+            Ok(_) => {
+                self.refresh();
+            }
             Err(e) => self.report(e),
         }
     }
 
     pub fn redo(&mut self) {
         self.commit_pending();
-        match self.workspace.redo(&self.doc) {
-            Ok(_) => self.prune_selection(),
+        let result = self.ws().redo(&self.doc);
+        match result {
+            Ok(_) => {
+                self.refresh();
+            }
             Err(e) => self.report(e),
         }
     }
@@ -241,9 +337,16 @@ impl Editor {
     /// Replaces the open document with `doc` and resets selection and view.
     pub fn switch_to(&mut self, doc: DocId) {
         let old = std::mem::replace(&mut self.doc, doc);
-        if old != self.doc {
-            // Discarding is intended: callers asked about unsaved changes.
-            let _ = self.workspace.close(&old);
+        {
+            let mut ws = lock_ws(&self.workspace);
+            if old != self.doc {
+                // Discarding is intended: callers asked about unsaved changes.
+                let _ = ws.set_pinned(&old, false);
+                let _ = ws.close(&old);
+            }
+            ws.set_pinned(&self.doc, true)
+                .expect("editor document is open in the workspace");
+            self.cache = DocCache::read(&ws, &self.doc);
         }
         self.selection.clear();
         self.view = View::for_mode(self.zoom_mode);
@@ -259,10 +362,7 @@ impl Editor {
     /// Drops selected ids whose elements no longer exist (after undo,
     /// redo or removal).
     fn prune_selection(&mut self) {
-        let t = self
-            .workspace
-            .template(&self.doc)
-            .expect("editor document stays open");
+        let t = &self.cache.template;
         let keep: Vec<String> = self
             .selection
             .iter()

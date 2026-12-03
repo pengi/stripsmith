@@ -72,6 +72,27 @@ pub struct FinishParams {
     defer: Option<bool>,
 }
 
+impl StripsmithServer {
+    /// Prints a snapshot of the document; the workspace stays unlocked
+    /// while the printer is contacted, so a host GUI keeps working.
+    fn print_doc(
+        &self,
+        doc: &str,
+        rows: Option<Vec<Row>>,
+        printer: Option<&str>,
+        opts: &PrintOptions,
+    ) -> Res<stripsmith_app::PrintOutcome> {
+        let rows = rows
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| (i + 1, r))
+            .collect();
+        let snapshot = self.lock().print_snapshot(&Self::doc_id(doc), rows)?;
+        Ok(snapshot.print(printer, opts)?)
+    }
+}
+
 /// Serialises a print outcome; a refused job (`job` null) is an error so
 /// the client does not report it as printed.
 fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
@@ -174,19 +195,11 @@ impl StripsmithServer {
         )
     )]
     fn print_labels(&self, Parameters(p): Parameters<PrintParams>) -> CallToolResult {
-        print_result((|| -> Res<_> {
-            let opts = PrintOptions {
-                no_half_cut: p.full_cut.unwrap_or(false),
-                ..PrintOptions::default()
-            };
-            let rows = p.rows.unwrap_or_default();
-            Ok(self.lock().print(
-                &Self::doc_id(&p.doc),
-                self.printer(&p.printer),
-                &rows,
-                &opts,
-            )?)
-        })())
+        let opts = PrintOptions {
+            no_half_cut: p.full_cut.unwrap_or(false),
+            ..PrintOptions::default()
+        };
+        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer), &opts))
     }
 
     #[tool(
@@ -212,18 +225,10 @@ impl StripsmithServer {
         )
     )]
     fn print_auto(&self, Parameters(p): Parameters<AutoParams>) -> CallToolResult {
-        print_result((|| -> Res<_> {
-            let opts = PrintOptions {
-                auto: true,
-                ..PrintOptions::default()
-            };
-            let rows = p.rows.unwrap_or_default();
-            Ok(self.lock().print(
-                &Self::doc_id(&p.doc),
-                self.printer(&p.printer),
-                &rows,
-                &opts,
-            )?)
-        })())
+        let opts = PrintOptions {
+            auto: true,
+            ..PrintOptions::default()
+        };
+        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer), &opts))
     }
 }
