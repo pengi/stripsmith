@@ -1,6 +1,10 @@
+use std::fmt;
+use std::sync::LazyLock;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::printer_table;
 use crate::product::{TapeProduct, builtin_products};
 use crate::tape::{TapeFamily, TapeSpec, widths_match};
 
@@ -40,17 +44,24 @@ pub struct TapeWidth {
     /// Physical width of the tape in mm (e.g. 11.9 for nominal 12 mm).
     pub physical_width_mm: f64,
     /// Printable width in mm as the manual states it; equals `pin_count`
-    /// at `dpi_y`, rounded to 0.1 mm.
+    /// at `dpi_y`, rounded to 0.01 mm or 0.1 mm.
     pub printable_width_mm: f64,
     /// Unused head pins before the printable range, counted from pin 0
     /// (pin 0 is the MSB of the first byte of a raster line). The unused
-    /// pins after the range are equal in number, so the range is centred.
+    /// pins after the range make up the rest of the head; the range is
+    /// centred on 128-pin heads, off centre by 16 pins on the P900 family.
     // TODO(hardware): verify which tape edge pin 0 faces (pending test print).
     pub pin_offset: u32,
     /// Printable pins across the tape.
     pub pin_count: u32,
-    /// Smallest blank margin before and after the content along the tape, mm.
+    /// Smallest blank margin before and after the content along the tape,
+    /// mm; [`DotLimits::margin`] at `dpi_x`.
     pub min_margin_mm: f64,
+    /// Media ID of the raster reference's tape tables.
+    pub media_id: u16,
+    /// Width code the status block (byte 10) reports for this width, and
+    /// `ESC i z` n3 takes; `None` where unconfirmed.
+    pub status_width_code: Option<u8>,
 }
 
 /// Geometry of one heat-shrink tube width.
@@ -60,11 +71,139 @@ pub struct TubeWidth {
     pub family: TapeFamily,
     #[serde(flatten)]
     pub geometry: TapeWidth,
-    /// Longest label on this tube, mm (manual p. 18: 500 mm).
+    /// Longest label on this tube, mm; [`DotLimits::length_tube`] at
+    /// `dpi_x`.
     pub max_length_mm: f64,
 }
 
-/// Static description of a printer model. Holds no connection state.
+/// Protocol family of a P-touch model: models of one family share the
+/// raster reference, the pin tables and the command set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PrinterFamily {
+    /// PT-E550W, PT-P750W, PT-P710BT.
+    P750w,
+    /// PT-H500, PT-E500, PT-P700.
+    H500,
+    /// PT-P900, PT-P900W, PT-P950NW, PT-P910BT.
+    P900,
+    /// PT-E310BT, PT-E510, PT-E560BT.
+    E3e5,
+}
+
+impl PrinterFamily {
+    /// Returns the family's name in the printer tables (`p750w`, …).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrinterFamily::P750w => "p750w",
+            PrinterFamily::H500 => "h500",
+            PrinterFamily::P900 => "p900",
+            PrinterFamily::E3e5 => "e3e5",
+        }
+    }
+}
+
+impl fmt::Display for PrinterFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Command that transfers one raster line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum RasterCommand {
+    /// `G`.
+    #[serde(rename = "G")]
+    UpperG,
+    /// `g` (PT-H500 family).
+    #[serde(rename = "g")]
+    LowerG,
+}
+
+impl RasterCommand {
+    /// Returns the command byte.
+    pub fn byte(self) -> u8 {
+        match self {
+            RasterCommand::UpperG => b'G',
+            RasterCommand::LowerG => b'g',
+        }
+    }
+}
+
+/// Meaning of a status block byte that differs between families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusByteKind {
+    /// Unused; reads 0.
+    Reserved,
+    /// Battery level.
+    Battery,
+    /// Extended error information.
+    ExtendedError,
+}
+
+/// Table value that the sources leave unconfirmed for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileWarning {
+    /// High-resolution mode is listed but not confirmed.
+    HighResUnconfirmed,
+    /// Half cut is listed but not confirmed.
+    HalfCutUnconfirmed,
+    /// Which tape edge pin 0 faces is not verified; matters where the pin
+    /// range is off centre.
+    PinOrientationUnverified,
+}
+
+/// Inclusive range of a value in dots along the tape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DotRange {
+    pub min: u32,
+    pub max: u32,
+}
+
+/// Length and margin limits along the tape, in dots at the resolution of
+/// the mode: `dpi_x`, or `high_res_dpi_x` for the high-resolution limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DotLimits {
+    /// Label length on flat tape.
+    pub length: DotRange,
+    /// Label length on flat tape in high-resolution mode.
+    pub length_high_res: Option<DotRange>,
+    /// Label length on tubes; `None` where tubes take the flat tape limit.
+    pub length_tube: Option<DotRange>,
+    /// Feed margin (`ESC i d`).
+    pub margin: DotRange,
+    /// Feed margin in high-resolution mode.
+    pub margin_high_res: Option<DotRange>,
+}
+
+/// Raster protocol values that differ between models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RasterProtocol {
+    /// Bytes per raster line; `head_pins / 8`.
+    pub line_bytes: u32,
+    /// Whether raster lines may be TIFF (PackBits) compressed.
+    pub compression: bool,
+    /// Zero bytes sent before initialisation to clear the input buffer.
+    pub invalidate_bytes: u32,
+    pub raster_command: RasterCommand,
+    /// `ESC i z` media type byte for flat tape.
+    pub media_type_tape: u8,
+    /// `ESC i z` media type byte in high-resolution mode, where it differs.
+    pub media_type_high_res: Option<u8>,
+    /// Whether `ESC i z` n9 marks the last page.
+    pub last_page_flag: bool,
+    pub status_byte6: StatusByteKind,
+    pub status_byte7: StatusByteKind,
+    /// Media type codes the status block (byte 11) reports on this model.
+    pub status_media_types: Vec<u8>,
+    pub limits: DotLimits,
+}
+
+/// Static description of a printer model, built from the printer tables
+/// (`data/printer-models.csv`, `data/printer-tape-widths.csv`). Holds no
+/// connection state.
 ///
 /// Axes follow the model: x runs along the tape (raster lines), y across the
 /// tape (head pins).
@@ -72,8 +211,14 @@ pub struct TubeWidth {
 pub struct DeviceProfile {
     /// Stable identifier stored in templates (e.g. `brother-pt-p750w`).
     pub id: String,
-    /// Display name.
+    /// Display name (e.g. `Brother PT-P750W`).
     pub name: String,
+    /// Model name as the printer tables and the printer state it (e.g.
+    /// `PT-P750W`).
+    pub model: String,
+    pub family: PrinterFamily,
+    /// Model code of status byte 4.
+    pub status_model_code: u8,
     /// Raster lines per inch along the tape.
     pub dpi_x: u32,
     /// Pins per inch across the tape.
@@ -82,6 +227,8 @@ pub struct DeviceProfile {
     pub high_res_dpi_x: Option<u32>,
     /// Pins on the print head; every raster line carries this many bits.
     pub head_pins: u32,
+    /// Widest tape the model takes, mm.
+    pub max_tape_width_mm: f64,
     /// Supported flat tape widths ([`TapeFamily::Tape`]) with their
     /// printable pin ranges.
     pub tape_widths: Vec<TapeWidth>,
@@ -91,9 +238,11 @@ pub struct DeviceProfile {
     /// [`DeviceProfile::tape_geometry`].
     #[serde(default)]
     pub tube_widths: Vec<TubeWidth>,
-    /// Shortest label the printer produces, mm.
+    /// Shortest label the printer produces, mm; [`DotLimits::length`] at
+    /// `dpi_x`.
     pub min_length_mm: f64,
-    /// Longest label the printer produces, mm.
+    /// Longest label the printer produces, mm; [`DotLimits::length`] at
+    /// `dpi_x`.
     pub max_length_mm: f64,
     /// Shortest piece of tape fed per print, mm. The cutter sits behind the
     /// head, so any label shorter than this still consumes this much tape.
@@ -103,6 +252,11 @@ pub struct DeviceProfile {
     // TODO(hardware): check half cut on FlexibleId and Satin media.
     pub supports_half_cut: bool,
     pub supports_chain_printing: bool,
+    /// Whether the printer cuts after every n-th label (`ESC i A`).
+    pub supports_cut_every: bool,
+    pub protocol: RasterProtocol,
+    /// Values of this model that the sources leave unconfirmed.
+    pub warnings: Vec<ProfileWarning>,
     /// Cassettes offered for offline tape selection: the distinct tapes of
     /// the built-in products ([`crate::builtin_products`]) the profile has
     /// geometry for.
@@ -246,77 +400,21 @@ impl DeviceProfile {
 /// Identifier of the Brother PT-P750W profile.
 pub const PT_P750W_ID: &str = "brother-pt-p750w";
 
+/// Profiles of every model of the printer tables, in table order.
+static PROFILES: LazyLock<Vec<DeviceProfile>> = LazyLock::new(|| {
+    // A test builds the same data, so this never fails at run time.
+    printer_table::builtin_profiles().expect("built-in printer tables parse")
+});
+
 /// Returns the Brother PT-P750W profile.
 pub fn pt_p750w() -> DeviceProfile {
-    let (tape_widths, tube_widths) = p750w_geometry();
-    let mut profile = DeviceProfile {
-        id: PT_P750W_ID.to_owned(),
-        name: "Brother PT-P750W".to_owned(),
-        // pp. 13, 18, 20 of the manual: 31..7086 dots length at 180 dpi.
-        dpi_x: 180,
-        dpi_y: 180,
-        high_res_dpi_x: Some(360),
-        head_pins: 128,
-        tape_widths,
-        tube_widths,
-        min_length_mm: 4.4,
-        max_length_mm: 1000.0,
-        min_feed_mm: 24.5,
-        supports_half_cut: true,
-        supports_chain_printing: true,
-        catalogue: Vec::new(),
-    };
-    profile.catalogue = supported_tapes(&profile);
-    profile
-}
-
-/// Returns the flat tape and tube geometry of the PT-P750W.
-fn p750w_geometry() -> (Vec<TapeWidth>, Vec<TubeWidth>) {
-    // Raster Command Reference v1.02 (PT-E550W/P750W/P710BT): tape and
-    // printable widths on pp. 14-15, pin tables on pp. 20-21, margin limit
-    // (14 dots) on p. 17, length limits on p. 18. The printer driver's
-    // `brother::media` tables are checked equal to these by a test.
-    let tw = |width_mm, physical_width_mm, printable_width_mm, pin_offset, pin_count| TapeWidth {
-        width_mm,
-        physical_width_mm,
-        printable_width_mm,
-        pin_offset,
-        pin_count,
-        min_margin_mm: 2.0,
-    };
-    let tape_widths = vec![
-        tw(3.5, 3.4, 3.4, 52, 24),
-        tw(6.0, 5.9, 4.5, 48, 32),
-        tw(9.0, 9.0, 7.1, 39, 50),
-        tw(12.0, 11.9, 9.9, 29, 70),
-        tw(18.0, 18.1, 15.8, 8, 112),
-        tw(24.0, 24.0, 18.1, 0, 128),
-    ];
-    // p. 15: IDs 415-419 are HS 2:1, 420-423 HS 3:1; p. 18: tubes are
-    // limited to 500 mm (3543 dots), with the tape margins of p. 17.
-    let tube = |family, geometry| TubeWidth {
-        family,
-        geometry,
-        max_length_mm: 500.0,
-    };
-    use TapeFamily::{HeatShrink2To1 as Hs2, HeatShrink3To1 as Hs3};
-    let tube_widths = vec![
-        tube(Hs2, tw(5.8, 5.6, 3.9, 50, 28)),
-        tube(Hs2, tw(8.8, 8.7, 6.8, 40, 48)),
-        tube(Hs2, tw(11.7, 11.6, 9.3, 31, 66)),
-        tube(Hs2, tw(17.7, 17.8, 14.9, 11, 106)),
-        tube(Hs2, tw(23.6, 23.7, 18.1, 0, 128)),
-        tube(Hs3, tw(5.2, 5.1, 2.82, 54, 20)),
-        tube(Hs3, tw(9.0, 9.0, 6.21, 42, 44)),
-        tube(Hs3, tw(11.2, 11.3, 7.06, 39, 50)),
-        tube(Hs3, tw(21.0, 20.9, 16.9, 4, 120)),
-    ];
-    (tape_widths, tube_widths)
+    // `profiles_contain_p750w` covers the id.
+    device_profile(PT_P750W_ID).expect("printer table holds the PT-P750W")
 }
 
 /// Returns the distinct tapes of the built-in products that `profile` has
 /// geometry for, in list order.
-fn supported_tapes(profile: &DeviceProfile) -> Vec<TapeSpec> {
+pub(crate) fn supported_tapes(profile: &DeviceProfile) -> Vec<TapeSpec> {
     let mut out: Vec<TapeSpec> = Vec::new();
     for spec in builtin_products().iter().map(TapeProduct::spec) {
         if profile.supports_tape(&spec) && !out.contains(&spec) {
@@ -326,20 +424,173 @@ fn supported_tapes(profile: &DeviceProfile) -> Vec<TapeSpec> {
     out
 }
 
-/// Returns all built-in device profiles.
+/// Returns all built-in device profiles, in the order of
+/// `data/printer-models.csv`.
 pub fn device_profiles() -> Vec<DeviceProfile> {
-    vec![pt_p750w()]
+    PROFILES.clone()
 }
 
 /// Returns the built-in profile with the given id.
 pub fn device_profile(id: &str) -> Option<DeviceProfile> {
-    device_profiles().into_iter().find(|p| p.id == id)
+    PROFILES.iter().find(|p| p.id == id).cloned()
+}
+
+/// Returns the built-in profile whose status block (byte 4) reports `code`.
+pub fn device_profile_by_status_code(code: u8) -> Option<DeviceProfile> {
+    PROFILES
+        .iter()
+        .find(|p| p.status_model_code == code)
+        .cloned()
+}
+
+/// Returns the built-in profile of a model name, ignoring case and a
+/// leading `Brother ` as IPP `printer-make-and-model` reports it: both
+/// `PT-P750W` and `Brother PT-P750W` find the PT-P750W.
+pub fn device_profile_by_model(name: &str) -> Option<DeviceProfile> {
+    let name = name.trim();
+    let model = match name.get(..8) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("brother ") => name[8..].trim_start(),
+        _ => name,
+    };
+    PROFILES
+        .iter()
+        .find(|p| p.model.eq_ignore_ascii_case(model))
+        .cloned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tape::{Color, MediaKind};
+
+    /// Pins the PT-P750W rows of the printer tables: the profile the
+    /// driver and the golden-byte tests were built against.
+    #[test]
+    fn p750w_rows_are_pinned() {
+        use TapeFamily::{HeatShrink2To1 as Hs2, HeatShrink3To1 as Hs3, Tape};
+        let p = pt_p750w();
+        let rows: Vec<_> = p
+            .tape_widths
+            .iter()
+            .map(|t| (Tape, t))
+            .chain(p.tube_widths.iter().map(|t| (t.family, &t.geometry)))
+            .map(|(f, t)| {
+                (
+                    f,
+                    t.width_mm,
+                    t.pin_offset,
+                    t.pin_count,
+                    t.media_id,
+                    t.status_width_code,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Tape, 3.5, 52, 24, 263, Some(4)),
+                (Tape, 6.0, 48, 32, 257, Some(6)),
+                (Tape, 9.0, 39, 50, 258, Some(9)),
+                (Tape, 12.0, 29, 70, 259, Some(12)),
+                (Tape, 18.0, 8, 112, 260, Some(18)),
+                (Tape, 24.0, 0, 128, 261, Some(24)),
+                (Hs2, 5.8, 50, 28, 415, None),
+                (Hs2, 8.8, 40, 48, 416, None),
+                (Hs2, 11.7, 31, 66, 417, Some(12)),
+                (Hs2, 17.7, 11, 106, 418, Some(18)),
+                (Hs2, 23.6, 0, 128, 419, None),
+                (Hs3, 5.2, 54, 20, 420, None),
+                (Hs3, 9.0, 42, 44, 421, None),
+                (Hs3, 11.2, 39, 50, 422, None),
+                (Hs3, 21.0, 4, 120, 423, None),
+            ]
+        );
+        assert_eq!(p.id, PT_P750W_ID);
+        assert_eq!(p.name, "Brother PT-P750W");
+        assert_eq!(p.model, "PT-P750W");
+        assert_eq!(p.family, PrinterFamily::P750w);
+        assert_eq!(p.status_model_code, 0x68);
+        assert_eq!((p.dpi_x, p.dpi_y, p.high_res_dpi_x), (180, 180, Some(360)));
+        assert_eq!((p.head_pins, p.max_tape_width_mm), (128, 24.0));
+        assert_eq!(p.min_feed_mm, 24.5);
+        assert!(p.supports_half_cut && p.supports_chain_printing && p.supports_cut_every);
+        assert!(p.warnings.is_empty());
+        let l = p.protocol.limits;
+        assert_eq!(l.length, DotRange { min: 31, max: 7086 });
+        assert_eq!(
+            l.length_high_res,
+            Some(DotRange {
+                min: 60,
+                max: 14172
+            })
+        );
+        assert_eq!(l.length_tube, Some(DotRange { min: 31, max: 3543 }));
+        assert_eq!(l.margin, DotRange { min: 14, max: 900 });
+        assert_eq!(l.margin_high_res, Some(DotRange { min: 28, max: 1800 }));
+        let r = &p.protocol;
+        assert_eq!((r.line_bytes, r.invalidate_bytes), (16, 100));
+        assert_eq!(r.raster_command, RasterCommand::UpperG);
+        assert_eq!((r.media_type_tape, r.media_type_high_res), (0x01, None));
+        assert!(r.compression && !r.last_page_flag);
+        assert_eq!(r.status_media_types, [0x00, 0x01, 0x03, 0x11, 0x17, 0xFF]);
+        // The mm limits follow from the dots: 4.37, 999.91, 499.96, 1.98 mm.
+        assert_eq!(p.min_length_mm, dots_to_mm(31.0, 180));
+        assert_eq!(p.max_length_mm, dots_to_mm(7086.0, 180));
+        assert!(
+            p.tube_widths
+                .iter()
+                .all(|t| t.max_length_mm == dots_to_mm(3543.0, 180))
+        );
+        assert!(
+            p.tape_widths
+                .iter()
+                .all(|t| t.min_margin_mm == dots_to_mm(14.0, 180))
+        );
+    }
+
+    #[test]
+    fn profiles_contain_p750w() {
+        assert!(device_profiles().iter().any(|p| p.id == PT_P750W_ID));
+        assert_eq!(device_profiles().len(), 13);
+    }
+
+    #[test]
+    fn lookups_by_code_and_model() {
+        for p in device_profiles() {
+            assert_eq!(device_profile(&p.id).unwrap().model, p.model);
+            assert_eq!(
+                device_profile_by_status_code(p.status_model_code)
+                    .unwrap()
+                    .id,
+                p.id
+            );
+            assert_eq!(device_profile_by_model(&p.model).unwrap().id, p.id);
+            assert_eq!(device_profile_by_model(&p.name).unwrap().id, p.id);
+        }
+        assert_eq!(device_profile_by_status_code(0x68).unwrap().id, PT_P750W_ID);
+        for name in [
+            "PT-P750W",
+            "Brother PT-P750W",
+            " brother pt-p750w ",
+            "BROTHER  PT-P750W",
+        ] {
+            assert_eq!(
+                device_profile_by_model(name).map(|p| p.id),
+                Some(PT_P750W_ID.to_owned()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            device_profile_by_model("PT-P950NW")
+                .unwrap()
+                .status_model_code,
+            0x70
+        );
+        assert!(device_profile_by_model("Brother").is_none());
+        assert!(device_profile_by_model("PT-P750").is_none());
+        assert!(device_profile_by_status_code(0x00).is_none());
+        assert!(device_profile("brother-pt-p751w").is_none());
+    }
 
     #[test]
     fn p750w_pins_fit_head() {
@@ -423,8 +674,8 @@ mod tests {
             media: MediaKind::Laminated,
             ..hs2.clone()
         }));
-        assert_eq!(p.max_length_for(&hs2), 500.0);
-        assert_eq!(p.max_length_for(&tze), 1000.0);
+        assert_eq!(p.max_length_for(&hs2), dots_to_mm(3543.0, 180));
+        assert_eq!(p.max_length_for(&tze), dots_to_mm(7086.0, 180));
         assert_eq!(p.widths(TapeFamily::Tape).len(), 6);
         assert_eq!(p.widths(TapeFamily::HeatShrink2To1).len(), 5);
         assert_eq!(p.widths(TapeFamily::HeatShrink3To1).len(), 4);

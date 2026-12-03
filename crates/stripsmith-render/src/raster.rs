@@ -165,6 +165,8 @@ mod tests {
             pin_offset: 29,
             pin_count: 70,
             min_margin_mm: 2.0,
+            media_id: 259,
+            status_width_code: Some(12),
         }
     }
 
