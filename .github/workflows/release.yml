@@ -85,7 +85,7 @@ jobs:
           # instead of its lower default, so that one LSMinimumSystemVersion
           # holds for the whole app.
           - id: macos-universal
-            runner: macos-14
+            runner: macos-15
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             macos-deployment-target: "11.0"

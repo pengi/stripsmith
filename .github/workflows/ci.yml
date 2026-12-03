@@ -76,7 +76,7 @@ jobs:
   # the macOS release runner. The GUI snapshot comparisons run on Linux
   # only, as for Windows.
   test-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
