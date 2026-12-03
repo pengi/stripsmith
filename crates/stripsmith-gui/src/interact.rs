@@ -483,7 +483,9 @@ fn finish_drag(drag: Drag, mapping: &Mapping, editor: &mut Editor) {
         DragKind::Create(tool) => match drag.create {
             Some((frame, dir)) => tools::create(editor, tool, frame, dir),
             None => {
-                let ph = printable_height(mapping);
+                let ph = editor
+                    .printable_height_mm()
+                    .unwrap_or_else(|| printable_height(mapping));
                 let (x, y) = drag.start_mm;
                 let frame = tools::default_frame(tool, x, y, ph);
                 tools::create(editor, tool, frame, LineDirection::Horizontal);
@@ -503,7 +505,10 @@ fn create_at(mapping: &Mapping, editor: &mut Editor, pos: Pos2, alt: bool) {
         let ((sx, sy), _) = snap::snap_point(Some(x), Some(y), &targets, threshold);
         (x, y) = (sx.unwrap_or(x), sy.unwrap_or(y));
     }
-    let frame = tools::default_frame(editor.tool, x, y, printable_height(mapping));
+    let ph = editor
+        .printable_height_mm()
+        .unwrap_or_else(|| printable_height(mapping));
+    let frame = tools::default_frame(editor.tool, x, y, ph);
     let tool = editor.tool;
     tools::create(editor, tool, frame, LineDirection::Horizontal);
 }

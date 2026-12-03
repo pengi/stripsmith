@@ -267,6 +267,9 @@ impl eframe::App for StripsmithApp {
         let ctx = ui.ctx().clone();
         // Picks up changes of other workspace clients (MCP).
         self.editor.refresh();
+        // The status bar and the inspector, drawn before the canvas, show
+        // the issues and facts of this revision.
+        canvas::refresh_preview(&ctx, &mut self.editor);
         self.printers.update(&ctx, &mut self.editor.errors);
         if self.print.poll(&mut self.editor.errors) {
             self.printers.refresh();
@@ -312,7 +315,7 @@ impl eframe::App for StripsmithApp {
             .show(ui, |ui| {
                 toolbar::status(
                     ui,
-                    &self.editor,
+                    &mut self.editor,
                     &mut self.printers,
                     &mut self.settings,
                     &self.mcp_prefs,
@@ -340,6 +343,7 @@ impl eframe::App for StripsmithApp {
         printer_dialogs::show(&ctx, &mut self.printers, &mut self.editor.products);
         print_dialog::show(&ctx, &mut self.editor, &mut self.printers, &mut self.print);
         settings::show(&ctx, &mut self.settings, &mut self.mcp_prefs, &mcp_status);
+        self.editor.publish_selection();
         self.track_recent();
         self.editor.zoom_mode = self.editor.view.mode();
         self.update_title(&ctx);

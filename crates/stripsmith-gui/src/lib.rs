@@ -4,6 +4,7 @@
 //! over the shared `Workspace`), [`theme`] (design tokens, icon buttons),
 //! [`toolbar`] (toolbar, palette, status bar), [`canvas`] (preview,
 //! overlays), [`interact`] (pointer and keyboard on the canvas),
+//! [`issues`] (issue list, inline issues, canvas tooltip),
 //! [`tools`] (element creation), [`snap`] (snapping), [`actions`] (edit
 //! actions), [`clipboard`] (copy and paste), [`live`] (live re-render),
 //! [`mapping`] (mm ↔ screen), [`inspector`] and [`properties`] (property
@@ -27,6 +28,7 @@ pub mod files;
 pub mod fonts;
 pub mod inspector;
 pub mod interact;
+pub mod issues;
 pub mod live;
 pub mod mapping;
 pub mod mcp_host;

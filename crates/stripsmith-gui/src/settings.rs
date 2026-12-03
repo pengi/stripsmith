@@ -1,6 +1,8 @@
 //! Settings dialog ("AI access (MCP)") and the MCP indicator of the
 //! status bar.
 
+use std::path::{Path, PathBuf};
+
 use eframe::egui::{self, Id, Modal, RichText, Ui};
 use egui_phosphor::regular as icon;
 
@@ -9,12 +11,68 @@ use crate::mcp_host::{HostStatus, setup_command, url_for};
 use crate::prefs::McpPrefs;
 use crate::theme;
 
+/// Asks for a folder, starting in the given one; tests replace the native
+/// dialog.
+pub type FolderPicker = Box<dyn FnMut(Option<&Path>) -> Option<PathBuf>>;
+
+/// Opens the native folder dialog.
+pub fn pick_folder_dialog(start: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new();
+    if let Some(dir) = start {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_folder()
+}
+
 /// State of the settings dialog.
-#[derive(Debug, Default)]
 pub struct SettingsState {
     pub open: bool,
     /// The setup command was copied; shows a confirmation.
     copied: bool,
+    pub folder_picker: FolderPicker,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            copied: false,
+            folder_picker: Box::new(pick_folder_dialog),
+        }
+    }
+}
+
+/// Shows the "Restrict AI file access to folder" setting. Turning it on
+/// without a folder asks for one; cancelling leaves it off.
+fn root_setting(ui: &mut Ui, picker: &mut FolderPicker, mcp: &mut McpPrefs) {
+    let p = theme::current(ui);
+    let mut restrict = mcp.restrict_root;
+    ui.checkbox(&mut restrict, "Restrict AI file access to folder")
+        .on_hover_text("Open, save, list and asset tools accept only paths inside the folder");
+    if restrict && !mcp.restrict_root && mcp.root.is_none() {
+        mcp.root = picker(None);
+        restrict = mcp.root.is_some();
+    }
+    mcp.restrict_root = restrict;
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        let text = match &mcp.root {
+            Some(dir) => RichText::new(dir.display().to_string()).monospace(),
+            None => RichText::new("No folder chosen").color(p.text_weak),
+        };
+        let shown = ui.add_enabled(mcp.restrict_root, egui::Label::new(text).truncate());
+        if let Some(dir) = &mcp.root {
+            shown.on_hover_text(dir.display().to_string());
+        }
+        if ui
+            .button(format!("{}  Choose…", icon::FOLDER_OPEN))
+            .clicked()
+            && let Some(dir) = picker(mcp.root.as_deref())
+        {
+            mcp.root = Some(dir);
+            mcp.restrict_root = true;
+        }
+    });
 }
 
 fn status_line(ui: &mut Ui, status: &HostStatus) {
@@ -73,6 +131,8 @@ pub fn show(
                             .on_hover_text("Registers the printer tools; printing consumes tape");
                         ui.end_row();
                     });
+                ui.add_space(4.0);
+                root_setting(ui, &mut state.folder_picker, mcp);
             });
             ui.add_space(6.0);
             status_line(ui, status);
@@ -98,6 +158,17 @@ pub fn show(
                     ui.label(RichText::new("Copied").color(p.ok));
                 }
             });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Start stripsmith before the AI session; a session that starts \
+                         first marks the server as failed until it reconnects.",
+                    )
+                    .small()
+                    .color(p.text_weak),
+                )
+                .wrap(),
+            );
             ui.add_space(14.0);
             if secondary_button(ui, "Close").clicked() {
                 close = true;

@@ -6,7 +6,8 @@
 //! editor locks it per operation and never across a frame; it keeps a copy
 //! of the document's template and summary, refreshed by
 //! [`Editor::refresh`] after its own changes and at the start of each
-//! frame, which picks up changes made by other clients.
+//! frame, which picks up changes made by other clients, including a
+//! switch of the editor document ([`Workspace::show_in_editor`]).
 
 use std::path::PathBuf;
 use std::sync::{MutexGuard, PoisonError};
@@ -162,6 +163,8 @@ pub struct Editor {
     cache: DocCache,
     /// Selected element ids in selection order.
     pub selection: Vec<String>,
+    /// Selection last published to the workspace.
+    published: Vec<String>,
     pub view: View,
     /// Messages of failed operations, shown in a dismissible banner.
     pub errors: Vec<String>,
@@ -197,6 +200,7 @@ impl Editor {
             doc,
             cache,
             selection: Vec::new(),
+            published: Vec::new(),
             view: View::default(),
             errors: Vec::new(),
             preview: PreviewCache::default(),
@@ -219,9 +223,20 @@ impl Editor {
     }
 
     /// Re-reads the document's summary and, when its revision changed, its
-    /// template. Returns whether anything changed.
+    /// template. Follows a switch of the workspace's editor document by
+    /// another client. Returns whether anything changed.
     pub fn refresh(&mut self) -> bool {
         let ws = lock_ws(&self.workspace);
+        if let Some(editor_doc) = ws.editor()
+            && *editor_doc != self.doc
+        {
+            // The workspace closed the previous document already.
+            let doc = editor_doc.clone();
+            let cache = DocCache::read(&ws, &doc);
+            drop(ws);
+            self.adopt(doc, cache);
+            return true;
+        }
         let Some(info) = ws.list().into_iter().find(|d| d.id == self.doc) else {
             return false;
         };
@@ -334,28 +349,58 @@ impl Editor {
         self.errors.push(error.to_string());
     }
 
-    /// Replaces the open document with `doc` and resets selection and view.
+    /// Replaces the open document with `doc` and resets selection, view
+    /// and data rows.
     pub fn switch_to(&mut self, doc: DocId) {
-        let old = std::mem::replace(&mut self.doc, doc);
-        {
+        let old = self.doc.clone();
+        let cache = {
             let mut ws = lock_ws(&self.workspace);
-            ws.set_editor(Some(self.doc.clone()))
+            ws.set_editor(Some(doc.clone()))
                 .expect("editor document is open in the workspace");
-            if old != self.doc {
+            if old != doc {
                 // Discarding is intended: callers asked about unsaved changes.
                 let _ = ws.close(&old);
             }
-            self.cache = DocCache::read(&ws, &self.doc);
-        }
+            DocCache::read(&ws, &doc)
+        };
+        self.adopt(doc, cache);
+        self.data.reset();
+    }
+
+    /// Shows `doc`, already the workspace's editor document, and resets
+    /// selection, view and edits in progress. Data rows stay.
+    fn adopt(&mut self, doc: DocId, cache: DocCache) {
+        self.doc = doc;
+        self.cache = cache;
         self.selection.clear();
+        // Registering the editor document cleared the workspace's copy.
+        self.published.clear();
         self.view = View::for_mode(self.zoom_mode);
         self.canvas = CanvasState::default();
+        let scale = self.inspector.scale_on_width_change;
         self.inspector = InspectorState::default();
+        self.inspector.scale_on_width_change = scale;
         self.tool = Tool::Select;
         self.live.discard();
         self.fonts.invalidate();
         self.fonts.last_embed = None;
-        self.data.reset();
+    }
+
+    /// Publishes the selection to the workspace when it changed since the
+    /// last call, for other clients (MCP `get_template`).
+    pub fn publish_selection(&mut self) {
+        if self.selection != self.published {
+            self.published = self.selection.clone();
+            self.ws().set_editor_selection(self.published.clone());
+        }
+    }
+
+    /// Returns the printable height of the document's tape, mm.
+    pub fn printable_height_mm(&self) -> Option<f64> {
+        self.ws()
+            .layout(&self.doc)
+            .ok()
+            .map(|l| l.printable_height_mm)
     }
 
     /// Drops selected ids whose elements no longer exist (after undo,

@@ -19,8 +19,10 @@ use stripsmith_app::DocId;
 use stripsmith_mcp::SharedWorkspace;
 
 use crate::actions::{self, EditAction};
+use crate::canvas::PreviewCache;
 use crate::fields::{self, RenamePrompt};
 use crate::fonts::{self, FontsState};
+use crate::issues;
 use crate::products::{self, ProductsState};
 use crate::properties;
 use crate::state::{Editor, round_mm};
@@ -178,6 +180,10 @@ pub(crate) struct Form<'a> {
     pub action: Option<EditAction>,
     /// The user asked to embed the template's fonts.
     pub embed_fonts: bool,
+    /// Issues and render facts of the current revision.
+    pub preview: &'a PreviewCache,
+    /// Printer resolution across the tape, dots per inch.
+    pub dpi: Option<u32>,
 }
 
 impl Form<'_> {
@@ -277,6 +283,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         workspace,
         fonts,
         products,
+        preview,
         ..
     } = editor;
     let mut form = Form {
@@ -290,6 +297,8 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         replace_image: None,
         action: None,
         embed_fonts: false,
+        preview,
+        dpi: profile.as_ref().map(|p| p.dpi_y),
     };
     ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -395,6 +404,11 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
         ui.label(RichText::new(kind_name(&e.kind)).family(theme::semibold()));
         ui.label(RichText::new(&e.id).color(p.text_weak).small());
     });
+    // Barcodes and QR codes show their issues under the data field.
+    if !matches!(e.kind, ElementKind::Barcode(_) | ElementKind::Qr(_)) {
+        let issues: Vec<_> = form.preview.issues_of(&e.id).collect();
+        issues::inline(ui, &issues);
+    }
     ui.add_space(6.0);
     let id = e.id.clone();
     let f = e.frame;

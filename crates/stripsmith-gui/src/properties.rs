@@ -5,15 +5,17 @@ use eframe::egui::{self, Id, RichText, Ui};
 use egui_phosphor::regular as icon;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use stripsmith_app::{FactsKind, QrFacts};
 use stripsmith_model::{
-    AlignH, AlignV, BarcodeProps, Command, Dither, Element, ElementKind, FontRef, FontSize,
-    ImageFit, ImageProps, LineDirection, LineProps, QrEcc, QrProps, RectProps, Symbology,
-    TextProps, placeholders,
+    AlignH, AlignV, BarcodeProps, Command, Dither, Element, ElementKind, FontRef, FontSize, Frame,
+    ImageFit, ImageProps, LineDirection, LineProps, QR_MAX_MODULE_DOTS, QR_STANDARD_QUIET_ZONE,
+    QrEcc, QrProps, RectProps, Symbology, TextProps, placeholders,
 };
 
 use crate::fonts;
 use crate::inspector::{Form, grid, row_label};
-use crate::state::Editor;
+use crate::issues;
+use crate::state::{Editor, round_mm};
 use crate::theme::{self, IconButton};
 use crate::tools;
 
@@ -139,7 +141,7 @@ pub(crate) fn show(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
     match &e.kind {
         ElementKind::Text(t) => text(ui, form, &e.id, t),
         ElementKind::Barcode(b) => barcode(ui, form, &e.id, b),
-        ElementKind::Qr(q) => qr(ui, form, &e.id, q),
+        ElementKind::Qr(q) => qr(ui, form, &e.id, e.frame, q),
         ElementKind::Image(i) => image(ui, form, &e.id, i),
         ElementKind::Rect(r) => rect(ui, form, &e.id, r),
         ElementKind::Line(l) => line(ui, form, &e.id, l),
@@ -419,11 +421,24 @@ fn face_note(
         .on_hover_text(hover);
 }
 
+/// Shows the element's issues under its data field.
+fn element_issues(ui: &mut Ui, form: &Form<'_>, id: &str) {
+    let issues: Vec<_> = form.preview.issues_of(id).collect();
+    issues::inline(ui, &issues);
+}
+
+/// Shows a small note in the weak text colour, wrapped.
+fn note(ui: &mut Ui, text: impl Into<String>) {
+    let p = theme::current(ui);
+    ui.add(egui::Label::new(RichText::new(text).small().color(p.text_weak)).wrap());
+}
+
 fn barcode(ui: &mut Ui, form: &mut Form<'_>, id: &str, b: &BarcodeProps) {
     let label = theme::section_heading(ui, "Barcode data");
     template_text(ui, form, ("data", id), &b.data, false, label, |s| {
         update(id, "data", s)
     });
+    element_issues(ui, form, id);
     ui.add_space(4.0);
     grid("barcode-grid").show(ui, |ui| {
         let label = row_label(ui, "Symbology");
@@ -431,6 +446,20 @@ fn barcode(ui: &mut Ui, form: &mut Form<'_>, id: &str, b: &BarcodeProps) {
             form.immediate.push(update(id, "symbology", s));
         }
         ui.end_row();
+    });
+    note(ui, format!("Data: {}", b.symbology.format_hint()));
+    if let Some(FactsKind::Barcode(f)) = form.preview.facts_of(id).map(|f| &f.kind) {
+        note(
+            ui,
+            format!(
+                "Needs at least {:.1} mm; {:.1} mm for 2-dot bars",
+                f.min_frame_mm,
+                2.0 * f.min_frame_mm
+            ),
+        );
+    }
+    ui.add_space(4.0);
+    grid("barcode-options-grid").show(ui, |ui| {
         row_label(ui, "");
         let mut show_text = b.show_text;
         if ui.checkbox(&mut show_text, "Show text").changed() {
@@ -440,11 +469,69 @@ fn barcode(ui: &mut Ui, form: &mut Form<'_>, id: &str, b: &BarcodeProps) {
     });
 }
 
-fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, q: &QrProps) {
+/// Quiet zones offered in the QR inspector, in modules; others show as
+/// "N modules".
+const QUIET_ZONES: [(u8, &str); 3] = [
+    (QR_STANDARD_QUIET_ZONE, "Standard (4)"),
+    (2, "Narrow (2)"),
+    (0, "None"),
+];
+
+/// Returns the quiet zone choices, with `current` added in order when it
+/// is not one of [`QUIET_ZONES`].
+fn quiet_zone_options(current: u8) -> Vec<(u8, String)> {
+    let mut out: Vec<(u8, String)> = QUIET_ZONES
+        .iter()
+        .map(|(v, t)| (*v, (*t).to_owned()))
+        .collect();
+    if !out.iter().any(|(v, _)| *v == current) {
+        let text = match current {
+            1 => "1 module".to_owned(),
+            n => format!("{n} modules"),
+        };
+        let at = out
+            .iter()
+            .position(|(v, _)| *v < current)
+            .unwrap_or(out.len());
+        out.insert(at, (current, text));
+    }
+    out
+}
+
+/// Returns the module size choices: "Fit frame", then 1 to 8 dots with
+/// their size at `dpi`.
+fn module_size_options(dpi: Option<u32>) -> Vec<(Option<u8>, String)> {
+    let mut out = vec![(None, "Fit frame".to_owned())];
+    for d in 1..=QR_MAX_MODULE_DOTS {
+        let dots = if d == 1 { "dot" } else { "dots" };
+        let text = match dpi {
+            Some(dpi) => format!(
+                "{d} {dots} ({:.2} mm)",
+                f64::from(d) * 25.4 / f64::from(dpi)
+            ),
+            None => format!("{d} {dots}"),
+        };
+        out.push((Some(d), text));
+    }
+    out
+}
+
+/// Returns the frame side that holds the QR code of `facts` at its module
+/// size, mm, with half a dot of slack: the renderer rounds each frame edge
+/// to whole dots, so an exact side can lose a dot and, with "Fit frame",
+/// drop the module size.
+fn qr_side_mm(facts: &QrFacts, dpi: u32) -> f64 {
+    let side_dots = (facts.modules + 2 * facts.quiet_zone) * facts.module_dots;
+    let mm = (side_dots as f64 + 0.5) * 25.4 / f64::from(dpi);
+    round_mm((mm * 100.0).ceil() / 100.0)
+}
+
+fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, frame: Frame, q: &QrProps) {
     let label = theme::section_heading(ui, "QR data");
     template_text(ui, form, ("data", id), &q.data, true, label, |s| {
         update(id, "data", s)
     });
+    element_issues(ui, form, id);
     ui.add_space(4.0);
     grid("qr-grid").show(ui, |ui| {
         let label = row_label(ui, "Error correction");
@@ -452,7 +539,65 @@ fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, q: &QrProps) {
             form.immediate.push(update(id, "ecc", e));
         }
         ui.end_row();
+        let label = row_label(ui, "Quiet zone");
+        let zones = quiet_zone_options(q.quiet_zone);
+        let options: Vec<(u8, &str)> = zones.iter().map(|(v, t)| (*v, t.as_str())).collect();
+        if let Some(z) = choice(ui, ("quiet-zone", id), label, q.quiet_zone, &options) {
+            form.immediate.push(update(id, "quiet_zone", z));
+        }
+        ui.end_row();
+        let label = row_label(ui, "Module size");
+        let sizes = module_size_options(form.dpi);
+        let options: Vec<(Option<u8>, &str)> =
+            sizes.iter().map(|(v, t)| (*v, t.as_str())).collect();
+        if let Some(m) = choice(ui, ("module-size", id), label, q.module_dots, &options) {
+            form.immediate.push(update(id, "module_dots", m));
+        }
+        ui.end_row();
     });
+    if q.quiet_zone < QR_STANDARD_QUIET_ZONE {
+        note(ui, "Keep the frame's surroundings clear");
+    }
+    let facts = match form.preview.facts_of(id).map(|f| &f.kind) {
+        Some(FactsKind::Qr(f)) if f.module_dots > 0 => Some(f.clone()),
+        _ => None,
+    };
+    if let Some(f) = &facts {
+        note(
+            ui,
+            format!(
+                "Code {:.2} mm: {} modules at {} dot{} each",
+                f.size_mm,
+                f.modules + 2 * f.quiet_zone,
+                f.module_dots,
+                if f.module_dots == 1 { "" } else { "s" }
+            ),
+        );
+    }
+    ui.add_space(4.0);
+    let side = facts
+        .as_ref()
+        .zip(form.dpi)
+        .map(|(f, dpi)| qr_side_mm(f, dpi));
+    let r = ui
+        .add_enabled(
+            side.is_some(),
+            egui::Button::new(format!("{}  Fit frame to code", icon::CORNERS_IN)),
+        )
+        .on_hover_text("Sets width and height to the code's size")
+        .on_disabled_hover_text("No code size: invalid data or frame too small");
+    if r.clicked()
+        && let Some(side) = side
+    {
+        form.immediate.push(Command::SetFrame {
+            id: id.to_owned(),
+            frame: Frame {
+                w: side,
+                h: side,
+                ..frame
+            },
+        });
+    }
 }
 
 fn image(ui: &mut Ui, form: &mut Form<'_>, id: &str, i: &ImageProps) {

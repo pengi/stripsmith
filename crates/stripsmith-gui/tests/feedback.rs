@@ -1,0 +1,308 @@
+//! Feedback between the editor and other workspace clients (editor
+//! document switch, published selection, labelled undo steps) and issue
+//! feedback: issue list, inline issues, QR sizing controls.
+
+mod common;
+
+use common::*;
+use eframe::egui::{self, ThemePreference};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
+use stripsmith_app::{ApplyOptions, FactsKind};
+use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::state::lock_ws;
+use stripsmith_model::{BarcodeProps, Command, ElementKind, Frame, QrProps, Symbology, Template};
+
+/// Returns the accesskit node of the combo box labelled `label`.
+fn combo<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .unwrap_or_else(|| panic!("combo box {label}"))
+}
+
+fn add(h: &mut Harness<'_, StripsmithApp>, kind: ElementKind, frame: Frame, id: &str) {
+    let cmd = Command::AddElement {
+        kind,
+        frame,
+        name: None,
+        id: Some(id.to_owned()),
+        index: None,
+    };
+    assert!(h.state_mut().editor.apply(vec![cmd]));
+    h.run();
+}
+
+fn select(h: &mut Harness<'_, StripsmithApp>, id: &str) {
+    h.state_mut().editor.selection = vec![id.to_owned()];
+    h.run();
+}
+
+fn qr_of<'a>(t: &'a Template, id: &str) -> &'a QrProps {
+    match &t.element(id).unwrap().kind {
+        ElementKind::Qr(q) => q,
+        k => panic!("{}", k.type_name()),
+    }
+}
+
+/// Adds an EAN-13 barcode `ean` with 8 digits, which EAN-13 refuses.
+fn invalid_ean(h: &mut Harness<'_, StripsmithApp>) {
+    let kind = ElementKind::Barcode(BarcodeProps {
+        data: "12345678".to_owned(),
+        symbology: Symbology::Ean13,
+        ..BarcodeProps::default()
+    });
+    add(h, kind, Frame::new(20.0, 1.0, 25.0, 8.0), "ean");
+}
+
+#[test]
+fn ai_switch_shows_new_document_and_keeps_data_rows() {
+    let mut h = harness(ThemePreference::Light);
+    select(&mut h, "qr-1");
+    let rows = vec![
+        [("name".to_owned(), json!("Ada"))].into_iter().collect(),
+        [("name".to_owned(), json!("Bob"))].into_iter().collect(),
+    ];
+    h.state_mut().editor.data.set_rows(rows);
+    let old = h.state().editor.doc.clone();
+    let ws = h.state().editor.workspace.clone();
+    let path = crates_dir().join("stripsmith-bundle/tests/fixtures/sample.strip");
+    // An AI client opens a file and moves it into the window.
+    let new = {
+        let mut ws = lock_ws(&ws);
+        let id = ws.new_document(9.0, "Other");
+        ws.show_in_editor(&id).unwrap();
+        id
+    };
+    h.run();
+    let app = h.state();
+    assert_eq!(app.editor.doc, new);
+    assert_ne!(app.editor.doc, old);
+    assert_eq!(app.editor.template().name, "Other");
+    assert!(app.editor.selection.is_empty());
+    assert_eq!(app.editor.data.rows.len(), 2, "data rows stay");
+    assert!(app.title().starts_with("Other"), "{}", app.title());
+    assert!(lock_ws(&ws).document(&old).is_err(), "old document closed");
+
+    // A saved document's path reaches the recent list and the title.
+    let opened = {
+        let mut ws = lock_ws(&ws);
+        let id = ws.open(&path).unwrap();
+        ws.show_in_editor(&id).unwrap();
+        id
+    };
+    h.run();
+    assert_eq!(h.state().editor.doc, opened);
+    assert_eq!(h.state().files.recent.first(), Some(&path));
+    assert!(h.state().title().starts_with("sample.strip"));
+}
+
+#[test]
+fn ai_switch_is_refused_with_unsaved_changes() {
+    let mut h = harness(ThemePreference::Light);
+    let cmd = Command::RemoveElement {
+        id: "rect-1".to_owned(),
+    };
+    h.state_mut().editor.apply(vec![cmd]);
+    h.run();
+    assert!(h.state().editor.is_dirty());
+    let doc = h.state().editor.doc.clone();
+    let ws = h.state().editor.workspace.clone();
+    let err = {
+        let mut ws = lock_ws(&ws);
+        let id = ws.new_document(9.0, "Other");
+        ws.show_in_editor(&id).unwrap_err()
+    };
+    assert!(err.to_string().contains("unsaved changes"), "{err}");
+    h.run();
+    assert_eq!(h.state().editor.doc, doc);
+}
+
+#[test]
+fn selection_is_published_to_workspace() {
+    let mut h = harness(ThemePreference::Light);
+    let ws = h.state().editor.workspace.clone();
+    let at = center_of(&h, "qr-1");
+    click(&mut h, at, egui::Modifiers::NONE);
+    assert_eq!(h.state().editor.selection, ["qr-1"]);
+    assert_eq!(lock_ws(&ws).editor_selection(), ["qr-1"]);
+    h.state_mut().editor.selection.clear();
+    h.run();
+    assert!(lock_ws(&ws).editor_selection().is_empty());
+}
+
+#[test]
+fn undo_tooltip_names_labelled_step() {
+    let mut h = harness(ThemePreference::Light);
+    h.get_by_label("Undo (Ctrl+Z)");
+    let (ws, doc) = (
+        h.state().editor.workspace.clone(),
+        h.state().editor.doc.clone(),
+    );
+    let cmd = Command::RemoveElement {
+        id: "rect-1".to_owned(),
+    };
+    let options = ApplyOptions {
+        label: Some("AI: remove frame".to_owned()),
+        ..ApplyOptions::default()
+    };
+    lock_ws(&ws).apply_with(&doc, vec![cmd], options).unwrap();
+    h.run();
+    h.get_by_label("Undo AI: remove frame (Ctrl+Z)").click();
+    h.run();
+    assert!(h.state().editor.template().element("rect-1").is_some());
+    h.get_by_label("Redo AI: remove frame (Ctrl+Shift+Z)");
+    h.get_by_label("Undo (Ctrl+Z)");
+}
+
+#[test]
+fn issue_list_row_selects_element() {
+    let mut h = harness(ThemePreference::Light);
+    invalid_ean(&mut h);
+    assert!(h.state().editor.selection.is_empty());
+    let issues = &h.state().editor.preview.issues;
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.element_id.as_deref() == Some("ean")),
+        "{issues:?}"
+    );
+    h.get_by_label_contains("1 issue").click();
+    h.run();
+    h.get_by_label_contains("Invalid EAN-13 data").click();
+    h.run();
+    assert_eq!(h.state().editor.selection, ["ean"]);
+}
+
+#[test]
+fn invalid_ean_shows_message_and_hint_in_inspector() {
+    let mut h = harness(ThemePreference::Light);
+    invalid_ean(&mut h);
+    select(&mut h, "ean");
+    h.get_by_label_contains("Invalid EAN-13 data `12345678`");
+    h.get_by_label_contains(Symbology::Ean13.format_hint());
+    // Valid data: the message goes, the minimum width shows.
+    let cmd = Command::UpdateElement {
+        id: "ean".to_owned(),
+        properties: json!({"data": "400638133393"}).as_object().unwrap().clone(),
+    };
+    h.state_mut().editor.apply(vec![cmd]);
+    h.run();
+    assert!(
+        h.query_by_label_contains("Invalid EAN-13 data").is_none(),
+        "message gone"
+    );
+    h.get_by_label_contains("Needs at least 15.9 mm; 31.9 mm for 2-dot bars");
+}
+
+#[test]
+fn qr_quiet_zone_and_module_size_are_one_step_each() {
+    let mut h = harness(ThemePreference::Light);
+    select(&mut h, "qr-1");
+    let steps = undo_len(&h);
+    combo(&h, "Quiet zone").click();
+    h.run();
+    h.get_by_label("Narrow (2)").click();
+    h.run();
+    assert_eq!(qr_of(h.state().editor.template(), "qr-1").quiet_zone, 2);
+    assert_eq!(undo_len(&h), steps + 1);
+
+    combo(&h, "Module size").click();
+    h.run();
+    h.get_by_label("1 dot (0.14 mm)");
+    h.get_by_label("8 dots (1.13 mm)");
+    h.get_by_label("2 dots (0.28 mm)").click();
+    h.run();
+    assert_eq!(
+        qr_of(h.state().editor.template(), "qr-1").module_dots,
+        Some(2)
+    );
+    assert_eq!(undo_len(&h), steps + 2);
+
+    combo(&h, "Module size").click();
+    h.run();
+    h.get_by_label("Fit frame").click();
+    h.run();
+    assert_eq!(qr_of(h.state().editor.template(), "qr-1").module_dots, None);
+    assert_eq!(undo_len(&h), steps + 3);
+}
+
+#[test]
+fn qr_other_quiet_zone_shows_module_count() {
+    let mut h = harness(ThemePreference::Light);
+    let cmd = Command::UpdateElement {
+        id: "qr-1".to_owned(),
+        properties: json!({"quiet_zone": 3}).as_object().unwrap().clone(),
+    };
+    h.state_mut().editor.apply(vec![cmd]);
+    select(&mut h, "qr-1");
+    combo(&h, "Quiet zone").click();
+    h.run();
+    h.get_by_label("3 modules");
+    h.get_by_label("Narrow (2)");
+}
+
+#[test]
+fn fit_frame_to_code_sets_frame_in_one_step() {
+    let mut h = harness(ThemePreference::Light);
+    let cmd = Command::UpdateElement {
+        id: "qr-1".to_owned(),
+        properties: json!({"module_dots": 2, "quiet_zone": 2})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    h.state_mut().editor.apply(vec![cmd]);
+    select(&mut h, "qr-1");
+    let before = frame_of(&h, "qr-1");
+    let facts = |h: &Harness<'_, StripsmithApp>| match h
+        .state()
+        .editor
+        .preview
+        .facts_of("qr-1")
+        .map(|f| f.kind.clone())
+    {
+        Some(FactsKind::Qr(f)) => f,
+        other => panic!("{other:?}"),
+    };
+    let code = facts(&h);
+    assert_eq!(code.module_dots, 2);
+    let steps = undo_len(&h);
+    h.get_by_label_contains("Fit frame to code").click();
+    h.run();
+    let after = frame_of(&h, "qr-1");
+    assert_eq!(undo_len(&h), steps + 1);
+    assert_eq!((after.x, after.y), (before.x, before.y));
+    assert_eq!(after.w, after.h);
+    // Half a dot of slack over the code's size.
+    assert!(
+        after.w >= code.size_mm && after.w - code.size_mm < 0.1,
+        "{after:?} for {code:?}"
+    );
+    // The code keeps its size, now filling the frame.
+    assert_eq!(facts(&h).size_mm, code.size_mm);
+    // "Fit frame" keeps the module size in the fitted frame.
+    let cmd = Command::UpdateElement {
+        id: "qr-1".to_owned(),
+        properties: json!({"module_dots": null}).as_object().unwrap().clone(),
+    };
+    h.state_mut().editor.apply(vec![cmd]);
+    h.run();
+    assert_eq!(facts(&h).module_dots, 2);
+}
+
+#[test]
+fn error_outline_and_tooltip_on_canvas() {
+    let mut h = harness(ThemePreference::Light);
+    invalid_ean(&mut h);
+    assert!(h.state().editor.preview.has_error("ean"));
+    assert!(!h.state().editor.preview.has_error("qr-1"));
+    let at = center_of(&h, "ean");
+    h.hover_at(at);
+    // Tooltips show after a delay.
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        h.step();
+    }
+    h.get_by_label_contains("Invalid EAN-13 data");
+}

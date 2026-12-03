@@ -48,6 +48,9 @@ pub struct Palette {
     pub warn_fill: Color32,
     /// Thin outlines of unselected element frames on the canvas.
     pub frame_outline: Color32,
+    /// Outline of elements with an error issue on the canvas; drawn on
+    /// the tape, so it stays saturated in both themes.
+    pub error_outline: Color32,
     /// Printable-area and margin guides on the canvas.
     pub guide: Color32,
     /// Snap guide lines during drags; distinct from the accent so guides
@@ -76,6 +79,7 @@ pub fn palette(theme: Theme) -> Palette {
             ok: Color32::from_rgb(22, 140, 70),
             warn_fill: Color32::from_rgb(254, 245, 225),
             frame_outline: Color32::from_rgba_unmultiplied(70, 90, 130, 110),
+            error_outline: Color32::from_rgb(220, 38, 38),
             guide: Color32::from_rgba_unmultiplied(37, 99, 235, 120),
             snap: Color32::from_rgb(219, 39, 119),
         },
@@ -97,6 +101,7 @@ pub fn palette(theme: Theme) -> Palette {
             ok: Color32::from_rgb(90, 210, 130),
             warn_fill: Color32::from_rgb(58, 44, 20),
             frame_outline: Color32::from_rgba_unmultiplied(170, 185, 215, 110),
+            error_outline: Color32::from_rgb(239, 68, 68),
             guide: Color32::from_rgba_unmultiplied(96, 145, 255, 140),
             snap: Color32::from_rgb(244, 114, 182),
         },

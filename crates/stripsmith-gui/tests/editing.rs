@@ -103,7 +103,12 @@ fn click_with_tool_creates_default_size() {
     click(&mut h, at, Modifiers::NONE);
     let f = frame_of(&h, "qr-2");
     assert_eq!((f.x, f.y), (30.3, 0.0));
-    assert!(f.w > 5.0 && f.w == f.h, "{f:?}");
+    // A square of the printable height of 12 mm tape, narrow quiet zone.
+    assert_eq!((f.w, f.h), (9.9, 9.9));
+    match &h.state().editor.template().element("qr-2").unwrap().kind {
+        ElementKind::Qr(q) => assert_eq!(q.quiet_zone, 2),
+        k => panic!("{}", k.type_name()),
+    }
     assert_eq!(h.state().editor.tool, Tool::Select);
 }
 

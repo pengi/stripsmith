@@ -5,6 +5,7 @@ use egui_phosphor::regular as icon;
 
 use crate::actions::{self, EditAction};
 use crate::files::{self, Action, FileState};
+use crate::issues;
 use crate::mcp_host::HostStatus;
 use crate::prefs::McpPrefs;
 use crate::printer_panel::{self, PanelAction, PrinterPanel};
@@ -67,20 +68,19 @@ pub fn top(
             files::save_as(editor);
         }
         theme::toolbar_separator(ui);
+        let tip = history_tooltip("Undo", info.undo_label.as_deref(), "Ctrl+Z");
         if ui
             .add_enabled(
                 info.can_undo,
-                IconButton::new(icon::ARROW_COUNTER_CLOCKWISE, "Undo (Ctrl+Z)"),
+                IconButton::new(icon::ARROW_COUNTER_CLOCKWISE, &tip),
             )
             .clicked()
         {
             editor.undo();
         }
+        let tip = history_tooltip("Redo", info.redo_label.as_deref(), "Ctrl+Shift+Z");
         if ui
-            .add_enabled(
-                info.can_redo,
-                IconButton::new(icon::ARROW_CLOCKWISE, "Redo (Ctrl+Shift+Z)"),
-            )
+            .add_enabled(info.can_redo, IconButton::new(icon::ARROW_CLOCKWISE, &tip))
             .clicked()
         {
             editor.redo();
@@ -155,6 +155,15 @@ pub fn top(
         });
     });
     out
+}
+
+/// Returns the undo or redo button tooltip, also its accessibility label:
+/// `Undo AI: add name (Ctrl+Z)` with a step label, `Undo (Ctrl+Z)` without.
+pub fn history_tooltip(verb: &str, label: Option<&str>, shortcut: &str) -> String {
+    match label {
+        Some(l) => format!("{verb} {l} ({shortcut})"),
+        None => format!("{verb} ({shortcut})"),
+    }
 }
 
 /// Shows the caret button next to "Open" with the recent files menu.
@@ -250,14 +259,13 @@ pub fn palette(ui: &mut Ui, editor: &mut Editor) {
 /// Shows the status bar.
 pub fn status(
     ui: &mut Ui,
-    editor: &Editor,
+    editor: &mut Editor,
     printers: &mut PrinterPanel,
     settings_state: &mut SettingsState,
     mcp: &McpPrefs,
     mcp_status: &HostStatus,
 ) {
     let p = theme::current(ui);
-    let template = editor.template();
     let weak = |s: String| RichText::new(s).color(p.text_weak).size(12.0);
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
@@ -265,26 +273,14 @@ pub fn status(
         ui.label(
             RichText::new(format!("{}  {}{dirty}", icon::FILE, editor.display_name())).size(12.0),
         );
+        let template = editor.template();
         ui.label(weak(format!("{}  {}", icon::SCROLL, template.tape)));
         ui.label(weak(format!(
             "{}  {:.1} mm",
             icon::RULER,
             template.label_length_mm()
         )));
-        let issues = editor.preview.issue_count;
-        let (color, glyph) = if issues == 0 {
-            (p.text_weak, icon::CHECK_CIRCLE)
-        } else {
-            (p.warn, icon::WARNING)
-        };
-        ui.label(
-            RichText::new(format!(
-                "{glyph}  {issues} issue{}",
-                if issues == 1 { "" } else { "s" }
-            ))
-            .color(color)
-            .size(12.0),
-        );
+        issues::status_button(ui, editor);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             settings::indicator(ui, settings_state, mcp, mcp_status);
             let n = editor.selection.len();

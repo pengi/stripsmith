@@ -7,8 +7,8 @@ use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
-use stripsmith_app::{DocId, Row};
-use stripsmith_model::validate;
+use stripsmith_app::{DocId, ElementFacts, Issue, Row};
+use stripsmith_model::{Severity, validate};
 use stripsmith_render::PreviewOptions;
 
 use crate::data_panel::row_hash;
@@ -34,11 +34,32 @@ pub struct PreviewCache {
     pub data: Row,
     texture: Option<TextureHandle>,
     /// Model validation, missing asset and render issues of the revision.
-    pub issue_count: usize,
+    pub issues: Vec<Issue>,
+    /// Resolved sizes of text, barcode and QR elements in the render.
+    pub facts: Vec<ElementFacts>,
     /// Render failure of the revision, unchanged library message.
     pub error: Option<String>,
     /// Time of the last render and preview conversion, ms.
     pub render_ms: Option<f32>,
+}
+
+impl PreviewCache {
+    /// Returns the issues of element `id`.
+    pub fn issues_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Issue> + 'a {
+        self.issues
+            .iter()
+            .filter(move |i| i.element_id.as_deref() == Some(id))
+    }
+
+    /// Returns whether element `id` has an error-severity issue.
+    pub fn has_error(&self, id: &str) -> bool {
+        self.issues_of(id).any(|i| i.severity == Severity::Error)
+    }
+
+    /// Returns the render facts of element `id`.
+    pub fn facts_of(&self, id: &str) -> Option<&ElementFacts> {
+        self.facts.iter().find(|f| f.element_id == id)
+    }
 }
 
 /// Interaction state of the canvas between frames.
@@ -74,29 +95,44 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
         return;
     }
     editor.preview.key = Some(key);
+    // Panels drawn earlier in this frame show the new issues next frame.
+    ctx.request_repaint();
     editor.preview.error = None;
     editor.preview.data = data.clone();
+    editor.preview.facts.clear();
 
-    let mut issues = editor
+    let mut issues: Vec<Issue> = editor
         .profile()
-        .map(|p| validate(editor.template(), &p, None).len())
-        .unwrap_or(0);
+        .map(|p| {
+            validate(editor.template(), &p, None)
+                .into_iter()
+                .map(Issue::from_validation)
+                .collect()
+        })
+        .unwrap_or_default();
     let started = Instant::now();
     let rendered = {
         let mut ws = editor.ws();
-        issues += ws
-            .document(&editor.doc)
-            .map(|d| d.missing_assets().len())
-            .unwrap_or(0);
+        if let Ok(d) = ws.document(&editor.doc) {
+            issues.extend(d.missing_assets().iter().map(|p| Issue::missing_asset(p)));
+        }
         ws.render_labels(&editor.doc, &[data])
     };
     let cache = &mut editor.preview;
     match rendered {
         Ok(labels) => {
             let Some(label) = labels.into_iter().next() else {
+                cache.issues = issues;
                 return;
             };
-            issues += label.issues.len();
+            issues.extend(
+                label
+                    .issues
+                    .iter()
+                    .cloned()
+                    .map(|i| Issue::from_render(i, None)),
+            );
+            cache.facts = label.facts.clone();
             let img = label.preview(&PreviewOptions {
                 scale: 1.0,
                 show_printable_area: false,
@@ -128,7 +164,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
             cache.render_ms = None;
         }
     }
-    cache.issue_count = issues;
+    cache.issues = issues;
 }
 
 /// Returns the zoom that fits `layout` into `rect` with padding.
@@ -182,6 +218,32 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
 
     paint_label(&painter, &mapping, editor, &p);
     paint_overlays(&painter, &mapping, editor, &p);
+    issue_tooltip(&response, &mapping, editor);
+}
+
+/// Shows the issues of the topmost element with an error under the
+/// pointer as a tooltip.
+fn issue_tooltip(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
+    if editor.canvas.drag.is_some() {
+        return;
+    }
+    let Some(pos) = response.hover_pos() else {
+        return;
+    };
+    let hit = editor
+        .template()
+        .elements
+        .iter()
+        .rev()
+        .filter(|e| editor.preview.has_error(&e.id))
+        .find(|e| mapping.frame_rect(&e.frame).contains(pos));
+    let Some(e) = hit else {
+        return;
+    };
+    let issues: Vec<&Issue> = editor.preview.issues_of(&e.id).collect();
+    response.clone().on_hover_ui_at_pointer(|ui| {
+        crate::issues::list(ui, &issues, 360.0);
+    });
 }
 
 fn zoom_and_scroll(
@@ -303,9 +365,17 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
         .map(|d| d.original.iter().map(|(id, _)| id.as_str()).collect())
         .unwrap_or_default();
     let thin = Stroke::new(1.0, p.frame_outline);
+    let error = Stroke::new(1.5, p.error_outline);
     for e in &template.elements {
-        if !editor.is_selected(&e.id) && !moving.contains(&e.id.as_str()) {
-            frame_stroke(painter, mapping.frame_rect(&e.frame), thin);
+        if moving.contains(&e.id.as_str()) {
+            continue;
+        }
+        let r = mapping.frame_rect(&e.frame);
+        if editor.preview.has_error(&e.id) {
+            // Outside the frame, so a selection outline stays visible.
+            frame_stroke(painter, r.expand(2.0), error);
+        } else if !editor.is_selected(&e.id) {
+            frame_stroke(painter, r, thin);
         }
     }
 

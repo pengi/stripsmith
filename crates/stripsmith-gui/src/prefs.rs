@@ -65,6 +65,11 @@ pub struct McpPrefs {
     pub port: u16,
     /// Registers the printer tools; they consume tape.
     pub allow_print: bool,
+    /// Confines the file paths of the AI's tools to [`McpPrefs::root`].
+    pub restrict_root: bool,
+    /// Folder of [`McpPrefs::restrict_root`]; kept while the restriction
+    /// is off.
+    pub root: Option<PathBuf>,
 }
 
 impl Default for McpPrefs {
@@ -73,7 +78,17 @@ impl Default for McpPrefs {
             enabled: false,
             port: DEFAULT_MCP_PORT,
             allow_print: false,
+            restrict_root: false,
+            root: None,
         }
+    }
+}
+
+impl McpPrefs {
+    /// Returns the folder the AI's file access is confined to, `None`
+    /// when unrestricted.
+    pub fn effective_root(&self) -> Option<PathBuf> {
+        self.root.clone().filter(|_| self.restrict_root)
     }
 }
 
@@ -114,6 +129,20 @@ mod tests {
     }
 
     #[test]
+    fn root_applies_only_when_restricted() {
+        let mut m = McpPrefs {
+            root: Some(PathBuf::from("/labels")),
+            ..McpPrefs::default()
+        };
+        assert_eq!(m.effective_root(), None);
+        m.restrict_root = true;
+        assert_eq!(m.effective_root(), Some(PathBuf::from("/labels")));
+        // Older preferences without the new keys load with defaults.
+        let old: McpPrefs = serde_json::from_str(r#"{"enabled":true,"port":7413}"#).unwrap();
+        assert!(!old.restrict_root && old.root.is_none());
+    }
+
+    #[test]
     fn round_trip() {
         let p = Prefs {
             theme: ThemeChoice::Dark,
@@ -124,6 +153,8 @@ mod tests {
                 enabled: true,
                 port: 8000,
                 allow_print: true,
+                restrict_root: true,
+                root: Some(PathBuf::from("/labels")),
             },
         };
         let s = serde_json::to_string(&p).unwrap();

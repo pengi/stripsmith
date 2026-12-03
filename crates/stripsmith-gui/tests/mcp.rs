@@ -24,6 +24,7 @@ fn start(h: &mut Harness<'_, StripsmithApp>, allow_print: bool) -> String {
         enabled: true,
         port: 0,
         allow_print,
+        ..McpPrefs::default()
     };
     h.step();
     wait_for(h, "endpoint", |a| {

@@ -67,6 +67,8 @@ impl Tool {
 const MIN_DRAG_MM: f64 = 1.0;
 /// Thickness of a line element's frame across the line, mm.
 const LINE_FRAME_MM: f64 = 1.0;
+/// Quiet zone of QR codes the QR tool creates, modules.
+pub const NEW_QR_QUIET_ZONE: u8 = 2;
 /// Image file extensions the renderer decodes.
 pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "svg", "svgz"];
 
@@ -83,8 +85,11 @@ pub fn default_kind(tool: Tool) -> Option<ElementKind> {
             data: "12345678".to_owned(),
             ..BarcodeProps::default()
         }),
+        // Narrow quiet zone: the tape's unprinted edges add to it, and the
+        // modules get more of the frame.
         Tool::Qr => ElementKind::Qr(QrProps {
             data: "stripsmith".to_owned(),
+            quiet_zone: NEW_QR_QUIET_ZONE,
             ..QrProps::default()
         }),
         Tool::Rect => ElementKind::Rect(RectProps::default()),
@@ -94,12 +99,13 @@ pub fn default_kind(tool: Tool) -> Option<ElementKind> {
 
 /// Returns the default frame of a tool's element with its top-left corner
 /// at `(x, y)`, kept inside the printable height `ph` and right of the
-/// leading margin.
+/// leading margin. QR codes get a square of the printable height.
 pub fn default_frame(tool: Tool, x: f64, y: f64, ph: f64) -> Frame {
     let (w, h) = match tool {
         Tool::Text => (20.0, ph.min(6.0)),
         Tool::Barcode => (25.0, ph.min(8.0)),
-        Tool::Qr | Tool::Image => (ph.min(10.0), ph.min(10.0)),
+        Tool::Qr => (ph, ph),
+        Tool::Image => (ph.min(10.0), ph.min(10.0)),
         Tool::Rect => (12.0, ph.min(6.0)),
         Tool::Line => (15.0, LINE_FRAME_MM),
         Tool::Select => (10.0, ph.min(5.0)),
@@ -285,8 +291,10 @@ mod tests {
 
     #[test]
     fn default_frame_stays_printable() {
-        let f = default_frame(Tool::Qr, -3.0, 8.0, 9.0);
-        assert_eq!((f.x, f.y, f.w, f.h), (0.0, 0.0, 9.0, 9.0));
+        let f = default_frame(Tool::Qr, -3.0, 8.0, 9.9);
+        assert_eq!((f.x, f.y, f.w, f.h), (0.0, 0.0, 9.9, 9.9));
+        let f = default_frame(Tool::Image, 1.0, 8.0, 15.8);
+        assert_eq!((f.x, f.y, f.w, f.h), (1.0, 5.8, 10.0, 10.0));
         let f = default_frame(Tool::Text, 4.04, 2.0, 9.0);
         assert_eq!((f.x, f.y), (4.0, 2.0));
     }

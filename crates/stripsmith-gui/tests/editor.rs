@@ -17,7 +17,7 @@ fn sample_opens_and_renders() {
     assert_eq!(t.elements.len(), 3);
     assert!(app.editor.errors.is_empty(), "{:?}", app.editor.errors);
     assert_eq!(app.editor.preview.error, None);
-    assert_eq!(app.editor.preview.issue_count, 0);
+    assert!(app.editor.preview.issues.is_empty());
     assert!(!app.editor.is_dirty());
     assert_eq!(app.title(), "sample.strip — stripsmith");
     // The label fits inside the canvas after the initial fit.

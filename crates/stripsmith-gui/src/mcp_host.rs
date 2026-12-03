@@ -8,6 +8,7 @@
 //! behind the UI) and wakes the UI on a change.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -23,9 +24,10 @@ pub const WATCH_INTERVAL: Duration = Duration::from_millis(200);
 /// Time the server gets to end its sessions when it stops.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Returns the command that registers the endpoint with Claude Code.
+/// Returns the command that registers the endpoint with Claude Code for
+/// all of the user's projects.
 pub fn setup_command(url: &str) -> String {
-    format!("claude mcp add --transport http stripsmith {url}")
+    format!("claude mcp add --scope user --transport http stripsmith {url}")
 }
 
 /// Returns the endpoint URL for `port` on the loopback address.
@@ -61,6 +63,7 @@ struct Running {
     port: u16,
     allow_print: bool,
     printer: Option<String>,
+    root: Option<PathBuf>,
 }
 
 /// MCP endpoint host; at most one server at a time.
@@ -95,6 +98,7 @@ impl McpHost {
             port: prefs.port,
             allow_print: prefs.allow_print,
             printer: prefs.allow_print.then_some(printer).flatten(),
+            root: prefs.effective_root(),
         });
         if want == self.running {
             return;
@@ -119,7 +123,7 @@ impl McpHost {
         let options = ServerOptions {
             allow_print: run.allow_print,
             printer: run.printer.clone(),
-            root: None,
+            root: run.root.clone(),
             host_editor: true,
         };
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, run.port));
@@ -256,7 +260,7 @@ mod tests {
     fn setup_command_names_endpoint() {
         assert_eq!(
             setup_command(&url_for(7413)),
-            "claude mcp add --transport http stripsmith http://127.0.0.1:7413/mcp"
+            "claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp"
         );
     }
 }
