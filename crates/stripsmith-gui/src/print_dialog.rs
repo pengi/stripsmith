@@ -342,6 +342,7 @@ fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, in
                     scale: 1.0,
                     show_printable_area: false,
                     show_margins: false,
+                    show_frames: false,
                 });
                 let size = [img.width() as usize, img.height() as usize];
                 let max = ctx.input(|i| i.max_texture_side);

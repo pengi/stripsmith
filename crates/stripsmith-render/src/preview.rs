@@ -16,6 +16,9 @@ pub struct PreviewOptions {
     pub show_printable_area: bool,
     /// Marks the leading and trailing margins.
     pub show_margins: bool,
+    /// Outlines every element frame, so elements that draw nothing (an
+    /// image without an asset, empty text) still show where they sit.
+    pub show_frames: bool,
 }
 
 impl Default for PreviewOptions {
@@ -24,12 +27,14 @@ impl Default for PreviewOptions {
             scale: 4.0,
             show_printable_area: false,
             show_margins: false,
+            show_frames: false,
         }
     }
 }
 
 const PRINTABLE_OUTLINE: [u8; 4] = [0, 140, 255, 170];
 const MARGIN_MARK: [u8; 4] = [230, 0, 120, 190];
+const FRAME_OUTLINE: [u8; 4] = [0, 170, 80, 200];
 const CLEAR_LIGHT: [u8; 3] = [246, 246, 246];
 const CLEAR_DARK: [u8; 3] = [222, 222, 222];
 
@@ -74,6 +79,29 @@ fn blend(img: &mut RgbaImage, x: u32, y: u32, c: [u8; 4]) {
     let a = u32::from(c[3]);
     for i in 0..3 {
         p.0[i] = ((u32::from(c[i]) * a + u32::from(p.0[i]) * (255 - a)) / 255) as u8;
+    }
+}
+
+/// Draws a one-pixel rectangle outline through the corners `a` and `b`
+/// (inclusive), clipped to the image.
+fn outline(img: &mut RgbaImage, a: (u32, u32), b: (u32, u32), c: [u8; 4]) {
+    let w = img.width().saturating_sub(1);
+    let h = img.height().saturating_sub(1);
+    if a.0 > w || a.1 > h {
+        return;
+    }
+    let (x1, y1) = (b.0.min(w), b.1.min(h));
+    for x in a.0..=x1 {
+        blend(img, x, a.1, c);
+        if y1 != a.1 && b.1 <= h {
+            blend(img, x, y1, c);
+        }
+    }
+    for y in a.1 + 1..y1 {
+        blend(img, a.0, y, c);
+        if x1 != a.0 && b.0 <= w {
+            blend(img, x1, y, c);
+        }
     }
 }
 
@@ -122,6 +150,16 @@ pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
             if label.bitmap.get(line, pin) {
                 img.put_pixel(px, py, Rgba([ink[0], ink[1], ink[2], 255]));
             }
+        }
+    }
+
+    if opts.show_frames {
+        for f in &label.frames {
+            let x0 = (f.x0 * sx).round().max(0.0) as u32;
+            let x1 = ((f.x1 * sx).round() as u32).saturating_sub(1);
+            let y0 = (top + f.y0 * scale).round().max(0.0) as u32;
+            let y1 = ((top + f.y1 * scale).round() as u32).saturating_sub(1);
+            outline(&mut img, (x0, y0), (x1.max(x0), y1.max(y0)), FRAME_OUTLINE);
         }
     }
 

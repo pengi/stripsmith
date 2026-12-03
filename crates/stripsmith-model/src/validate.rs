@@ -6,13 +6,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::binding::placeholders;
 use crate::element::{Element, ElementKind, FontSize, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE};
-use crate::profile::DeviceProfile;
+use crate::profile::{DeviceProfile, ceil_mm, floor_mm};
 use crate::tape::{TapeFamily, TapeSpec};
 use crate::template::{LabelLength, Template, is_valid_field_name};
 
 /// Slack for float comparisons against the printable area, in mm. Frames
 /// produced by `convert_to_tape` land on the boundary up to rounding error.
 const EPS_MM: f64 = 1e-6;
+
+/// Formats an upper limit in mm, rounded down to 0.01 mm like the reported
+/// printable height.
+fn upper(limit: f64) -> String {
+    format!("{:.2}", floor_mm(limit))
+}
+
+/// Formats a lower limit in mm, rounded up to 0.01 mm.
+fn lower(limit: f64) -> String {
+    format!("{:.2}", ceil_mm(limit))
+}
+
+/// Formats a value in mm that lies past `limit`, rounded away from it to
+/// 0.01 mm, so the message never shows it equal to the limit.
+fn past(value: f64, limit: f64) -> String {
+    let rounded = if value > limit {
+        ceil_mm(value)
+    } else {
+        floor_mm(value)
+    };
+    format!("{rounded:.2}")
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
@@ -192,7 +214,11 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
                 c.warning(
                     IssueCode::MarginBelowMinimum,
                     None,
-                    format!("Expected {edge} margin at least {min} mm, got {mm} mm"),
+                    format!(
+                        "Expected {edge} margin at least {} mm, got {} mm",
+                        lower(min),
+                        past(mm, min)
+                    ),
                 );
             }
         }
@@ -274,7 +300,12 @@ fn check_length(c: &mut Collector, t: &Template, profile: &DeviceProfile) {
         c.error(
             IssueCode::LengthOutOfRange,
             None,
-            format!("Expected label length {min} to {max} mm, got {len} mm"),
+            format!(
+                "Expected label length {} to {} mm, got {} mm",
+                lower(min),
+                upper(max),
+                past(len, if len < min { min } else { max })
+            ),
         );
     }
     let LabelLength::Auto { min_mm } = t.length else {
@@ -284,7 +315,10 @@ fn check_length(c: &mut Collector, t: &Template, profile: &DeviceProfile) {
         c.error(
             IssueCode::InvalidProperty,
             None,
-            format!("Invalid minimum length {min_mm} mm, expected non-negative"),
+            format!(
+                "Invalid minimum length {} mm, expected non-negative",
+                past(min_mm, 0.0)
+            ),
         );
     }
 }
@@ -304,32 +338,36 @@ fn check_geometry(
             id,
             format!(
                 "Invalid size of `{}`: {} x {} mm, expected positive",
-                e.id, f.w, f.h
+                e.id,
+                past(f.w, 0.0),
+                past(f.h, 0.0)
             ),
         );
         return;
     }
     let mut outside = Vec::new();
     if f.x < -EPS_MM {
-        outside.push(format!("left edge at {} mm", f.x));
+        outside.push(format!("left edge at {} mm", past(f.x, 0.0)));
     }
     if f.y < -EPS_MM {
-        outside.push(format!("top edge at {} mm", f.y));
+        outside.push(format!("top edge at {} mm", past(f.y, 0.0)));
     }
     if let Some(h) = printable_h
         && f.bottom() > h + EPS_MM
     {
         outside.push(format!(
-            "bottom edge at {} mm, printable height {h} mm",
-            f.bottom()
+            "bottom edge at {} mm, printable height {} mm",
+            past(f.bottom(), h),
+            upper(h)
         ));
     }
     if let Some(len) = content_len
         && f.right() > len + EPS_MM
     {
         outside.push(format!(
-            "right edge at {} mm, content length {len} mm",
-            f.right()
+            "right edge at {} mm, content length {} mm",
+            past(f.right(), len),
+            upper(len)
         ));
     }
     if !outside.is_empty() {

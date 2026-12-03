@@ -2,19 +2,21 @@
 //! 127.0.0.1, on the GUI's own shared workspace, so an AI client edits the
 //! open document live.
 //!
-//! The server runs on a tokio runtime in a background thread. Tool calls
+//! The server runs on a tokio runtime in a background thread. Only a port
+//! change, or turning the endpoint off and on, restarts it; printing, the
+//! default printer and the root folder are [`SharedOptions`] the running
+//! server reads per call, so AI sessions survive those changes. Tool calls
 //! lock the workspace per call; a watcher task polls the workspace
 //! revisions every [`WATCH_INTERVAL`] (with `try_lock`, so it never waits
 //! behind the UI) and wakes the UI on a change.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::egui;
-use stripsmith_mcp::{ServerOptions, SharedWorkspace, http_url, serve_http};
+use stripsmith_mcp::{ServerOptions, SharedOptions, SharedWorkspace, http_url, serve_http};
 use tokio::sync::oneshot;
 
 use crate::prefs::McpPrefs;
@@ -57,13 +59,13 @@ struct Shared {
     status: HostStatus,
 }
 
-/// Settings the running server was started with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The current server: its port and the options its sessions read.
 struct Running {
     port: u16,
-    allow_print: bool,
-    printer: Option<String>,
-    root: Option<PathBuf>,
+    /// Last values pushed to `options`; compared each frame so the options
+    /// lock is taken only on a change.
+    applied: ServerOptions,
+    options: SharedOptions,
 }
 
 /// MCP endpoint host; at most one server at a time.
@@ -85,8 +87,14 @@ impl McpHost {
             .clone()
     }
 
-    /// Starts, restarts or stops the server to follow `prefs`. `printer`
-    /// is the default printer of the print tools.
+    /// Returns the options of the current server, if one runs.
+    pub fn options(&self) -> Option<&SharedOptions> {
+        self.running.as_ref().map(|r| &r.options)
+    }
+
+    /// Follows `prefs`: starts or stops the server, restarts it on a port
+    /// change, and updates the options of the running server in place.
+    /// `printer` is the default printer of the print tools.
     pub fn apply(
         &mut self,
         ctx: &egui::Context,
@@ -94,22 +102,35 @@ impl McpHost {
         prefs: &McpPrefs,
         printer: Option<String>,
     ) {
-        let want = prefs.enabled.then(|| Running {
-            port: prefs.port,
+        let want = ServerOptions {
             allow_print: prefs.allow_print,
             printer: prefs.allow_print.then_some(printer).flatten(),
             root: prefs.effective_root(),
-        });
-        if want == self.running {
-            return;
-        }
-        self.stop();
-        if let Some(r) = want {
-            self.start(ctx, ws, r);
+            host_editor: true,
+        };
+        let port = prefs.enabled.then_some(prefs.port);
+        match (&mut self.running, port) {
+            (Some(run), Some(port)) if run.port == port => {
+                if run.applied != want {
+                    // Printer and root first: a session told that the
+                    // print tools appeared reads the new default printer.
+                    run.options.set_printer(want.printer.clone());
+                    run.options.set_root(want.root.clone());
+                    run.options.set_allow_print(want.allow_print);
+                    run.applied = want;
+                }
+            }
+            (None, None) => {}
+            (_, port) => {
+                self.stop();
+                if let Some(port) = port {
+                    self.start(ctx, ws, port, want);
+                }
+            }
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context, ws: &SharedWorkspace, run: Running) {
+    fn start(&mut self, ctx: &egui::Context, ws: &SharedWorkspace, port: u16, want: ServerOptions) {
         let generation = self.next_generation(HostStatus::Starting);
         let (tx, rx) = oneshot::channel();
         let status = Status {
@@ -120,13 +141,9 @@ impl McpHost {
         let ws = ws.clone();
         let ctx = ctx.clone();
         let previous = self.thread.take();
-        let options = ServerOptions {
-            allow_print: run.allow_print,
-            printer: run.printer.clone(),
-            root: run.root.clone(),
-            host_editor: true,
-        };
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, run.port));
+        let options = SharedOptions::new(want.clone());
+        let server_options = options.clone();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         self.thread = Some(
             std::thread::Builder::new()
                 .name("stripsmith-mcp".to_owned())
@@ -135,12 +152,16 @@ impl McpHost {
                     if let Some(t) = previous {
                         let _ = t.join();
                     }
-                    serve(ctx, ws, options, addr, &status, rx);
+                    serve(ctx, ws, server_options, addr, &status, rx);
                 })
                 .expect("spawning a thread succeeds"),
         );
         self.stop = Some(tx);
-        self.running = Some(run);
+        self.running = Some(Running {
+            port,
+            applied: want,
+            options,
+        });
     }
 
     /// Stops the server without waiting for it; a later start waits.
@@ -192,7 +213,7 @@ impl Status {
 fn serve(
     ctx: egui::Context,
     ws: SharedWorkspace,
-    options: ServerOptions,
+    options: SharedOptions,
     addr: SocketAddr,
     status: &Status,
     stop: oneshot::Receiver<()>,

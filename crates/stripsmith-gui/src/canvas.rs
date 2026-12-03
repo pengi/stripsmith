@@ -137,6 +137,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
                 scale: 1.0,
                 show_printable_area: false,
                 show_margins: false,
+                show_frames: false,
             });
             cache.render_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
             let size = [img.width() as usize, img.height() as usize];

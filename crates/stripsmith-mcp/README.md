@@ -1,9 +1,36 @@
 # stripsmith-mcp
 
-MCP server (stdio) for designing, previewing and printing stripsmith label
-templates. Built on the `rmcp` SDK.
+MCP server for designing, previewing and printing stripsmith label
+templates. Built on the `rmcp` SDK. It runs as a stdio binary, or inside
+the stripsmith editor over streamable HTTP.
 
-## Registration
+## Editor endpoint (GUI)
+
+The editor serves the same tools on `http://127.0.0.1:7413/mcp`, on the
+document open in its window: the AI's edits appear live and the user
+undoes them there.
+
+1. Start the editor (`stripsmith-gui`).
+2. In its settings, turn on the MCP endpoint (port 7413 by default).
+   Optionally allow the AI to print and confine its file paths to a folder.
+3. Register the endpoint with Claude Code once:
+
+   ```sh
+   claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp
+   ```
+
+   `--scope user` registers the server for all projects; the default
+   `local` scope registers it only for the current directory.
+
+Start the editor before the AI session, so the client finds the endpoint
+when it connects at session start.
+
+"Allow AI to print" and the root folder apply to connected sessions
+without reconnecting: the server adds or removes the printer tools and
+sends `notifications/tools/list_changed`, so the client's tool list
+updates. Changing the port restarts the endpoint and ends open sessions.
+
+## Registration (stdio)
 
 ```sh
 cargo build --release -p stripsmith-mcp
@@ -15,7 +42,7 @@ Options:
 
 | Option | Effect |
 | --- | --- |
-| `--allow-print` | Registers the printer tools. Without it the server can design and preview but not spend tape. |
+| `--allow-print` | Offers the printer tools. Without it the server can design and preview but not spend tape. |
 | `--printer NAME\|URI` | Default printer of the printer tools. |
 | `--root DIR` | Confines the paths of `open_template`, `save_template`, `list_templates` and `add_asset` to `DIR`; relative paths start there. |
 
@@ -31,9 +58,10 @@ Documents: `open_template {path}`, `new_template {tape_width_mm, name?}`,
 dots, dpi, content length of a fixed-length label).
 
 Editing: `apply_commands {doc, commands, label?, expected_revision?}` (one
-undo step, all or nothing). Each step carries the undo label `AI: <label>`,
-or `AI edit` without one; `expected_revision` refuses the change with
-`[conflict error]` when the document is at another revision. `undo {doc}`,
+undo step, all or nothing). Each step carries the undo label `AI: <label>`
+(the server adds the prefix, once), or `AI edit` without one;
+`expected_revision` refuses the change with `[conflict error]` when the
+document is at another revision. `undo {doc}`,
 `redo {doc}`.
 
 Editor window: a host with an editor window (the GUI, `ServerOptions
@@ -51,19 +79,23 @@ Tapes: `list_tape_products {search?}` lists cassettes by order code
 directory); read-only, no printer contact.
 
 Output: `render_preview {doc, data?, scale?, overlays?}` returns a PNG image
+(`overlays` outlines the printable area, the margins and every element
+frame, also of elements that draw nothing)
 and a JSON block with `length_mm`, issues, `layout` and the resolved size of
 each text, barcode and QR element (`elements`); `validate {doc, data?,
 tape?}` returns `issues` and the element sizes per data row (`rows`).
 
-Every tool has a `title`. `list_documents`, `list_fonts`,
-`list_tape_products` and `validate` declare an `outputSchema` and return
-`structuredContent` besides the JSON text. `render_preview` returns content
-only: some clients show only `structuredContent` when present, which would
+Every tool has a `title`. `open_template`, `new_template`,
+`get_template`, `apply_commands`, `show_in_editor`, `list_documents`,
+`list_fonts`, `list_tape_products` and `validate` declare an
+`outputSchema` and return `structuredContent` besides the JSON text.
+`render_preview` returns content only: some clients show only `structuredContent` when present, which would
 drop the image.
 
-Printer tools (only with `--allow-print`; annotated destructive and
-open-world): `printer_status` (state, reasons and the tape detected from
-the printer's status block), `set_loaded_tape {product?, width_mm?, media?,
+Printer tools (listed and callable only while printing is allowed;
+annotated destructive and open-world; a call while printing is not allowed
+fails with `[mcp error]`): `printer_status` (state, reasons and the tape
+detected from the printer's status block), `set_loaded_tape {product?, width_mm?, media?,
 tape_color?, text_color?}` (fallback when no status block is served),
 `start_session`,
 `print_labels {doc, rows?, printer?, full_cut?}`, `finish_session
@@ -76,3 +108,9 @@ Failures are tool errors with text `[code]: message`, e.g.
 
 `stripsmith_mcp::server(workspace, options)` returns a handler over a shared
 `Arc<Mutex<Workspace>>`; serve it on any rmcp transport.
+`serve_http(workspace, options, addr)` serves it over streamable HTTP.
+Pass a `SharedOptions` (or take `HttpEndpoint::options()`) to change
+`allow_print`, `printer` and `root` while the server runs; every session
+reads them per call. The server declares `tools.listChanged` and notifies
+initialized sessions, and `subscriptions/listen` streams (protocol
+2026-07-28), when printing is toggled.

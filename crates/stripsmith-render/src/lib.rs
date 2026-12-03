@@ -81,6 +81,21 @@ pub struct RenderedLabel {
     pub issues: Vec<RenderIssue>,
     /// Resolved sizes of text, barcode and QR elements, in z-order.
     pub facts: Vec<ElementFacts>,
+    /// Frames of all elements with a finite frame, in z-order, for
+    /// preview overlays; elements that draw nothing have one too.
+    pub frames: Vec<FrameDots>,
+}
+
+/// Element frame in dots, unrounded: `x` in raster lines from the start of
+/// the label (leading margin included), `y` in pins from the top of the
+/// printable area.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameDots {
+    pub element_id: String,
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
 }
 
 impl RenderedLabel {
@@ -190,6 +205,25 @@ impl Renderer {
             px_per_pt: f64::from(profile.dpi_y) / 72.0,
         };
         let mut facts = Vec::new();
+        let frames = t
+            .elements
+            .iter()
+            .filter_map(|e| {
+                let f = &e.frame;
+                let leading = t.margins.leading_mm;
+                let d = FrameDots {
+                    element_id: e.id.clone(),
+                    x0: profile.x_mm_to_dots(leading + f.x),
+                    y0: profile.y_mm_to_dots(f.y),
+                    x1: profile.x_mm_to_dots(leading + f.right()),
+                    y1: profile.y_mm_to_dots(f.bottom()),
+                };
+                [d.x0, d.y0, d.x1, d.y1]
+                    .iter()
+                    .all(|v| v.is_finite())
+                    .then_some(d)
+            })
+            .collect();
         // Binding keeps the element order, so the source element of each
         // bound one sits at the same index.
         for (element, source) in t.elements.iter().zip(&template.elements) {
@@ -223,6 +257,7 @@ impl Renderer {
             },
             issues,
             facts,
+            frames,
         })
     }
 

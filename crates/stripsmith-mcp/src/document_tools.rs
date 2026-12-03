@@ -11,16 +11,31 @@ use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stripsmith_app::{
-    AppError, ApplyOptions, DocumentInfo, ElementFacts, Issue, LayoutFacts, PreviewRequest, Row,
-    ValidateOutcome,
+    AppError, ApplyOptions, DocId, DocumentInfo, ElementFacts, Issue, LayoutFacts, PreviewRequest,
+    Row, ValidateOutcome,
 };
-use stripsmith_model::{Command, TapeProduct, TapeSpec, Template, command_schema, template_schema};
+use stripsmith_model::{
+    Command, LabelLength, TapeProduct, TapeSpec, Template, command_schema, template_schema,
+};
 
 use crate::StripsmithServer;
 use crate::util::{Res, ToolError, confine, json_content, reply, reply_blocks, reply_structured};
 
 /// Undo label of an edit without its own label.
 const AI_EDIT_LABEL: &str = "AI edit";
+/// Prefix of the undo labels of agent edits.
+const AI_PREFIX: &str = "AI: ";
+
+/// Returns the undo label of an agent edit: `AI: <label>`, or the label
+/// as given when it already carries the prefix (any case), so a client
+/// that adds it itself does not get `AI: AI: ...`.
+fn ai_label(label: Option<&str>) -> String {
+    match label.map(str::trim) {
+        Some("") | None => AI_EDIT_LABEL.to_owned(),
+        Some(l) if l.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("ai:")) => l.to_owned(),
+        Some(l) => format!("{AI_PREFIX}{l}"),
+    }
+}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct OpenParams {
@@ -82,8 +97,9 @@ pub struct ApplyParams {
     /// Commands applied in order as one undo step. All or nothing: if one
     /// fails, the template stays unchanged.
     commands: Vec<Command>,
-    /// Short description of the change, e.g. `add name text`; the user's
-    /// undo history shows it as `AI: <label>`.
+    /// Short description of the change, e.g. `add name text`. The server
+    /// adds the `AI: ` prefix (the user's undo history shows `AI: add name
+    /// text`); do not add it yourself.
     label: Option<String>,
     /// Refuses the change unless the document is at this revision (from
     /// list_documents, get_template or the last apply_commands), so edits
@@ -143,19 +159,111 @@ pub struct ValidateParams {
     tape: Option<TapeSpec>,
 }
 
-/// Summarises a template for `open_template`.
-fn summary(t: &Template) -> Value {
-    json!({
-        "name": t.name,
-        "tape": t.tape,
-        "length": t.length,
-        "fields": t.fields.iter().map(|f| json!({
-            "name": f.name, "default": f.default, "required": f.required,
-        })).collect::<Vec<_>>(),
-        "elements": t.elements.iter().map(|e| json!({
-            "id": e.id, "type": e.kind.type_name(), "name": e.name,
-        })).collect::<Vec<_>>(),
-    })
+/// Output of `open_template`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Opened {
+    /// Document id for the other tools.
+    doc: DocId,
+    summary: TemplateSummary,
+}
+
+/// Overview of a template; get_template returns all of it.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct TemplateSummary {
+    name: String,
+    tape: TapeSpec,
+    length: LabelLength,
+    fields: Vec<FieldSummary>,
+    elements: Vec<ElementSummary>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct FieldSummary {
+    name: String,
+    default: Option<String>,
+    required: bool,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct ElementSummary {
+    id: String,
+    /// Element kind: text, barcode, qr, image, rect or line.
+    #[serde(rename = "type")]
+    kind: String,
+    name: Option<String>,
+}
+
+impl TemplateSummary {
+    fn of(t: &Template) -> Self {
+        Self {
+            name: t.name.clone(),
+            tape: t.tape.clone(),
+            length: t.length,
+            fields: t
+                .fields
+                .iter()
+                .map(|f| FieldSummary {
+                    name: f.name.clone(),
+                    default: f.default.clone(),
+                    required: f.required,
+                })
+                .collect(),
+            elements: t
+                .elements
+                .iter()
+                .map(|e| ElementSummary {
+                    id: e.id.clone(),
+                    kind: e.kind.type_name().to_owned(),
+                    name: e.name.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Output of `new_template`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Created {
+    doc: DocId,
+    /// Printable area; absent for a width the device does not support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<LayoutFacts>,
+}
+
+/// Output of `get_template`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct TemplateRead {
+    doc: DocId,
+    /// Pass as `expected_revision` to apply_commands.
+    revision: u64,
+    template: Template,
+    /// Printable area; absent for a tape the device does not support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<LayoutFacts>,
+    /// Element ids the user selected; only for the editor document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<Vec<String>>,
+}
+
+/// Output of `apply_commands`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Applied {
+    /// Ids of the elements the commands added, in z-order.
+    new_element_ids: Vec<String>,
+    /// Validation issues after the change.
+    issues: Vec<Issue>,
+    /// New revision of the document.
+    revision: u64,
+}
+
+/// Output of `show_in_editor`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct Shown {
+    /// Document now in the editor window.
+    editor: DocId,
+    /// Previous editor document, now closed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed: Option<DocId>,
 }
 
 /// Classifies a directory entry as a template, if it is one.
@@ -225,19 +333,12 @@ pub struct PreviewInfo {
     elements: Vec<ElementFacts>,
 }
 
-/// Returns `object` with `key` set to `value` when there is one.
-fn with_opt<T: Serialize>(mut object: Value, key: &str, value: Option<T>) -> Value {
-    if let Some(v) = value {
-        object[key] = json!(v);
-    }
-    object
-}
-
 #[tool_router(router = document_router, vis = "pub(crate)")]
 impl StripsmithServer {
     #[tool(
         title = "Open label template",
         description = "Opens a label template and returns its document id plus a summary (name, tape, length, fields, element ids and types). Accepts a .strip file, a bundle directory or a bare .json template.",
+        output_schema = schema_for_output::<Opened>(),
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -245,18 +346,19 @@ impl StripsmithServer {
         )
     )]
     fn open_template(&self, Parameters(p): Parameters<OpenParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
-            let path = confine(self.options.root.as_deref(), &p.path)?;
+        reply_structured((|| -> Res<_> {
+            let path = confine(self.root().as_deref(), &p.path)?;
             let mut ws = self.lock();
             let id = ws.open(&path)?;
-            let summary = summary(ws.template(&id)?);
-            Ok(json!({ "doc": id, "summary": summary }))
+            let summary = TemplateSummary::of(ws.template(&id)?);
+            Ok(Opened { doc: id, summary })
         })())
     }
 
     #[tool(
         title = "Create label template",
         description = "Creates an empty, unsaved template for laminated tape of the given width and returns its document id and the printable area (`layout`: printable_height_mm, printable_dots, dpi). Add content with apply_commands.",
+        output_schema = schema_for_output::<Created>(),
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -264,7 +366,7 @@ impl StripsmithServer {
         )
     )]
     fn new_template(&self, Parameters(p): Parameters<NewParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
+        reply_structured((|| -> Res<_> {
             if !(p.tape_width_mm > 0.0 && p.tape_width_mm.is_finite()) {
                 return Err(ToolError::Mcp(format!(
                     "Invalid tape_width_mm {}, expected above 0",
@@ -276,7 +378,7 @@ impl StripsmithServer {
             // A width the device does not support has no printable area;
             // validate reports the width.
             let layout = ws.layout(&id).ok();
-            Ok(with_opt(json!({ "doc": id }), "layout", layout))
+            Ok(Created { doc: id, layout })
         })())
     }
 
@@ -295,7 +397,7 @@ impl StripsmithServer {
             let path = p
                 .path
                 .as_deref()
-                .map(|s| confine(self.options.root.as_deref(), s))
+                .map(|s| confine(self.root().as_deref(), s))
                 .transpose()?;
             let written = self.lock().save(&Self::doc_id(&p.doc), path.as_deref())?;
             Ok(json!({ "path": written.display().to_string() }))
@@ -338,7 +440,7 @@ impl StripsmithServer {
     )]
     fn list_templates(&self, Parameters(p): Parameters<ListTemplatesParams>) -> CallToolResult {
         reply((|| -> Res<_> {
-            let dir = confine(self.options.root.as_deref(), &p.dir)?;
+            let dir = confine(self.root().as_deref(), &p.dir)?;
             let entries = std::fs::read_dir(&dir).map_err(|e| AppError::io(&dir, e))?;
             let mut found: Vec<(String, &'static str)> = entries
                 .filter_map(Result::ok)
@@ -358,21 +460,21 @@ impl StripsmithServer {
     #[tool(
         title = "Read label template",
         description = "Returns the document's id (`doc`), `revision`, `template` as JSON in the file format described by get_schema `template`, and the printable area (`layout`: printable_height_mm, printable_dots, dpi, and content_length_mm for a fixed length). For the document in the editor window also `selection`, the element ids the user selected there.",
+        output_schema = schema_for_output::<TemplateRead>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn get_template(&self, Parameters(p): Parameters<DocParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
+        reply_structured((|| -> Res<_> {
             let ws = self.lock();
             let id = ws.resolve(&Self::doc_id(&p.doc))?;
             let doc = &ws.document(&id)?.document;
-            let out = json!({
-                "doc": id,
-                "revision": doc.revision(),
-                "template": doc.template,
-            });
-            let out = with_opt(out, "layout", ws.layout(&id).ok());
-            let selection = (ws.editor() == Some(&id)).then(|| ws.editor_selection());
-            Ok(with_opt(out, "selection", selection))
+            Ok(TemplateRead {
+                revision: doc.revision(),
+                template: doc.template.clone(),
+                layout: ws.layout(&id).ok(),
+                selection: (ws.editor() == Some(&id)).then(|| ws.editor_selection().to_vec()),
+                doc: id,
+            })
         })())
     }
 
@@ -390,13 +492,14 @@ impl StripsmithServer {
 
     #[tool(
         title = "Edit label template",
-        description = "Applies commands to a document as one undo step; all or nothing. `label` names the step in the user's undo history; `expected_revision` refuses the change when the document is at another revision. Returns new_element_ids, validation issues and the new revision. Each command is an object with an `op`. Examples: \
+        description = "Applies commands to a document as one undo step; all or nothing. `label` names the step in the user's undo history (the server prefixes `AI: `); `expected_revision` refuses the change when the document is at another revision. Returns new_element_ids, validation issues and the new revision. Each command is an object with an `op`. Examples: \
 {\"op\":\"add_element\",\"kind\":{\"type\":\"text\",\"content\":\"Hello {{ name }}\",\"size\":{\"mode\":\"points\",\"pt\":14}},\"frame\":{\"x\":0,\"y\":0,\"w\":30,\"h\":8}} \
 adds a text element (kinds: text, barcode, qr, image, rect, line; `{{ field }}` placeholders need an add_field command); \
 {\"op\":\"set_frame\",\"id\":\"text-1\",\"frame\":{\"x\":2,\"y\":1,\"w\":40,\"h\":6,\"rotation\":\"r0\"}} \
 moves and resizes an element (mm; x along the tape, y across); \
 {\"op\":\"update_element\",\"id\":\"text-1\",\"properties\":{\"content\":\"New\",\"align_h\":\"center\"}} \
 merges a JSON merge patch into the element's properties (null resets a key). Other ops: remove_element, move_element, add_field, set_tape, set_length, set_margins and more; see get_schema `command`.",
+        output_schema = schema_for_output::<Applied>(),
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -404,26 +507,22 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
         )
     )]
     fn apply_commands(&self, Parameters(p): Parameters<ApplyParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
+        reply_structured((|| -> Res<_> {
             // Agent edits are always labelled, so the user can tell them
             // from their own in the undo history.
-            let label = match p.label.as_deref().map(str::trim) {
-                Some(l) if !l.is_empty() => format!("AI: {l}"),
-                _ => AI_EDIT_LABEL.to_owned(),
-            };
             let options = ApplyOptions {
-                label: Some(label),
+                label: Some(ai_label(p.label.as_deref())),
                 expected_revision: p.expected_revision,
             };
             let mut ws = self.lock();
             let id = ws.resolve(&Self::doc_id(&p.doc))?;
             let outcome = ws.apply_with(&id, p.commands, options)?;
             let revision = ws.document(&id)?.document.revision();
-            Ok(json!({
-                "new_element_ids": outcome.new_element_ids,
-                "issues": outcome.issues,
-                "revision": revision,
-            }))
+            Ok(Applied {
+                new_element_ids: outcome.new_element_ids,
+                issues: outcome.issues,
+                revision,
+            })
         })())
     }
 
@@ -470,7 +569,7 @@ merges a JSON merge patch into the element's properties (null resets a key). Oth
     )]
     fn add_asset(&self, Parameters(p): Parameters<AddAssetParams>) -> CallToolResult {
         reply((|| -> Res<_> {
-            let file = confine(self.options.root.as_deref(), &p.file)?;
+            let file = confine(self.root().as_deref(), &p.file)?;
             let bytes = std::fs::read(&file).map_err(|e| AppError::io(&file, e))?;
             let size = bytes.len();
             self.lock()
@@ -589,6 +688,7 @@ impl StripsmithServer {
     #[tool(
         title = "Show document in editor window",
         description = "Moves the document into the user's editor window, e.g. after new_template or open_template; it becomes the `editor` document. Refused while the window's document has unsaved changes: ask the user to save or discard them. The previous (saved) document closes. Returns the document now shown (`editor`) and the closed one (`closed`).",
+        output_schema = schema_for_output::<Shown>(),
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -597,13 +697,32 @@ impl StripsmithServer {
         )
     )]
     fn show_in_editor(&self, Parameters(p): Parameters<DocParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
+        reply_structured((|| -> Res<_> {
             let mut ws = self.lock();
             let previous = ws.editor().cloned();
             let target = ws.resolve(&Self::doc_id(&p.doc))?;
             ws.show_in_editor(&target)?;
             let closed = previous.filter(|prev| *prev != target);
-            Ok(with_opt(json!({ "editor": target }), "closed", closed))
+            Ok(Shown {
+                editor: target,
+                closed,
+            })
         })())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_label_adds_prefix_once() {
+        assert_eq!(ai_label(Some("nudge")), "AI: nudge");
+        assert_eq!(ai_label(Some("  AI: nudge ")), "AI: nudge");
+        assert_eq!(ai_label(Some("ai:nudge")), "ai:nudge");
+        assert_eq!(ai_label(Some("Aim text")), "AI: Aim text");
+        assert_eq!(ai_label(Some("  ")), AI_EDIT_LABEL);
+        assert_eq!(ai_label(None), AI_EDIT_LABEL);
+        assert_eq!(ai_label(Some("é")), "AI: é");
     }
 }

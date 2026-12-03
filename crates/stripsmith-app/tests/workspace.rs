@@ -541,7 +541,8 @@ fn layout_and_preview_facts() {
     let layout = ws.layout(&id).unwrap();
     assert_eq!(layout.printable_dots, 70);
     assert_eq!(layout.dpi, 180);
-    assert_eq!(layout.printable_height_mm, 9.9);
+    // 70 pins at 180 dpi are 9.877 mm.
+    assert_eq!(layout.printable_height_mm, 9.87);
     assert_eq!(layout.content_length_mm, None);
     let json = serde_json::to_value(layout).unwrap();
     assert!(json.get("content_length_mm").is_none());

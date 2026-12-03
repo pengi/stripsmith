@@ -104,7 +104,7 @@ fn click_with_tool_creates_default_size() {
     let f = frame_of(&h, "qr-2");
     assert_eq!((f.x, f.y), (30.3, 0.0));
     // A square of the printable height of 12 mm tape, narrow quiet zone.
-    assert_eq!((f.w, f.h), (9.9, 9.9));
+    assert_eq!((f.w, f.h), (9.87, 9.87));
     match &h.state().editor.template().element("qr-2").unwrap().kind {
         ElementKind::Qr(q) => assert_eq!(q.quiet_zone, 2),
         k => panic!("{}", k.type_name()),

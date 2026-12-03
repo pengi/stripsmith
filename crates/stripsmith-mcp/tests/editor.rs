@@ -176,6 +176,15 @@ async fn editor_alias_labels_and_conflicts() {
             h.doc
         )
     );
+
+    // A label that already carries the prefix keeps a single one.
+    h.ok(
+        "apply_commands",
+        json!({"doc": "editor", "commands": [rect(18.0)], "label": "AI: nudge"}),
+    )
+    .await;
+    assert_eq!(h.editor_info().await["undo_label"], "AI: nudge");
+    h.ok("undo", json!({"doc": "editor"})).await;
     h.stop().await;
 }
 
@@ -263,12 +272,21 @@ async fn tools_have_titles_and_structured_output() {
     assert_eq!(
         structured,
         [
+            "apply_commands",
+            "get_template",
             "list_documents",
             "list_fonts",
             "list_tape_products",
+            "new_template",
+            "open_template",
+            "show_in_editor",
             "validate"
         ]
     );
+    for t in tools.iter().filter(|t| t.output_schema.is_some()) {
+        let schema = t.output_schema.as_ref().unwrap();
+        assert_eq!(schema.get("type"), Some(&json!("object")), "{}", t.name);
+    }
     let undo = tools.iter().find(|t| t.name == "undo").unwrap();
     assert_eq!(undo.title.as_deref(), Some("Undo label edit"));
     let idempotent = |name: &str| {
@@ -283,23 +301,44 @@ async fn tools_have_titles_and_structured_output() {
     }
     assert_eq!(idempotent("apply_commands"), None);
 
-    h.ok(
+    let structured = async |name: &str, args: Value| -> Value {
+        let r = h.call(name, args).await;
+        assert_ne!(r.is_error, Some(true), "{name}: {}", text(&r));
+        let parsed: Value = serde_json::from_str(&text(&r)).unwrap();
+        assert!(parsed.is_object(), "{name}");
+        assert_eq!(r.structured_content.as_ref(), Some(&parsed), "{name}");
+        parsed
+    };
+    let applied = structured(
         "apply_commands",
         json!({"doc": "editor", "commands": [rect(0.0)]}),
     )
     .await;
+    assert_eq!(applied["new_element_ids"], json!(["rect-1"]));
     for (name, args) in [
         ("list_documents", json!({})),
         ("list_fonts", json!({"search": "dejavu"})),
         ("list_tape_products", json!({"search": "TZe-241"})),
         ("validate", json!({"doc": "editor"})),
     ] {
-        let r = h.call(name, args).await;
-        assert_ne!(r.is_error, Some(true), "{name}: {}", text(&r));
-        let parsed: Value = serde_json::from_str(&text(&r)).unwrap();
-        assert!(parsed.is_object(), "{name}");
-        assert_eq!(r.structured_content.as_ref(), Some(&parsed), "{name}");
+        structured(name, args).await;
     }
+    let read = structured("get_template", json!({"doc": "editor"})).await;
+    assert_eq!(read["selection"], json!([]));
+    assert!(read["layout"]["printable_height_mm"].is_number());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved.strip");
+    let path = path.to_str().unwrap();
+    h.ok("save_template", json!({"doc": "editor", "path": path}))
+        .await;
+    let opened = structured("open_template", json!({"path": path})).await;
+    assert_eq!(opened["summary"]["elements"][0]["type"], "rect");
+    let created = structured("new_template", json!({"tape_width_mm": 9})).await;
+    assert_eq!(created["layout"]["printable_height_mm"], 7.05);
+    let shown = structured("show_in_editor", json!({"doc": created["doc"]})).await;
+    assert_eq!(shown["editor"], created["doc"]);
+    assert_eq!(shown["closed"], h.doc.as_str());
 
     // Content only, so clients that prefer structuredContent keep the image.
     let preview = h

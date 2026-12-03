@@ -80,6 +80,7 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, frames: &[(String, Frame
         scale: 1.0,
         show_printable_area: false,
         show_margins: false,
+        show_frames: false,
     });
     let size = [img.width() as usize, img.height() as usize];
     let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());

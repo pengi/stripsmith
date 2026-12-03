@@ -17,6 +17,21 @@ pub fn dots_to_mm(dots: f64, dpi: u32) -> f64 {
     dots * MM_PER_INCH / f64::from(dpi)
 }
 
+/// Slack that keeps a value already on a 0.01 mm step on that step despite
+/// float error, e.g. `7.1 * 100.0`.
+const STEP_EPS: f64 = 1e-9;
+
+/// Rounds `mm` down to 0.01 mm. Upper limits are reported this way, so a
+/// frame ending at the reported limit lies inside it.
+pub fn floor_mm(mm: f64) -> f64 {
+    (mm * 100.0 + STEP_EPS).floor() / 100.0
+}
+
+/// Rounds `mm` up to 0.01 mm.
+pub fn ceil_mm(mm: f64) -> f64 {
+    (mm * 100.0 - STEP_EPS).ceil() / 100.0
+}
+
 /// Printable pin range and margins of one tape width.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TapeWidth {
@@ -167,6 +182,15 @@ impl DeviceProfile {
     pub fn printable_height_for(&self, tape: &TapeSpec) -> Option<f64> {
         self.tape_for(tape)
             .map(|t| dots_to_mm(f64::from(t.pin_count), self.dpi_y))
+    }
+
+    /// Returns the printable height of a tape spec as reported to users and
+    /// clients: [`DeviceProfile::printable_height_for`] rounded down to
+    /// 0.01 mm, so a frame ending at it passes validation. The nominal
+    /// [`TapeWidth::printable_width_mm`] can lie above the pins (7.1 mm
+    /// against 7.06 mm on 9 mm tape).
+    pub fn reported_height_for(&self, tape: &TapeSpec) -> Option<f64> {
+        self.printable_height_for(tape).map(floor_mm)
     }
 
     /// Returns the longest label on the tape of a tape spec, mm.
@@ -347,6 +371,18 @@ mod tests {
         assert!((h - 70.0 * 25.4 / 180.0).abs() < 1e-9);
         assert!(p.printable_height_mm(13.0).is_none());
         assert!(device_profile(PT_P750W_ID).is_some());
+    }
+
+    #[test]
+    fn reported_height_rounds_down() {
+        let p = pt_p750w();
+        let nine = TapeSpec::laminated(9.0, Color::White, Color::Black);
+        assert_eq!(p.reported_height_for(&nine), Some(7.05));
+        assert!(p.reported_height_for(&nine).unwrap() <= p.printable_height_for(&nine).unwrap());
+        assert_eq!(floor_mm(7.1), 7.1);
+        assert_eq!(ceil_mm(7.1), 7.1);
+        assert_eq!(ceil_mm(7.0556), 7.06);
+        assert_eq!(floor_mm(-0.001), -0.01);
     }
 
     #[test]

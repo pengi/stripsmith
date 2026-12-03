@@ -128,7 +128,10 @@ pub fn show(
                         ui.end_row();
                         ui.label("");
                         ui.checkbox(&mut mcp.allow_print, "Allow AI to print")
-                            .on_hover_text("Registers the printer tools; printing consumes tape");
+                            .on_hover_text(
+                                "Offers the printer tools; printing consumes tape. \
+                                 Connected AI sessions see the change without reconnecting",
+                            );
                         ui.end_row();
                     });
                 ui.add_space(4.0);

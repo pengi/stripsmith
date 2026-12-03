@@ -78,6 +78,7 @@ fn preview(
         scale: args.scale as f32,
         show_printable_area: args.overlays,
         show_margins: args.overlays,
+        show_frames: args.overlays,
     };
     for (n, row) in &rows {
         let label = renderer.render(&loaded.template, row, &profile, &loaded.resources)?;

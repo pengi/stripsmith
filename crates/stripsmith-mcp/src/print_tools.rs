@@ -1,4 +1,4 @@
-//! Printer tools; registered only with `--allow-print`.
+//! Printer tools; listed and callable only while printing is allowed.
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -129,7 +129,7 @@ impl StripsmithServer {
     )]
     fn printer_status(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
         reply((|| -> Res<Value> {
-            let report = status(self.printer(&p.printer))?;
+            let report = status(self.printer(&p.printer).as_deref())?;
             let probe = match &report.probe {
                 Ok(Some(s)) => json!({
                     "state": state_name(s.state),
@@ -175,7 +175,7 @@ impl StripsmithServer {
                 template_tape: None,
                 product: p.product,
             };
-            Ok(tape_set(self.printer(&p.printer), req)?)
+            Ok(tape_set(self.printer(&p.printer).as_deref(), req)?)
         })())
     }
 
@@ -189,7 +189,9 @@ impl StripsmithServer {
         )
     )]
     fn start_session(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
-        reply((|| -> Res<_> { Ok(start(self.printer(&p.printer))?) })())
+        reply((|| -> Res<_> {
+            Ok(start(self.printer(&p.printer).as_deref())?)
+        })())
     }
 
     #[tool(
@@ -206,7 +208,7 @@ impl StripsmithServer {
             no_half_cut: p.full_cut.unwrap_or(false),
             ..PrintOptions::default()
         };
-        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer), &opts))
+        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer).as_deref(), &opts))
     }
 
     #[tool(
@@ -220,7 +222,10 @@ impl StripsmithServer {
     )]
     fn finish_session(&self, Parameters(p): Parameters<FinishParams>) -> CallToolResult {
         reply((|| -> Res<_> {
-            Ok(finish(self.printer(&p.printer), p.defer.unwrap_or(false))?)
+            Ok(finish(
+                self.printer(&p.printer).as_deref(),
+                p.defer.unwrap_or(false),
+            )?)
         })())
     }
 
@@ -238,6 +243,6 @@ impl StripsmithServer {
             auto: true,
             ..PrintOptions::default()
         };
-        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer), &opts))
+        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer).as_deref(), &opts))
     }
 }

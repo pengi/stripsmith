@@ -74,6 +74,11 @@ async fn tool_names(client: &RunningService<RoleClient, ()>) -> Vec<String> {
         .collect()
 }
 
+/// Returns the number of open MCP sessions of the running endpoint.
+fn sessions(h: &Harness<'_, StripsmithApp>) -> usize {
+    h.state().mcp.options().map_or(0, |o| o.session_count())
+}
+
 #[test]
 fn ai_edits_arrive_in_the_editor() {
     let mut h = harness_with(None, ThemePreference::Light);
@@ -111,13 +116,37 @@ fn ai_edits_arrive_in_the_editor() {
     // The user undoes the AI's edit in the editor.
     h.state_mut().editor.undo();
     assert!(h.state().editor.template().elements.is_empty());
-    rt.block_on(async { client.cancel().await.unwrap() });
 
-    // Print tools appear only when allowed; the endpoint restarts.
-    let url = start(&mut h, true);
-    let client = rt.block_on(connect(&url));
+    // Print tools appear when allowed, on the same server and session.
+    assert_eq!(sessions(&h), 1);
+    assert_eq!(start(&mut h, true), url, "no restart");
     let names = rt.block_on(tool_names(&client));
     assert!(names.iter().any(|n| n == "print_labels"), "{names:?}");
+
+    // Restricting the root folder applies live as well.
+    let dir = tempfile::tempdir().unwrap();
+    h.state_mut().mcp_prefs.restrict_root = true;
+    h.state_mut().mcp_prefs.root = Some(dir.path().to_owned());
+    h.step();
+    assert_eq!(h.state().mcp.status(), HostStatus::Running(url.clone()));
+    let options = h.state().mcp.options().unwrap().get();
+    assert_eq!(options.root.as_deref(), Some(dir.path()));
+    assert!(options.allow_print);
+    let args = json!({"dir": "/"});
+    let r = rt
+        .block_on(
+            client.call_tool(
+                CallToolRequestParams::new("list_templates")
+                    .with_arguments(args.as_object().cloned().unwrap()),
+            ),
+        )
+        .unwrap();
+    assert_eq!(r.is_error, Some(true), "outside root");
+    h.state_mut().mcp_prefs.allow_print = false;
+    h.step();
+    let names = rt.block_on(tool_names(&client));
+    assert!(!names.iter().any(|n| n == "print_labels"), "{names:?}");
+    assert_eq!(sessions(&h), 1, "session survives option changes");
     rt.block_on(async { client.cancel().await.unwrap() });
 
     h.state_mut().mcp_prefs.enabled = false;

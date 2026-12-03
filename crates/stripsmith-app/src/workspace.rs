@@ -156,7 +156,8 @@ pub struct ApplyOptions {
 /// Printable area of a document's tape.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct LayoutFacts {
-    /// Height of the printable area across the tape, in mm.
+    /// Height of the printable area across the tape, in mm: the pins at
+    /// `dpi`, rounded down to 0.01 mm, so a frame ending here is inside.
     pub printable_height_mm: f64,
     /// Printhead pins across the printable height.
     pub printable_dots: u32,
@@ -311,14 +312,18 @@ fn profile_of(template: &Template) -> Result<DeviceProfile> {
 /// Returns the printable area of the template's tape on its device.
 fn layout_of(template: &Template) -> Result<LayoutFacts> {
     let profile = profile_of(template)?;
-    let width = profile.tape_for(&template.tape).ok_or_else(|| {
+    let unsupported = || {
         AppError::workspace(format!(
             "Unsupported tape width {} mm for device `{}`",
             template.tape.width_mm, profile.id
         ))
-    })?;
+    };
+    let width = profile.tape_for(&template.tape).ok_or_else(unsupported)?;
+    let height = profile
+        .reported_height_for(&template.tape)
+        .ok_or_else(unsupported)?;
     Ok(LayoutFacts {
-        printable_height_mm: width.printable_width_mm,
+        printable_height_mm: height,
         printable_dots: width.pin_count,
         dpi: profile.dpi_y,
         content_length_mm: template.fixed_content_length_mm(),
@@ -357,6 +362,7 @@ fn preview_outcome(
         scale: request.scale,
         show_printable_area: request.overlays,
         show_margins: request.overlays,
+        show_frames: request.overlays,
     });
     Ok(PreviewOutcome {
         png: encode_png(&image)?,

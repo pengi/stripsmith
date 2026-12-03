@@ -63,7 +63,8 @@ pub struct McpPrefs {
     /// Serves the stripsmith tools on 127.0.0.1.
     pub enabled: bool,
     pub port: u16,
-    /// Registers the printer tools; they consume tape.
+    /// Offers the printer tools; they consume tape. Applies to open AI
+    /// sessions without a restart.
     pub allow_print: bool,
     /// Confines the file paths of the AI's tools to [`McpPrefs::root`].
     pub restrict_root: bool,

@@ -3,7 +3,7 @@
 //! the context menu and the edit shortcuts.
 
 use eframe::egui::{self, CursorIcon, Event, Key, PointerButton, Pos2, Rect, Ui, pos2};
-use stripsmith_model::{Command, Frame, LineDirection};
+use stripsmith_model::{Command, Frame, LineDirection, floor_mm};
 
 use crate::actions::{self, EditAction};
 use crate::clipboard;
@@ -178,8 +178,11 @@ fn tenth(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// Returns the printable height as reported to the user, rounded down to
+/// 0.01 mm: frames snapped to it and rounded to 0.01 mm stay inside the
+/// pins.
 fn printable_height(mapping: &Mapping) -> f64 {
-    f64::from(mapping.layout.pins) / mapping.layout.px_per_mm
+    floor_mm(f64::from(mapping.layout.pins) / mapping.layout.px_per_mm)
 }
 
 fn snap_targets(mapping: &Mapping, editor: &Editor, exclude: &[String]) -> Targets {

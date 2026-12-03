@@ -712,3 +712,42 @@ fn symbology_names_and_hints() {
         "12 digits (check digit added) or 13 with check digit"
     );
 }
+
+#[test]
+fn printable_height_messages_match_reported_height() {
+    let p = pt_p750w();
+    let mut t = sample();
+    t.tape = TapeSpec::laminated(9.0, Color::White, Color::Black);
+    t.elements.truncate(1);
+    let reported = p.reported_height_for(&t.tape).unwrap();
+    assert_eq!(reported, 7.05);
+
+    // A frame ending exactly at the reported height passes.
+    t.elements[0].frame.h = reported;
+    assert!(validate(&t, &p, None).is_empty());
+
+    // The nominal 7.1 mm lies past the pins; the message rounds the edge
+    // up and the limit down.
+    t.elements[0].frame.h = 7.1;
+    let issues = validate(&t, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::OutsidePrintableArea]);
+    assert_eq!(
+        issues[0].message,
+        "Outside printable area: `rect-1` bottom edge at 7.10 mm, printable height 7.05 mm"
+    );
+    t.elements[0].frame.h = 7.0556;
+    let issues = validate(&t, &p, None);
+    assert!(
+        issues[0]
+            .message
+            .ends_with("bottom edge at 7.06 mm, printable height 7.05 mm"),
+        "{}",
+        issues[0].message
+    );
+
+    // Past a lower limit the value rounds down.
+    t.elements[0].frame.h = 5.0;
+    t.elements[0].frame.y = -0.001;
+    let issues = validate(&t, &p, None);
+    assert!(issues[0].message.ends_with("top edge at -0.01 mm"));
+}
