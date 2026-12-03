@@ -2,7 +2,7 @@
 
 # stripsmith
 
-Designs and prints labels on Brother P-touch label printers. Tested with the PT-P750W over Wi-Fi.
+Designs and prints labels on Brother P-touch label printers. Supports the P-touch raster models listed in [docs/supported_devices.md](docs/supported_devices.md), tested on the PT-P750W over Wi-Fi. Templates are stored per tape and resolution (180 or 360 dpi), not per printer model. Printers are reached over the network only.
 
 ![The stripsmith editor with a pantry label and its data table](docs/screenshots/editor.png)
 
