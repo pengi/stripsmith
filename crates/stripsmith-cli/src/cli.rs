@@ -179,7 +179,9 @@ pub struct Input {
     /// CSV (header row = field names) or JSON (array of objects, or one object).
     #[arg(long, value_name = "FILE")]
     pub data: Option<PathBuf>,
-    /// Printer profile id; overrides the template's `device`.
+    /// Printer profile id to check and render against. Without it,
+    /// `preview` and `validate` use the pin table of the template's
+    /// resolution and printing uses the printer's model.
     #[arg(long, value_name = "ID")]
     pub device: Option<String>,
 }
@@ -230,6 +232,11 @@ pub struct NewArgs {
     /// Tape width in mm.
     #[arg(long, default_value_t = 12.0, value_name = "MM")]
     pub tape_width: f64,
+    /// Resolution the label is designed for: 180 (PT-P750W, PT-H500 and
+    /// PT-E families) or 360 (PT-P900 family). Defaults to the default
+    /// printer's resolution, else 180.
+    #[arg(long, value_name = "DPI")]
+    pub dpi: Option<u32>,
     /// Template name; defaults to the file name stem.
     #[arg(long)]
     pub name: Option<String>,

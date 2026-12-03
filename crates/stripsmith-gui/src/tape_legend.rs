@@ -1,6 +1,6 @@
-//! Tape check legend: one row each for print width, tape type and colour,
-//! with an icon, a short text and the details in the hover text. Shared by
-//! the print dialog and the printer popup.
+//! Tape check legend: one row each for print width, tape type, colour and
+//! printer resolution, with an icon, a short text and the details in the
+//! hover text. Shared by the print dialog and the printer popup.
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -14,6 +14,7 @@ pub enum Check {
     Width,
     Type,
     Colour,
+    Resolution,
 }
 
 impl Check {
@@ -22,6 +23,7 @@ impl Check {
             Check::Width => "Width",
             Check::Type => "Type",
             Check::Colour => "Colour",
+            Check::Resolution => "Resolution",
         }
     }
 }
@@ -30,6 +32,8 @@ impl Check {
 pub fn row_text(check: Check, state: CheckState) -> String {
     let name = check.name();
     match state {
+        // The label prints, only at another resolution.
+        CheckState::Wrong if check == Check::Resolution => "Other resolution".to_owned(),
         CheckState::Ok => format!("{name} ok"),
         CheckState::Wrong => format!("Wrong {}", name.to_lowercase()),
         CheckState::Unconfirmed => format!("{name} unconfirmed"),
@@ -55,12 +59,22 @@ fn look(p: &Palette, check: Check, state: CheckState) -> (&'static str, Color32)
     }
 }
 
-fn rows(c: &TapeChecks) -> [(Check, &TapeCheckRow); 3] {
+fn rows(c: &TapeChecks) -> [(Check, &TapeCheckRow); 4] {
     [
         (Check::Width, &c.width),
         (Check::Type, &c.media),
         (Check::Colour, &c.colour),
+        (Check::Resolution, &c.resolution),
     ]
+}
+
+/// Returns whether the loaded tape itself differs: a red or amber width,
+/// type or colour row. Another resolution is a property of the printer,
+/// not of the tape.
+pub fn tape_differs(c: &TapeChecks) -> bool {
+    rows(c).iter().any(|(k, r)| {
+        *k != Check::Resolution && matches!(r.state, CheckState::Wrong | CheckState::Unconfirmed)
+    })
 }
 
 /// Returns whether a row is red: the loaded tape has another print width.
@@ -68,8 +82,8 @@ pub fn has_block(c: &TapeChecks) -> bool {
     rows(c).iter().any(|(k, r)| blocks(*k, r.state))
 }
 
-/// Returns whether a row is amber: a type or colour differs or is
-/// unconfirmed.
+/// Returns whether a row is amber: a type, colour or resolution differs, or
+/// type or colour is unconfirmed.
 pub fn has_warning(c: &TapeChecks) -> bool {
     rows(c).iter().any(|(k, r)| {
         !blocks(*k, r.state) && matches!(r.state, CheckState::Wrong | CheckState::Unconfirmed)
@@ -115,11 +129,21 @@ mod tests {
             width: row(CheckState::Ok),
             media: row(CheckState::NotChecked),
             colour: row(CheckState::Wrong),
+            resolution: row(CheckState::Ok),
         };
         assert!(has_warning(&c) && !has_block(&c));
         c.width = row(CheckState::Wrong);
         assert!(has_block(&c));
         c.colour = row(CheckState::Ok);
         assert!(!has_warning(&c));
+        // Another resolution warns, never blocks.
+        c.width = row(CheckState::Ok);
+        c.resolution = row(CheckState::Wrong);
+        assert!(has_warning(&c) && !has_block(&c));
+        assert!(!tape_differs(&c));
+        assert_eq!(
+            row_text(Check::Resolution, CheckState::Wrong),
+            "Other resolution"
+        );
     }
 }

@@ -697,7 +697,7 @@ mod tests {
 
     #[test]
     fn empty_cells_fall_back_to_defaults() {
-        let mut t = stripsmith_app::new_template("t", 12.0);
+        let mut t = stripsmith_app::new_template("t", 12.0, 180);
         let mut name = Field::new("name");
         name.default = Some("Ada".into());
         t.fields = vec![name, Field::new("dept")];

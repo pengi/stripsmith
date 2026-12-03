@@ -936,3 +936,33 @@ fn status_shows_battery_and_extended_error() {
     assert!(stdout(&o).contains("battery: "), "{}", stdout(&o));
     assert!(!stdout(&o).contains("extended error"), "{}", stdout(&o));
 }
+
+/// A 360 dpi template prints on a 180 dpi printer with a warning, rendered
+/// at the printer's resolution: the job equals that of a 180 dpi template.
+#[test]
+fn other_resolution_warns_and_prints() {
+    let e = Env::new();
+    e.add_printer();
+    let mut dumps = Vec::new();
+    for dpi in ["360", "180"] {
+        let tpl = e.path(&format!("t{dpi}.strip"));
+        let o = e.run(&["new", s(&tpl), "--dpi", dpi, "--name", "t"]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let o = e.run(&["auto", s(&tpl)]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let warned = stderr(&o).contains(
+            "[validation warning]: Template designed for 360 dpi, printer prints at 180 dpi",
+        );
+        assert_eq!(warned, dpi == "360", "{}", stderr(&o));
+        dumps.push(e.dump_bytes());
+        std::fs::remove_file(e.dump()).unwrap();
+    }
+    assert_eq!(dumps[0], dumps[1]);
+    let o = e.run(&["new", s(&e.path("bad.strip")), "--dpi", "300"]);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("Unsupported --dpi 300, expected 180 or 360"),
+        "{}",
+        stderr(&o)
+    );
+}

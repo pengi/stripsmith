@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stripsmith_app::{
     AppError, ApplyOptions, DocId, DocumentInfo, ElementFacts, Issue, LayoutFacts, PreviewRequest,
-    Row, ValidateOutcome,
+    Row, ValidateOutcome, default_dpi,
 };
 use stripsmith_model::{
-    Command, LabelLength, TapeProduct, TapeSpec, Template, command_schema, template_schema,
+    Command, LabelLength, TapeProduct, TapeSpec, Template, command_schema, resolutions,
+    template_schema,
 };
 
 use crate::StripsmithServer;
@@ -45,8 +46,12 @@ pub struct OpenParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct NewParams {
-    /// Tape width in mm: 3.5, 6, 9, 12, 18, 24 or 36.
+    /// Tape width in mm: 3.5, 6, 9, 12, 18, 24 or 36 (36 at 360 dpi only).
     tape_width_mm: f64,
+    /// Resolution the label is designed for, dots per inch: 180 (PT-P750W,
+    /// PT-H500 and PT-E families) or 360 (PT-P900 family). Defaults to the
+    /// default printer's resolution, else 180.
+    dpi: Option<u32>,
     /// Template name; defaults to `untitled`.
     name: Option<String>,
 }
@@ -357,7 +362,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Create label template",
-        description = "Creates an empty, unsaved template for laminated tape of the given width and returns its document id and the printable area (`layout`: printable_height_mm, printable_dots, dpi). Add content with apply_commands.",
+        description = "Creates an empty, unsaved template for laminated tape of the given width at a resolution (`dpi`, default: the default printer's) and returns its document id and the printable area (`layout`: printable_height_mm, printable_dots, dpi). Add content with apply_commands; change the resolution with the `set_dpi` command.",
         output_schema = schema_for_output::<Created>(),
         annotations(
             read_only_hint = false,
@@ -373,8 +378,21 @@ impl StripsmithServer {
                     p.tape_width_mm
                 )));
             }
+            let supported = resolutions();
+            let dpi = p.dpi.unwrap_or_else(default_dpi);
+            if !supported.contains(&dpi) {
+                let expected: Vec<String> = supported.iter().map(u32::to_string).collect();
+                return Err(ToolError::Mcp(format!(
+                    "Unsupported dpi {dpi}, expected {}",
+                    expected.join(" or ")
+                )));
+            }
             let mut ws = self.lock();
-            let id = ws.new_document(p.tape_width_mm, p.name.as_deref().unwrap_or("untitled"));
+            let id = ws.new_document(
+                p.tape_width_mm,
+                dpi,
+                p.name.as_deref().unwrap_or("untitled"),
+            );
             // A width the device does not support has no printable area;
             // validate reports the width.
             let layout = ws.layout(&id).ok();
@@ -498,7 +516,9 @@ adds a text element (kinds: text, barcode, qr, image, rect, line; `{{ field }}` 
 {\"op\":\"set_frame\",\"id\":\"text-1\",\"frame\":{\"x\":2,\"y\":1,\"w\":40,\"h\":6,\"rotation\":\"r0\"}} \
 moves and resizes an element (mm; x along the tape, y across); \
 {\"op\":\"update_element\",\"id\":\"text-1\",\"properties\":{\"content\":\"New\",\"align_h\":\"center\"}} \
-merges a JSON merge patch into the element's properties (null resets a key). Other ops: remove_element, move_element, add_field, set_tape, set_length, set_margins and more; see get_schema `command`.",
+merges a JSON merge patch into the element's properties (null resets a key); \
+{\"op\":\"set_dpi\",\"dpi\":360} \
+sets the resolution the label is designed for (180 or 360; the printable area follows it). Other ops: remove_element, move_element, add_field, set_tape, set_length, set_margins and more; see get_schema `command`.",
         output_schema = schema_for_output::<Applied>(),
         annotations(
             read_only_hint = false,

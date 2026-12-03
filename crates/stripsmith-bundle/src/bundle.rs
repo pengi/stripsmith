@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use stripsmith_model::{ElementKind, Template};
+use stripsmith_model::{DEFAULT_DPI, ElementKind, Template, device_profile};
 
 use crate::error::{BundleError, Result};
 use crate::io::{self, Entries, Limits};
@@ -15,7 +15,10 @@ pub const MIMETYPE: &str = "application/vnd.stripsmith.template+zip";
 /// Value of `manifest.json` field `format`.
 pub const FORMAT_NAME: &str = "stripsmith-template";
 /// Highest `format_version` this crate reads and the one it writes.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// - 1: the template names a printer model (`device`, a profile id).
+/// - 2: the template states its resolution (`dpi`) instead.
+pub const FORMAT_VERSION: u32 = 2;
 
 const MANIFEST: &str = "manifest.json";
 const TEMPLATE: &str = "template.json";
@@ -318,24 +321,52 @@ fn to_pretty(entry: &str, value: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 /// Upgrades a template JSON value from format version `from` to the current
-/// version. Version 1 is current, so this is the identity for it.
-pub fn migrate(value: Value, from: u32) -> Result<Value> {
+/// version, one version step at a time.
+pub fn migrate(mut value: Value, from: u32) -> Result<Value> {
     match from {
-        FORMAT_VERSION => Ok(value),
-        0 => Err(BundleError::InvalidVersion(0)),
-        n => Err(BundleError::UnsupportedVersion {
-            found: u64::from(n),
-            supported: FORMAT_VERSION,
-        }),
+        0 => return Err(BundleError::InvalidVersion(0)),
+        n if n > FORMAT_VERSION => {
+            return Err(BundleError::UnsupportedVersion {
+                found: u64::from(n),
+                supported: FORMAT_VERSION,
+            });
+        }
+        _ => {}
     }
+    if from < 2 {
+        device_to_dpi(&mut value);
+    }
+    Ok(value)
 }
 
-/// Loads a bare `.json` template file without a bundle around it.
+/// Version 1 → 2: replaces the printer model `device` with the normal-mode
+/// resolution of that model. An absent or unknown model gets
+/// [`DEFAULT_DPI`], the resolution of every model version 1 supported.
+fn device_to_dpi(value: &mut Value) {
+    let Value::Object(obj) = value else {
+        return;
+    };
+    let dpi = obj
+        .remove("device")
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(device_profile)
+        .map_or(DEFAULT_DPI, |p| p.dpi());
+    obj.entry("dpi").or_insert_with(|| Value::from(dpi));
+}
+
+/// Loads a bare `.json` template file without a bundle around it. A bare
+/// file carries no format version: a `device` field marks version 1.
 pub fn load_template_json(path: impl AsRef<Path>) -> Result<Template> {
     let path = path.as_ref();
     let raw = fs::read(path).map_err(|e| BundleError::io(path, e))?;
     let name = path.display().to_string();
     let value: Value = serde_json::from_slice(&raw).map_err(|e| BundleError::json(&name, e))?;
-    let value = migrate(value, FORMAT_VERSION)?;
+    let version = if value.get("device").is_some() {
+        1
+    } else {
+        FORMAT_VERSION
+    };
+    let value = migrate(value, version)?;
     serde_json::from_value(value).map_err(|e| BundleError::json(&name, e))
 }

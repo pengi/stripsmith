@@ -40,10 +40,10 @@ pub use profile::{
     DeviceProfile, DotLimits, DotRange, PT_P750W_ID, PrinterFamily, ProfileWarning, RasterCommand,
     RasterProtocol, StatusByteKind, TapeWidth, TubeWidth, ceil_mm, device_profile,
     device_profile_by_model, device_profile_by_status_code, device_profiles, dots_to_mm, floor_mm,
-    mm_to_dots, pt_p750w,
+    mm_to_dots, pt_p750w, reference_height_mm, reference_profile, resolutions,
 };
 pub use tape::{Color, MediaKind, Requirements, TapeFamily, TapeMismatch, TapeSpec, widths_match};
-pub use template::{Field, LabelLength, Margins, Template, is_valid_field_name};
+pub use template::{DEFAULT_DPI, Field, LabelLength, Margins, Template, is_valid_field_name};
 pub use validate::{Issue, IssueCode, Severity, has_errors, validate};
 
 /// Returns the JSON Schema of [`Template`].

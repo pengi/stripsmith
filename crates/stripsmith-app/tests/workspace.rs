@@ -53,7 +53,7 @@ fn rect() -> Command {
 fn edit_undo_preview_save_open() {
     let dir = TempDir::new().unwrap();
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "Shelf");
+    let id = ws.new_document(12.0, 180, "Shelf");
     assert_eq!(id.as_str(), "doc-1");
     assert!(!ws.list()[0].dirty);
 
@@ -106,7 +106,7 @@ fn edit_undo_preview_save_open() {
 #[test]
 fn failing_batch_changes_nothing() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "t");
+    let id = ws.new_document(12.0, 180, "t");
     ws.apply(&id, vec![rect()]).unwrap();
     let before = ws.template(&id).unwrap().clone();
     let revision = ws.list()[0].revision;
@@ -134,7 +134,7 @@ fn failing_batch_changes_nothing() {
 fn embed_fonts_copies_used_faces() {
     let dir = TempDir::new().unwrap();
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "t");
+    let id = ws.new_document(12.0, 180, "t");
     ws.apply(&id, vec![text("a", "DejaVu Sans"), text("b", "sans-serif")])
         .unwrap();
     let out = ws.embed_fonts(&id).unwrap();
@@ -170,7 +170,7 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
     let path = dir.path().join("embedded.strip");
     {
         let mut ws = workspace();
-        let id = ws.new_document(12.0, "t");
+        let id = ws.new_document(12.0, 180, "t");
         ws.apply(&id, vec![text("{{ name }}", "DejaVu Sans")])
             .unwrap();
         ws.apply(
@@ -239,7 +239,7 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
 #[test]
 fn validate_reports_tape_mismatch_and_rows() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "t");
+    let id = ws.new_document(12.0, 180, "t");
     ws.apply(&id, vec![text("{{ name }}", "DejaVu Sans")])
         .unwrap();
     let loaded = TapeSpec::laminated(9.0, Color::White, Color::Black);
@@ -326,7 +326,7 @@ fn unknown_document_id() {
     );
     assert!(ws.template(&id).is_err());
     assert!(ws.close(&id).is_err());
-    let doc = ws.new_document(12.0, "t");
+    let doc = ws.new_document(12.0, 180, "t");
     assert!(
         ws.save(&doc, None)
             .unwrap_err()
@@ -370,7 +370,7 @@ fn save_keeps_directory_bundle_named_strip() {
 #[test]
 fn editor_document_cannot_close() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "gui");
+    let id = ws.new_document(12.0, 180, "gui");
     ws.set_editor(Some(id.clone())).unwrap();
     assert_eq!(ws.editor(), Some(&id));
     assert!(ws.list()[0].pinned);
@@ -397,8 +397,8 @@ fn editor_alias_selection_and_unknown_ids() {
         ws.template(&alias).unwrap_err().to_string(),
         "[workspace error]: No editor window"
     );
-    let a = ws.new_document(12.0, "a");
-    let b = ws.new_document(12.0, "b");
+    let a = ws.new_document(12.0, 180, "a");
+    let b = ws.new_document(12.0, 180, "b");
     ws.set_editor(Some(b.clone())).unwrap();
     assert_eq!(ws.resolve(&alias).unwrap(), b);
     ws.apply(&alias, vec![rect()]).unwrap();
@@ -429,8 +429,8 @@ fn editor_alias_selection_and_unknown_ids() {
 #[test]
 fn show_in_editor_switches_clean_documents_only() {
     let mut ws = workspace();
-    let a = ws.new_document(12.0, "a");
-    let b = ws.new_document(12.0, "b");
+    let a = ws.new_document(12.0, 180, "a");
+    let b = ws.new_document(12.0, 180, "b");
     assert_eq!(
         ws.show_in_editor(&b).unwrap_err().to_string(),
         "[workspace error]: No editor window"
@@ -461,7 +461,7 @@ fn show_in_editor_switches_clean_documents_only() {
 #[test]
 fn labelled_apply_and_revision_conflict() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "t");
+    let id = ws.new_document(12.0, 180, "t");
     let labelled = |label: &str, expected| ApplyOptions {
         label: Some(label.to_owned()),
         expected_revision: expected,
@@ -509,7 +509,7 @@ fn labelled_apply_and_revision_conflict() {
 #[test]
 fn validate_reports_facts_per_row() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "t");
+    let id = ws.new_document(12.0, 180, "t");
     ws.apply(
         &id,
         vec![
@@ -551,7 +551,7 @@ fn validate_reports_facts_per_row() {
 #[test]
 fn layout_and_preview_facts() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, "t");
+    let id = ws.new_document(12.0, 180, "t");
     let layout = ws.layout(&id).unwrap();
     assert_eq!(layout.printable_dots, 70);
     assert_eq!(layout.dpi, 180);
@@ -592,7 +592,7 @@ fn tape_check_matches_print_refusals() {
     use stripsmith_model::{PT_P750W_ID, device_profile};
     use stripsmith_printer::{PrinterState, ProbeResult, ProbeSource};
 
-    let t = stripsmith_app::new_template("t", 12.0);
+    let t = stripsmith_app::new_template("t", 12.0, 180);
     let profile = device_profile(PT_P750W_ID).unwrap();
     let state = PrinterStateFile::default();
 

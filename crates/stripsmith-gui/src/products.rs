@@ -52,8 +52,11 @@ impl ProductsState {
 }
 
 /// Returns why the device cannot print `product`, `None` when it can.
+/// `target` names what `profile` stands for: a printer model, or the
+/// printers of the template's resolution.
 pub fn unprintable_reason(
     profile: Option<&DeviceProfile>,
+    target: &str,
     product: &TapeProduct,
 ) -> Option<String> {
     let Some(profile) = profile else {
@@ -63,13 +66,10 @@ pub fn unprintable_reason(
         return None;
     }
     Some(match product.family {
-        TapeFamily::Tape => format!(
-            "{} mm tape not supported by {}",
-            product.width_mm, profile.name
-        ),
+        TapeFamily::Tape => format!("{} mm tape not supported by {target}", product.width_mm),
         _ => format!(
-            "{} mm {} not supported by {}",
-            product.width_mm, product.family, profile.name
+            "{} mm {} not supported by {target}",
+            product.width_mm, product.family
         ),
     })
 }
@@ -149,12 +149,15 @@ fn media_text(product: &TapeProduct) -> String {
 }
 
 /// Shows the product button with the codes matching the target tape;
-/// its popup lists the catalogue. Returns the picked product.
+/// its popup lists the catalogue, marking products `profile` cannot print.
+/// `target` names what `profile` stands for (see [`unprintable_reason`]).
+/// Returns the picked product.
 pub(crate) fn product_picker(
     ui: &mut Ui,
     state: &mut ProductsState,
     tape: &TapeSpec,
     profile: Option<&DeviceProfile>,
+    target: &str,
 ) -> Option<TapeProduct> {
     let p = theme::current(ui);
     let matching: Vec<String> = match state.products() {
@@ -182,7 +185,7 @@ pub(crate) fn product_picker(
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .width(POPUP_WIDTH)
         .show(|ui| {
-            picked = picker_popup(ui, state, tape, profile, opened);
+            picked = picker_popup(ui, state, tape, profile, target, opened);
             if picked.is_some() {
                 ui.close();
             }
@@ -195,6 +198,7 @@ fn picker_popup(
     state: &mut ProductsState,
     tape: &TapeSpec,
     profile: Option<&DeviceProfile>,
+    target: &str,
     opened: bool,
 ) -> Option<TapeProduct> {
     let p = theme::current(ui);
@@ -223,7 +227,7 @@ fn picker_popup(
     let mut rows: Vec<(&TapeProduct, Option<String>)> = products
         .iter()
         .filter(|x| needle.is_empty() || x.contains(&needle))
-        .map(|x| (x, unprintable_reason(profile, x)))
+        .map(|x| (x, unprintable_reason(profile, target, x)))
         .collect();
     // Printable products first, narrow to wide; the catalogue order within.
     rows.sort_by(|(a, ra), (b, rb)| {
@@ -235,9 +239,8 @@ fn picker_popup(
     ui.add_space(4.0);
     ui.label(
         RichText::new(format!(
-            "{} products, {printable} printable on {}",
+            "{} products, {printable} printable on {target}",
             rows.len(),
-            profile.map_or("this device", |p| p.name.as_str())
         ))
         .small()
         .color(p.text_weak),
@@ -376,8 +379,8 @@ mod tests {
             Color::Black,
         );
         assert_eq!(
-            unprintable_reason(Some(&profile), &wide).unwrap(),
-            format!("36 mm tape not supported by {}", profile.name)
+            unprintable_reason(Some(&profile), "180 dpi printers", &wide).unwrap(),
+            "36 mm tape not supported by 180 dpi printers"
         );
         let narrow = TapeProduct::new(
             "X-9",
@@ -386,10 +389,10 @@ mod tests {
             Color::Yellow,
             Color::Black,
         );
-        assert!(unprintable_reason(Some(&profile), &narrow).is_none());
-        assert!(unprintable_reason(None, &narrow).is_some());
+        assert!(unprintable_reason(Some(&profile), "x", &narrow).is_none());
+        assert!(unprintable_reason(None, "x", &narrow).is_some());
 
-        let t = stripsmith_app::new_template("t", 12.0);
+        let t = stripsmith_app::new_template("t", 12.0, 180);
         assert!(matches!(
             tape_command(&t, Some(&profile), &narrow, true),
             Command::ConvertToTape { .. }

@@ -434,3 +434,35 @@ fn heat_shrink_media_switches_to_tube_widths() {
         h.get_by_label(&format!("{} mm", w.width_mm));
     }
 }
+
+/// The resolution dropdown sets the template's `dpi` as one undo step; the
+/// canvas lays out the pin table of that resolution.
+#[test]
+fn resolution_dropdown_sets_dpi() {
+    let mut h = harness(ThemePreference::Light);
+    let pins = |h: &Harness<'_, StripsmithApp>| {
+        let layout = &h.state().editor.canvas.mapping.as_ref().unwrap().layout;
+        (layout.dpi_y, layout.pins)
+    };
+    assert_eq!(h.state().editor.template().dpi, 180);
+    assert_eq!(pins(&h), (180, 70.0));
+    combo(&h, "Resolution").click();
+    h.run();
+    h.get_by_label("360 dpi").click();
+    h.run();
+    assert_eq!(h.state().editor.template().dpi, 360);
+    assert_eq!(undo_len(&h), 1);
+    // 12 mm TZe: 70 pins at 180 dpi, 150 pins at 360 dpi.
+    assert_eq!(pins(&h), (360, 150.0));
+    let last = {
+        let e = &h.state().editor;
+        e.ws()
+            .document(&e.doc)
+            .unwrap()
+            .document
+            .undo
+            .last()
+            .cloned()
+    };
+    assert!(format!("{last:?}").contains("SetDpi"), "{last:?}");
+}

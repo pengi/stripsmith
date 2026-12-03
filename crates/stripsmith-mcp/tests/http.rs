@@ -22,7 +22,7 @@ async fn http_endpoint_shares_workspace() {
         font_dirs: vec![fonts],
     })
     .unwrap();
-    let doc = ws.new_document(12.0, "host");
+    let doc = ws.new_document(12.0, 180, "host");
     ws.set_editor(Some(doc.clone())).unwrap();
     let ws = Arc::new(Mutex::new(ws));
 

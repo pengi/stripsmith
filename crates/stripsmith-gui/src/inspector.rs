@@ -12,7 +12,7 @@ use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
     Color, Command, DeviceProfile, Element, ElementKind, Frame, LabelLength, Margins, MediaKind,
-    Rotation, TapeSpec, Template,
+    Rotation, TapeSpec, Template, device_profiles, resolutions,
 };
 
 use stripsmith_app::DocId;
@@ -494,6 +494,40 @@ pub(crate) fn family_widths(profile: Option<&DeviceProfile>, media: &MediaKind) 
         .unwrap_or_default()
 }
 
+/// Shows the resolution selector; returns the new resolution when the user
+/// picks another one. The hover text names the models of each resolution.
+fn resolution_combo(ui: &mut Ui, label: Id, current: u32) -> Option<u32> {
+    let mut sel = current;
+    let profiles = device_profiles();
+    let models = |dpi: u32| {
+        profiles
+            .iter()
+            .filter(|p| p.dpi() == dpi)
+            .map(|p| p.model.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let hover: Vec<String> = resolutions()
+        .into_iter()
+        .map(|dpi| format!("{dpi} dpi: {}", models(dpi)))
+        .collect();
+    egui::ComboBox::from_id_salt("template-dpi")
+        .selected_text(format!("{current} dpi"))
+        .width(150.0)
+        .show_ui(ui, |ui| {
+            for dpi in resolutions() {
+                ui.selectable_value(&mut sel, dpi, format!("{dpi} dpi"));
+            }
+        })
+        .response
+        .labelled_by(label)
+        .on_hover_text(format!(
+            "Printer resolution the label is designed for; sets the printable area\n{}",
+            hover.join("\n")
+        ));
+    (sel != current).then_some(sel)
+}
+
 fn rotation_text(r: Rotation) -> &'static str {
     match r {
         Rotation::R0 => "0°",
@@ -544,13 +578,13 @@ fn template_section(
         })
         .labelled_by(label);
         ui.end_row();
-        row_label(ui, "Device");
-        ui.label(profile.map_or(t.device.as_str(), |p| p.name.as_str()));
-        ui.end_row();
     });
 
     theme::section_heading(ui, "Target tape");
-    if let Some(product) = products::product_picker(ui, form.products, &t.tape, profile) {
+    // The editor's profile is the reference pin table of the template's
+    // resolution, which every printer of that resolution shares.
+    let target = format!("{} dpi printers", t.dpi);
+    if let Some(product) = products::product_picker(ui, form.products, &t.tape, profile, &target) {
         form.immediate.push(products::tape_command(
             t,
             profile,
@@ -561,6 +595,12 @@ fn template_section(
     ui.add_space(4.0);
     let set_tape = |tape: TapeSpec| Command::SetTape { tape };
     grid("tape-grid").show(ui, |ui| {
+        let label = row_label(ui, "Resolution");
+        if let Some(dpi) = resolution_combo(ui, label, t.dpi) {
+            form.immediate.push(Command::SetDpi { dpi });
+        }
+        ui.end_row();
+
         let label = row_label(ui, "Width");
         let mut width = t.tape.width_mm;
         // Heat-shrink media list tube sizes, other media tape widths.

@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn draft_moves_frames_and_rejects_unknown_ids() {
-        let mut t = stripsmith_app::new_template("t", 12.0);
+        let mut t = stripsmith_app::new_template("t", 12.0, 180);
         t.elements.push(stripsmith_model::Element {
             id: "rect-1".into(),
             name: None,

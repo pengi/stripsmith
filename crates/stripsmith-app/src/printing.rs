@@ -715,7 +715,8 @@ pub struct TapeCheckRow {
 }
 
 /// Tape checks of a template against the loaded tape: print width
-/// (refuses), type and colour (refuse unless overridden).
+/// (refuses), type and colour (refuse unless overridden), and the
+/// printer's resolution (warns only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TapeChecks {
     pub width: TapeCheckRow,
@@ -723,6 +724,10 @@ pub struct TapeChecks {
     pub media: TapeCheckRow,
     /// Tape and text colour.
     pub colour: TapeCheckRow,
+    /// Template resolution against the printer's: [`CheckState::Ok`] or
+    /// [`CheckState::Wrong`]. A difference never refuses the print; the
+    /// label prints at the printer's resolution.
+    pub resolution: TapeCheckRow,
 }
 
 impl TapeChecks {
@@ -803,8 +808,28 @@ impl TapeChecks {
             }
         };
         let colours = |t: &TapeSpec| format!("{} on {}", t.text_color, t.tape_color);
+        let resolution = if template.dpi == profile.dpi() {
+            row(
+                CheckState::Ok,
+                format!(
+                    "Template {} dpi, printer {} dpi",
+                    template.dpi,
+                    profile.dpi()
+                ),
+            )
+        } else {
+            row(
+                CheckState::Wrong,
+                format!(
+                    "Template designed for {} dpi, printer prints at {} dpi",
+                    template.dpi,
+                    profile.dpi()
+                ),
+            )
+        };
         Self {
             width,
+            resolution,
             media: attribute(
                 req.enforce_media,
                 "type",
@@ -1227,7 +1252,7 @@ mod tests {
 
     #[test]
     fn half_cut_follows_the_model() {
-        let mut t = crate::load::new_template("t", 12.0);
+        let mut t = crate::load::new_template("t", 12.0, 180);
         t.half_cut = true;
         let lam = MediaKind::Laminated;
         let p750w = device_profile(PT_P750W_ID).unwrap();
@@ -1255,6 +1280,40 @@ mod tests {
         t.half_cut = false;
         assert!(!half_cut_for(&t, &lam, &p710, false, &mut w));
         assert!(w.is_empty());
+    }
+
+    /// Another resolution is an amber legend row and a validation
+    /// warning; it never refuses the print.
+    #[test]
+    fn resolution_check_warns_only() {
+        let mut t = crate::load::new_template("t", 12.0, 360);
+        let p750w = device_profile(PT_P750W_ID).unwrap();
+        let state = PrinterStateFile {
+            tape: Some(ConfirmedTape {
+                width_mm: 12.0,
+                media: MediaKind::Laminated,
+                tape_color: Color::White,
+                text_color: Color::Black,
+                confirmed_at: "2026-12-03T00:00:00Z".to_owned(),
+            }),
+            ..PrinterStateFile::default()
+        };
+        let c = tape_check(&t, &p750w, None, &state);
+        assert_eq!(c.checks.resolution.state, CheckState::Wrong);
+        assert_eq!(
+            c.checks.resolution.detail,
+            "Template designed for 360 dpi, printer prints at 180 dpi"
+        );
+        assert!(
+            c.issues
+                .iter()
+                .any(|i| i.code == "resolution_mismatch" && i.severity == Severity::Warning)
+        );
+        assert!(!c.refused(false));
+        t.dpi = 180;
+        let c = tape_check(&t, &p750w, None, &state);
+        assert_eq!(c.checks.resolution.state, CheckState::Ok);
+        assert!(c.issues.is_empty(), "{:?}", c.issues);
     }
 
     #[test]

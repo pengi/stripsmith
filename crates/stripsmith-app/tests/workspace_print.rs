@@ -58,7 +58,7 @@ fn print_open_document_to_file_printer() {
         font_dirs: vec![fonts],
     })
     .unwrap();
-    let id = ws.new_document(12.0, "unsaved");
+    let id = ws.new_document(12.0, 180, "unsaved");
     ws.apply(
         &id,
         vec![
@@ -199,7 +199,7 @@ fn tape_child(name: &str, probe: &str) -> Option<std::path::PathBuf> {
 }
 
 fn rect_document(ws: &mut Workspace, width: f64) -> stripsmith_app::DocId {
-    let id = ws.new_document(width, "t");
+    let id = ws.new_document(width, 180, "t");
     ws.apply(
         &id,
         vec![Command::AddElement {

@@ -73,7 +73,15 @@ impl StripsmithApp {
                 .expect("workspace without font directories reads no files")
             }
         };
-        let doc = workspace.new_document(DEFAULT_TAPE_WIDTH_MM, UNTITLED);
+        let printers = PrinterPanel::new(options.printers, options.prefs.printer.clone());
+        // The panel's configuration is empty with printer integration off,
+        // so tests never read the user's default printer.
+        let printer_dpi = printers.config.default_printer_dpi();
+        let doc = workspace.new_document(
+            DEFAULT_TAPE_WIDTH_MM,
+            printer_dpi.unwrap_or(stripsmith_model::DEFAULT_DPI),
+            UNTITLED,
+        );
         let mut editor = Editor::new(Arc::new(Mutex::new(workspace)), doc);
         editor.errors = errors;
         editor.zoom_mode = options.prefs.zoom;
@@ -85,12 +93,13 @@ impl StripsmithApp {
             editor,
             files: FileState {
                 recent: options.prefs.recent,
+                printer_dpi,
                 ..FileState::default()
             },
             theme,
             title: String::new(),
             last_path: None,
-            printers: PrinterPanel::new(options.printers, options.prefs.printer.clone()),
+            printers,
             print: PrintDialog::default(),
             mcp: McpHost::default(),
             mcp_prefs: options.prefs.mcp,
@@ -267,6 +276,7 @@ impl eframe::App for StripsmithApp {
         let ctx = ui.ctx().clone();
         // Picks up changes of other workspace clients (MCP).
         self.editor.refresh();
+        self.files.printer_dpi = self.printers.config.default_printer_dpi();
         // The status bar and the inspector, drawn before the canvas, show
         // the issues and facts of this revision.
         canvas::refresh_preview(&ctx, &mut self.editor);

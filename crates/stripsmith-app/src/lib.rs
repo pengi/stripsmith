@@ -32,7 +32,8 @@ pub mod workspace;
 
 pub use check::{RowFacts, ValidateOutcome, check_template, check_template_rows};
 pub use config::{
-    AddPrinterOutcome, Config, DeviceChoice, PrinterEntry, add_printer, remove_printer, valid_name,
+    AddPrinterOutcome, Config, DeviceChoice, PrinterEntry, add_printer, default_dpi,
+    remove_printer, valid_name,
 };
 pub use data::{Row, parse_sets, read_rows, rows_to_csv, select_rows, write_csv};
 pub use discover::{DiscoveredPrinter, discover};
@@ -40,6 +41,7 @@ pub use error::{AppError, Result};
 pub use issue::{Issue, Note, Warning, has_errors, row_tag};
 pub use load::{
     Loaded, load_template, missing_assets, new_template, profile_for, read_font_dirs, renderer,
+    template_profile,
 };
 pub use model::{
     DetectedModel, ModelSource, UnsupportedModel, detect_model, effective_profile,

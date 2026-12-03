@@ -64,7 +64,9 @@ pub enum IssueCode {
     UnknownPlaceholder,
     RequiredFieldWithoutDefault,
     UnsupportedTapeWidth,
-    DeviceMismatch,
+    /// The printer's resolution differs from the template's; the label
+    /// prints at the printer's resolution. Never blocks printing.
+    ResolutionMismatch,
     /// Print width differs (pin table); printing refused.
     TapeMismatch,
     /// Enforced type (media, tube or flat) or colour differs; printing
@@ -89,7 +91,7 @@ impl IssueCode {
             IssueCode::UnknownPlaceholder => "unknown_placeholder",
             IssueCode::RequiredFieldWithoutDefault => "required_field_without_default",
             IssueCode::UnsupportedTapeWidth => "unsupported_tape_width",
-            IssueCode::DeviceMismatch => "device_mismatch",
+            IssueCode::ResolutionMismatch => "resolution_mismatch",
             IssueCode::TapeMismatch => "tape_mismatch",
             IssueCode::TapeAttributeMismatch => "tape_attribute_mismatch",
             IssueCode::HalfCutUnsupported => "half_cut_unsupported",
@@ -161,16 +163,22 @@ impl Collector {
 
 /// Checks a template against a device profile and, if given, the loaded
 /// tape. Returns errors (printing refused) and warnings.
+///
+/// The profile is the printer's when printing, else the template's
+/// reference ([`Template::reference_profile`]). Geometry is checked against
+/// the profile's pin table, so content that fits at the template's
+/// resolution but not on the printer is an error.
 pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>) -> Vec<Issue> {
     let mut c = Collector(Vec::new());
 
-    if t.device != profile.id {
+    if t.dpi != profile.dpi() {
         c.warning(
-            IssueCode::DeviceMismatch,
+            IssueCode::ResolutionMismatch,
             None,
             format!(
-                "Expected device `{}`, template targets `{}`",
-                profile.id, t.device
+                "Template designed for {} dpi, printer prints at {} dpi",
+                t.dpi,
+                profile.dpi()
             ),
         );
     }

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Id, Modal, RichText, ViewportCommand};
+use stripsmith_model::{DEFAULT_DPI, device_profiles, resolutions};
 
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor};
 use crate::theme;
@@ -27,6 +28,8 @@ pub enum Action {
 pub struct NewDialog {
     pub name: String,
     pub width_mm: f64,
+    /// Resolution of the new template, dots per inch.
+    pub dpi: u32,
 }
 
 /// Open dialogs and close handling.
@@ -39,6 +42,9 @@ pub struct FileState {
     pub allow_close: bool,
     /// Recently opened or saved files, most recent first.
     pub recent: Vec<PathBuf>,
+    /// Resolution of the default printer's model; new documents take it.
+    /// `None` (no default printer, printer integration off): 180 dpi.
+    pub printer_dpi: Option<u32>,
 }
 
 impl FileState {
@@ -69,6 +75,7 @@ fn perform(ctx: &egui::Context, editor: &mut Editor, files: &mut FileState, acti
                 } else {
                     DEFAULT_TAPE_WIDTH_MM
                 },
+                dpi: files.printer_dpi.unwrap_or(DEFAULT_DPI),
             });
         }
         Action::Open => {
@@ -190,6 +197,18 @@ pub fn save_to(editor: &mut Editor, path: &Path) -> bool {
     }
 }
 
+/// Returns the flat tape widths of the printers of a resolution, ascending.
+fn tape_widths(dpi: u32) -> Vec<f64> {
+    let mut out: Vec<f64> = device_profiles()
+        .iter()
+        .filter(|p| p.dpi() == dpi)
+        .flat_map(|p| p.tape_widths.iter().map(|w| w.width_mm))
+        .collect();
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    out
+}
+
 /// Creates a new document from the dialog settings in place of the
 /// current one.
 pub fn create(editor: &mut Editor, dialog: &NewDialog) {
@@ -198,7 +217,7 @@ pub fn create(editor: &mut Editor, dialog: &NewDialog) {
     } else {
         dialog.name.trim()
     };
-    let id = editor.ws().new_document(dialog.width_mm, name);
+    let id = editor.ws().new_document(dialog.width_mm, dialog.dpi, name);
     editor.switch_to(id);
 }
 
@@ -263,10 +282,7 @@ pub fn show_dialogs(ctx: &egui::Context, editor: &mut Editor, files: &mut FileSt
     }
 
     if let Some(mut dialog) = files.new_dialog.take() {
-        let widths: Vec<f64> = editor
-            .profile()
-            .map(|p| p.tape_widths.iter().map(|w| w.width_mm).collect())
-            .unwrap_or_default();
+        let widths = tape_widths(dialog.dpi);
         let mut result = None;
         let modal = Modal::new(Id::unique("new-dialog"))
             .frame(dialog_frame(ctx))
@@ -293,6 +309,26 @@ pub fn show_dialogs(ctx: &egui::Context, editor: &mut Editor, files: &mut FileSt
                                     );
                                 }
                             });
+                        ui.end_row();
+                        ui.label("Resolution");
+                        let before = dialog.dpi;
+                        egui::ComboBox::from_id_salt("new-dpi")
+                            .selected_text(format!("{} dpi", dialog.dpi))
+                            .show_ui(ui, |ui| {
+                                for dpi in resolutions() {
+                                    ui.selectable_value(&mut dialog.dpi, dpi, format!("{dpi} dpi"));
+                                }
+                            });
+                        if dialog.dpi != before {
+                            // Keeps the closest width the new resolution has.
+                            if let Some(w) = tape_widths(dialog.dpi).into_iter().min_by(|a, b| {
+                                (a - dialog.width_mm)
+                                    .abs()
+                                    .total_cmp(&(b - dialog.width_mm).abs())
+                            }) {
+                                dialog.width_mm = w;
+                            }
+                        }
                         ui.end_row();
                     });
                 ui.add_space(14.0);

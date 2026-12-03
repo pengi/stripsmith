@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use stripsmith_bundle::{Bundle, load_template_json};
 
 use stripsmith_model::{
-    Color, DeviceProfile, ElementKind, LabelLength, TapeSpec, Template, device_profile,
+    Color, DeviceProfile, ElementKind, LabelLength, TapeSpec, Template, device_profile, resolutions,
 };
 use stripsmith_render::{MemoryResources, Renderer, RendererOptions};
 
@@ -78,10 +78,28 @@ pub fn read_font_dirs(
     Ok(fonts)
 }
 
-/// Returns the profile named by `--device`, else by the template.
+/// Returns the profile named by `--device`, else the template's reference
+/// profile ([`Template::reference_profile`]).
 pub fn profile_for(template: &Template, device: Option<&str>) -> Result<DeviceProfile, AppError> {
-    let id = device.unwrap_or(&template.device);
-    device_profile(id).ok_or_else(|| AppError::usage(format!("Unknown device `{id}`")))
+    match device {
+        Some(id) => {
+            device_profile(id).ok_or_else(|| AppError::usage(format!("Unknown device `{id}`")))
+        }
+        None => template_profile(template).map_err(AppError::usage),
+    }
+}
+
+/// Returns the template's reference profile, or the headline of the error
+/// for a resolution no profile has.
+pub fn template_profile(template: &Template) -> Result<DeviceProfile, String> {
+    template.reference_profile().ok_or_else(|| {
+        let expected: Vec<String> = resolutions().iter().map(u32::to_string).collect();
+        format!(
+            "Unsupported resolution {} dpi, expected {}",
+            template.dpi,
+            expected.join(" or ")
+        )
+    })
 }
 
 /// Returns a renderer; `no_system_fonts` skips installed fonts.
@@ -91,12 +109,14 @@ pub fn renderer(no_system_fonts: bool) -> Renderer {
     })
 }
 
-/// Returns an empty laminated black-on-white template of `tape_width_mm`.
-pub fn new_template(name: impl Into<String>, tape_width_mm: f64) -> Template {
+/// Returns an empty laminated black-on-white template of `tape_width_mm` at
+/// `dpi` (see [`crate::config::default_dpi`]).
+pub fn new_template(name: impl Into<String>, tape_width_mm: f64, dpi: u32) -> Template {
     let mut template = Template::new(
         name,
         TapeSpec::laminated(tape_width_mm, Color::White, Color::Black),
     );
+    template.dpi = dpi;
     // The model's default 4 mm length is below the device minimum.
     template.length = LabelLength::Auto { min_mm: 20.0 };
     template

@@ -26,10 +26,10 @@ pub enum ModelError {
     InvalidProperties { target: String, reason: String },
     #[error("[model error]: Invalid {what}: {reason}")]
     InvalidValue { what: String, reason: String },
-    #[error("[model error]: Unknown device `{0}`")]
-    UnknownDevice(String),
-    #[error("[model error]: Unsupported tape width {width_mm} mm for device `{device}`")]
-    UnsupportedTapeWidth { width_mm: f64, device: String },
+    #[error("[model error]: Unsupported resolution {dpi} dpi, expected {expected}")]
+    UnsupportedResolution { dpi: u32, expected: String },
+    #[error("[model error]: Unsupported tape width {width_mm} mm at {dpi} dpi")]
+    UnsupportedTapeWidth { width_mm: f64, dpi: u32 },
     #[error("[model error]: Cannot apply batch step {step}: {source}")]
     BatchStep {
         step: usize,

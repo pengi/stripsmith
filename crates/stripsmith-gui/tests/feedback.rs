@@ -70,7 +70,7 @@ fn ai_switch_shows_new_document_and_keeps_data_rows() {
     // An AI client opens a file and moves it into the window.
     let new = {
         let mut ws = lock_ws(&ws);
-        let id = ws.new_document(9.0, "Other");
+        let id = ws.new_document(9.0, 180, "Other");
         ws.show_in_editor(&id).unwrap();
         id
     };
@@ -110,7 +110,7 @@ fn ai_switch_is_refused_with_unsaved_changes() {
     let ws = h.state().editor.workspace.clone();
     let err = {
         let mut ws = lock_ws(&ws);
-        let id = ws.new_document(9.0, "Other");
+        let id = ws.new_document(9.0, 180, "Other");
         ws.show_in_editor(&id).unwrap_err()
     };
     assert!(err.to_string().contains("unsaved changes"), "{err}");

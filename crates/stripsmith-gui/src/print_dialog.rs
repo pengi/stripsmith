@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn half_cut_availability() {
-        let mut t = stripsmith_app::new_template("t", 12.0);
+        let mut t = stripsmith_app::new_template("t", 12.0, 180);
         let profile = device_profile(PT_P750W_ID);
         t.half_cut = true;
         assert!(half_cut_blocker(&t, profile.as_ref(), None).is_none());

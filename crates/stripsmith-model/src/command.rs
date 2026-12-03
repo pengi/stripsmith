@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::element::{Element, ElementKind, Frame};
 use crate::error::ModelError;
-use crate::profile::device_profile;
+use crate::profile::{reference_height_mm, resolutions};
 use crate::tape::{Requirements, TapeSpec};
 use crate::template::{Field, LabelLength, Margins, Template, is_valid_field_name};
 
@@ -99,8 +99,10 @@ pub enum Command {
     SetMargins { margins: Margins },
     /// Enables or disables half cuts between labels of one job.
     SetHalfCut { enabled: bool },
-    /// Sets the device profile id.
-    SetDevice { device: String },
+    /// Sets the resolution the template is designed for, in dots per inch
+    /// (180 or 360). The layout stays in mm; the printable area follows the
+    /// pin table of the new resolution.
+    SetDpi { dpi: u32 },
     /// Sets the template name.
     RenameTemplate { name: String },
     /// Sets the template description.
@@ -138,7 +140,7 @@ impl Command {
             Command::SetLength { .. } => "set_length",
             Command::SetMargins { .. } => "set_margins",
             Command::SetHalfCut { .. } => "set_half_cut",
-            Command::SetDevice { .. } => "set_device",
+            Command::SetDpi { .. } => "set_dpi",
             Command::RenameTemplate { .. } => "rename_template",
             Command::DescribeTemplate { .. } => "describe_template",
             Command::ConvertToTape { .. } => "convert_to_tape",
@@ -311,9 +313,12 @@ impl Command {
             Command::SetHalfCut { enabled } => Ok(Command::SetHalfCut {
                 enabled: std::mem::replace(&mut t.half_cut, *enabled),
             }),
-            Command::SetDevice { device } => Ok(Command::SetDevice {
-                device: std::mem::replace(&mut t.device, device.clone()),
-            }),
+            Command::SetDpi { dpi } => {
+                check_dpi(*dpi)?;
+                Ok(Command::SetDpi {
+                    dpi: std::mem::replace(&mut t.dpi, *dpi),
+                })
+            }
             Command::RenameTemplate { name } => Ok(Command::RenameTemplate {
                 name: std::mem::replace(&mut t.name, name.clone()),
             }),
@@ -390,6 +395,18 @@ fn check_finite(what: &str, values: &[f64]) -> Result<(), ModelError> {
             reason: "expected finite numbers".to_owned(),
         })
     }
+}
+
+fn check_dpi(dpi: u32) -> Result<(), ModelError> {
+    let supported = resolutions();
+    if supported.contains(&dpi) {
+        return Ok(());
+    }
+    let list: Vec<String> = supported.iter().map(u32::to_string).collect();
+    Err(ModelError::UnsupportedResolution {
+        dpi,
+        expected: list.join(" or "),
+    })
 }
 
 fn check_frame(f: &Frame) -> Result<(), ModelError> {
@@ -479,17 +496,15 @@ fn patch_field(
 }
 
 /// Returns a copy of `t` converted to `tape`, scaled by the ratio of the
-/// printable heights of the two widths on the template's device.
+/// printable heights of the two widths at the template's resolution
+/// ([`crate::reference_profile`]).
 pub fn convert_to_tape(t: &Template, tape: &TapeSpec) -> Result<Template, ModelError> {
-    let profile =
-        device_profile(&t.device).ok_or_else(|| ModelError::UnknownDevice(t.device.clone()))?;
+    check_dpi(t.dpi)?;
     let height = |tape: &TapeSpec| {
-        profile
-            .printable_height_for(tape)
-            .ok_or_else(|| ModelError::UnsupportedTapeWidth {
-                width_mm: tape.width_mm,
-                device: profile.id.clone(),
-            })
+        reference_height_mm(tape, t.dpi).ok_or(ModelError::UnsupportedTapeWidth {
+            width_mm: tape.width_mm,
+            dpi: t.dpi,
+        })
     };
     let s = height(tape)? / height(&t.tape)?;
     let mut out = t.clone();

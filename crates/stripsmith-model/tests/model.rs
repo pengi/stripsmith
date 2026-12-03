@@ -171,9 +171,7 @@ fn all_commands() -> Vec<Command> {
             },
         },
         Command::SetHalfCut { enabled: false },
-        Command::SetDevice {
-            device: "other".into(),
-        },
+        Command::SetDpi { dpi: 360 },
         Command::RenameTemplate {
             name: "Renamed".into(),
         },
@@ -544,7 +542,7 @@ fn validation_checks() {
     }
     t.length = LabelLength::Fixed { mm: 2000.0 };
     t.margins.leading_mm = 0.5;
-    t.device = "other".into();
+    t.dpi = 360;
     let c = codes(&validate(&t, &p, None));
     for code in [
         IssueCode::DuplicateElementId,
@@ -552,7 +550,7 @@ fn validation_checks() {
         IssueCode::InvalidProperty,
         IssueCode::LengthOutOfRange,
         IssueCode::MarginBelowMinimum,
-        IssueCode::DeviceMismatch,
+        IssueCode::ResolutionMismatch,
     ] {
         assert!(c.contains(&code), "{code}");
     }
@@ -594,6 +592,92 @@ fn convert_12_to_24_mm() {
 
     inverse.apply(&mut converted).unwrap();
     assert_eq!(converted, t);
+}
+
+#[test]
+fn set_dpi_checks_and_undoes() {
+    let mut t = sample();
+    assert_eq!(t.dpi, 180);
+    let inverse = Command::SetDpi { dpi: 360 }.apply(&mut t).unwrap();
+    assert_eq!(t.dpi, 360);
+    assert_eq!(inverse, Command::SetDpi { dpi: 180 });
+    let err = Command::SetDpi { dpi: 300 }.apply(&mut t).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[model error]: Unsupported resolution 300 dpi, expected 180 or 360"
+    );
+    assert_eq!(t.dpi, 360);
+    inverse.apply(&mut t).unwrap();
+    assert_eq!(t, sample());
+}
+
+/// The template's resolution picks the reference pin table: 12 mm TZe is
+/// 70 pins at 180 dpi and 150 pins at 360 dpi.
+#[test]
+fn reference_profile_follows_dpi() {
+    let mut t = sample();
+    let p180 = t.reference_profile().unwrap();
+    assert_eq!(p180.id, PT_P750W_ID);
+    t.dpi = 360;
+    let p360 = t.reference_profile().unwrap();
+    assert_eq!(p360.dpi(), 360);
+    let h = p360.printable_height_for(&t.tape).unwrap();
+    assert!((h - 150.0 * 25.4 / 360.0).abs() < 1e-9);
+    // 36 mm only exists at 360 dpi; at 180 dpi validation reports it.
+    t.tape.width_mm = 36.0;
+    assert!(t.reference_profile().unwrap().supports_tape(&t.tape));
+    t.dpi = 180;
+    let p = t.reference_profile().unwrap();
+    assert!(codes(&validate(&t, &p, None)).contains(&IssueCode::UnsupportedTapeWidth));
+    t.dpi = 300;
+    assert!(t.reference_profile().is_none());
+}
+
+/// A 360 dpi template printed on a 180 dpi printer warns and validates
+/// against the printer's pin table: content beyond its printable height
+/// is an error.
+#[test]
+fn printing_at_other_resolution_warns() {
+    let mut t = sample();
+    t.dpi = 360;
+    let p750w = pt_p750w();
+    let issues = validate(&t, &p750w, Some(&t.tape));
+    let mismatch: Vec<_> = issues
+        .iter()
+        .filter(|i| i.code == IssueCode::ResolutionMismatch)
+        .collect();
+    assert_eq!(mismatch.len(), 1);
+    assert_eq!(mismatch[0].severity, Severity::Warning);
+    assert_eq!(
+        mismatch[0].to_string(),
+        "[validation warning]: Template designed for 360 dpi, printer prints at 180 dpi"
+    );
+    assert!(!has_errors(&issues));
+    // 10.58 mm printable at 360 dpi, 9.87 mm at 180 dpi.
+    let qr = t.elements.iter().position(|e| e.id == "qr-1").unwrap();
+    t.elements[qr].frame.y = 0.0;
+    t.elements[qr].frame.h = 10.5;
+    let p900 = t.reference_profile().unwrap();
+    assert!(!has_errors(&validate(&t, &p900, None)));
+    assert!(codes(&validate(&t, &p750w, None)).contains(&IssueCode::OutsidePrintableArea));
+}
+
+#[test]
+fn convert_uses_template_resolution() {
+    let mut t = sample();
+    t.dpi = 360;
+    let tape = TapeSpec::laminated(24.0, Color::White, Color::Black);
+    let converted = convert_to_tape(&t, &tape).unwrap();
+    let s = 320.0 / 150.0;
+    let qr = converted.element("qr-1").unwrap().frame;
+    assert!((qr.h - 9.0 * s).abs() < 1e-9);
+    // 36 mm has no pin table at 180 dpi.
+    t.dpi = 180;
+    let wide = TapeSpec::laminated(36.0, Color::White, Color::Black);
+    assert_eq!(
+        convert_to_tape(&t, &wide).unwrap_err().to_string(),
+        "[model error]: Unsupported tape width 36 mm at 180 dpi"
+    );
 }
 
 #[test]

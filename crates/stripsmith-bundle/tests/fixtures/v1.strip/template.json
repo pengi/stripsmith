@@ -1,0 +1,95 @@
+{
+  "name": "Name tag",
+  "description": "12 mm name label with QR code and frame",
+  "device": "brother-pt-p750w",
+  "tape": {
+    "width_mm": 12.0,
+    "media": "laminated",
+    "tape_color": "white",
+    "text_color": "black"
+  },
+  "requirements": {
+    "enforce_media": true,
+    "enforce_tape_color": true,
+    "enforce_text_color": true
+  },
+  "length": {
+    "mode": "fixed",
+    "mm": 54.0
+  },
+  "margins": {
+    "leading_mm": 2.0,
+    "trailing_mm": 2.0
+  },
+  "half_cut": true,
+  "fields": [
+    {
+      "name": "name",
+      "label": "Name",
+      "description": "Name printed on the label and encoded in the QR code",
+      "default": "Ada Lovelace",
+      "required": true
+    }
+  ],
+  "elements": [
+    {
+      "id": "rect-1",
+      "name": "Frame",
+      "frame": {
+        "x": 0.0,
+        "y": 0.0,
+        "w": 50.0,
+        "h": 9.8,
+        "rotation": "r0"
+      },
+      "kind": {
+        "type": "rect",
+        "stroke_mm": 0.3,
+        "fill": false,
+        "corner_radius_mm": 1.0
+      }
+    },
+    {
+      "id": "qr-1",
+      "frame": {
+        "x": 0.5,
+        "y": 0.4,
+        "w": 9.0,
+        "h": 9.0,
+        "rotation": "r0"
+      },
+      "kind": {
+        "type": "qr",
+        "data": "{{ name }}",
+        "ecc": "medium"
+      }
+    },
+    {
+      "id": "text-1",
+      "name": "Name",
+      "frame": {
+        "x": 11.0,
+        "y": 0.9,
+        "w": 37.0,
+        "h": 8.0,
+        "rotation": "r0"
+      },
+      "kind": {
+        "type": "text",
+        "content": "{{ name }}",
+        "font": {
+          "family": "sans-serif",
+          "weight": 700,
+          "italic": false
+        },
+        "size": {
+          "mode": "fit_frame",
+          "max_pt": 24.0
+        },
+        "align_h": "left",
+        "align_v": "center",
+        "line_spacing": 1.0
+      }
+    }
+  ]
+}

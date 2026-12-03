@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_bundle::{Bundle, load_template_json};
 use stripsmith_model::{
-    Command, DeviceProfile, Document, ElementKind, FontRef, TapeSpec, Template, device_profile,
-    validate,
+    Command, DeviceProfile, Document, ElementKind, FontRef, TapeSpec, Template, validate,
 };
 use stripsmith_render::{
     ElementFacts, FontFamilyInfo, FontSample, MemoryResources, PreviewOptions, RenderedLabel,
@@ -28,7 +27,7 @@ use crate::check::{ValidateOutcome, check_template_rows};
 use crate::data::Row;
 use crate::error::{AppError, Result};
 use crate::issue::Issue;
-use crate::load::{missing_assets, new_template, read_font_dirs};
+use crate::load::{missing_assets, new_template, read_font_dirs, template_profile};
 use crate::printing::{self, PrintInput, PrintOptions, PrintOutcome};
 use crate::state::write_atomic;
 
@@ -133,6 +132,8 @@ pub struct DocumentInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redo_label: Option<String>,
     pub tape_width_mm: f64,
+    /// Resolution the template is designed for, dots per inch.
+    pub dpi: u32,
     /// The editor document, shown in the host editor window (the GUI); the
     /// user sees changes live, and the document cannot be closed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -153,7 +154,7 @@ pub struct ApplyOptions {
     pub expected_revision: Option<u64>,
 }
 
-/// Printable area of a document's tape.
+/// Printable area of a document's tape at the template's resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct LayoutFacts {
     /// Height of the printable area across the tape, in mm: the pins at
@@ -161,7 +162,7 @@ pub struct LayoutFacts {
     pub printable_height_mm: f64,
     /// Printhead pins across the printable height.
     pub printable_dots: u32,
-    /// Dots per inch across the tape.
+    /// Dots per inch across the tape: the template's resolution.
     pub dpi: u32,
     /// Room for elements along a fixed-length label: length minus margins.
     /// `None` for automatic length.
@@ -303,19 +304,19 @@ impl Resources for Layered<'_> {
     }
 }
 
-/// Returns the profile of the template's device.
+/// Returns the template's reference profile (see
+/// [`Template::reference_profile`]).
 fn profile_of(template: &Template) -> Result<DeviceProfile> {
-    device_profile(&template.device)
-        .ok_or_else(|| AppError::workspace(format!("Unknown device `{}`", template.device)))
+    template_profile(template).map_err(AppError::workspace)
 }
 
-/// Returns the printable area of the template's tape on its device.
+/// Returns the printable area of the template's tape at its resolution.
 fn layout_of(template: &Template) -> Result<LayoutFacts> {
     let profile = profile_of(template)?;
     let unsupported = || {
         AppError::workspace(format!(
-            "Unsupported tape width {} mm for device `{}`",
-            template.tape.width_mm, profile.id
+            "Unsupported tape width {} mm at {} dpi",
+            template.tape.width_mm, template.dpi
         ))
     };
     let width = profile.tape_for(&template.tape).ok_or_else(unsupported)?;
@@ -454,14 +455,16 @@ impl Workspace {
         Ok(self.document(id)?.template())
     }
 
-    /// Returns the device profile of the document's template.
+    /// Returns the reference profile of the document's template: the pin
+    /// table of its tape at its resolution.
     pub fn profile(&self, id: &DocId) -> Result<DeviceProfile> {
         profile_of(self.template(id)?)
     }
 
-    /// Creates an empty, unsaved document for laminated tape.
-    pub fn new_document(&mut self, tape_width_mm: f64, name: &str) -> DocId {
-        self.insert(OpenDocument::new(new_template(name, tape_width_mm)))
+    /// Creates an empty, unsaved document for laminated tape at `dpi`
+    /// (front ends pass [`crate::config::default_dpi`]).
+    pub fn new_document(&mut self, tape_width_mm: f64, dpi: u32, name: &str) -> DocId {
+        self.insert(OpenDocument::new(new_template(name, tape_width_mm, dpi)))
     }
 
     /// Opens a `.strip` ZIP, a bundle directory or a bare `.json` template.
@@ -634,6 +637,7 @@ impl Workspace {
                     undo_label: d.document.undo_label().map(str::to_owned),
                     redo_label: d.document.redo_label().map(str::to_owned),
                     tape_width_mm: d.document.template.tape.width_mm,
+                    dpi: d.document.template.dpi,
                     pinned: is_editor,
                     selection: is_editor.then(|| self.editor_selection.clone()),
                 }

@@ -4,11 +4,11 @@ use std::path::Path;
 
 use serde_json::Value;
 use stripsmith_app::{
-    AppError, Issue, check_template, has_errors, load_template, new_template, parse_sets,
-    profile_for, read_font_dirs, read_rows, renderer, row_tag, select_rows,
+    AppError, Issue, check_template, default_dpi, has_errors, load_template, new_template,
+    parse_sets, profile_for, read_font_dirs, read_rows, renderer, row_tag, select_rows,
 };
 use stripsmith_bundle::Bundle;
-use stripsmith_model::{Color, MediaKind, TapeSpec, command_schema, template_schema};
+use stripsmith_model::{Color, MediaKind, TapeSpec, command_schema, resolutions, template_schema};
 use stripsmith_render::{PreviewOptions, encode_png};
 
 use crate::cli::{Cli, Cmd, NewArgs, PreviewArgs, SchemaKind, ValidateArgs};
@@ -208,7 +208,16 @@ fn new(args: &NewArgs) -> Result<(), AppError> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Label".to_owned())
     });
-    let template = new_template(name, args.tape_width);
+    let supported = resolutions();
+    let dpi = args.dpi.unwrap_or_else(default_dpi);
+    if !supported.contains(&dpi) {
+        let expected: Vec<String> = supported.iter().map(u32::to_string).collect();
+        return Err(AppError::usage(format!(
+            "Unsupported --dpi {dpi}, expected {}",
+            expected.join(" or ")
+        )));
+    }
+    let template = new_template(name, args.tape_width, dpi);
     let bundle = Bundle::new(template);
     if args
         .path

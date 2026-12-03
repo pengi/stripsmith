@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::element::{Element, ElementKind};
 use crate::error::ModelError;
-use crate::profile::PT_P750W_ID;
+use crate::profile::{DeviceProfile, device_profiles, reference_profile};
 use crate::tape::{Requirements, TapeSpec};
 
 /// Label design: target tape, layout and the fields it takes as input.
@@ -13,10 +13,14 @@ pub struct Template {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    /// Device profile id (see `device_profiles()`); sets the pin table used
-    /// for printable height and tape conversion.
-    #[serde(default = "default_device")]
-    pub device: String,
+    /// Resolution the label is designed for, in dots per inch along and
+    /// across the tape: the normal-mode resolution of a printer family, 180
+    /// (PT-P750W, PT-H500 and PT-E families) or 360 (PT-P900 family).
+    /// Selects the pin table for the printable area and tape conversion. A
+    /// printer of another resolution prints the label at its own
+    /// resolution, with a warning.
+    #[serde(default = "default_dpi")]
+    pub dpi: u32,
     /// Tape the template is designed for.
     pub tape: TapeSpec,
     /// Attributes of `tape` enforced against the loaded tape.
@@ -38,8 +42,12 @@ pub struct Template {
     pub elements: Vec<Element>,
 }
 
-fn default_device() -> String {
-    PT_P750W_ID.to_owned()
+/// Resolution of templates that state none: the 180 dpi families (PT-P750W
+/// and others), which all templates before format version 2 targeted.
+pub const DEFAULT_DPI: u32 = 180;
+
+fn default_dpi() -> u32 {
+    DEFAULT_DPI
 }
 
 fn default_half_cut() -> bool {
@@ -124,12 +132,12 @@ pub fn is_valid_field_name(name: &str) -> bool {
 }
 
 impl Template {
-    /// Returns an empty template for `tape` on the PT-P750W.
+    /// Returns an empty template for `tape` at [`DEFAULT_DPI`].
     pub fn new(name: impl Into<String>, tape: TapeSpec) -> Self {
         Self {
             name: name.into(),
             description: String::new(),
-            device: default_device(),
+            dpi: DEFAULT_DPI,
             tape,
             requirements: Requirements::default(),
             length: LabelLength::default(),
@@ -138,6 +146,15 @@ impl Template {
             fields: Vec::new(),
             elements: Vec::new(),
         }
+    }
+
+    /// Returns the profile the template is validated, previewed and
+    /// converted against: [`reference_profile`] of its tape and resolution,
+    /// else the first profile of that resolution, so validation reports the
+    /// unsupported width. `None` for a resolution no profile has.
+    pub fn reference_profile(&self) -> Option<DeviceProfile> {
+        reference_profile(&self.tape, self.dpi)
+            .or_else(|| device_profiles().into_iter().find(|p| p.dpi() == self.dpi))
     }
 
     /// Returns the element with the given id.

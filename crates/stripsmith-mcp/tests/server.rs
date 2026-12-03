@@ -281,3 +281,46 @@ async fn add_asset_and_image_element() {
         .await;
     assert!(msg.starts_with("[workspace error]"), "{msg}");
 }
+
+/// `new_template` takes a resolution, `set_dpi` changes it with undo, and
+/// template outputs show it; the printable area follows it.
+#[tokio::test]
+async fn resolution_parity() {
+    let h = start(ServerOptions::default()).await;
+    let created = h
+        .ok("new_template", json!({"tape_width_mm": 12, "dpi": 360}))
+        .await;
+    assert_eq!(created["layout"]["dpi"], 360);
+    assert_eq!(created["layout"]["printable_dots"], 150);
+    let doc = created["doc"].as_str().unwrap().to_owned();
+    let read = h.ok("get_template", json!({"doc": doc})).await;
+    assert_eq!(read["template"]["dpi"], 360);
+    assert!(read["template"].get("device").is_none());
+
+    h.ok(
+        "apply_commands",
+        json!({"doc": doc, "commands": [{"op": "set_dpi", "dpi": 180}]}),
+    )
+    .await;
+    let read = h.ok("get_template", json!({"doc": doc})).await;
+    assert_eq!(read["template"]["dpi"], 180);
+    assert_eq!(read["layout"]["printable_dots"], 70);
+    let listed = h.ok("list_documents", json!({})).await;
+    assert!(listed.to_string().contains("\"dpi\":180"), "{listed}");
+
+    h.ok("undo", json!({"doc": doc})).await;
+    let read = h.ok("get_template", json!({"doc": doc})).await;
+    assert_eq!(read["template"]["dpi"], 360);
+
+    let msg = h
+        .err(
+            "apply_commands",
+            json!({"doc": doc, "commands": [{"op": "set_dpi", "dpi": 300}]}),
+        )
+        .await;
+    assert!(msg.contains("Unsupported resolution 300 dpi"), "{msg}");
+    let msg = h
+        .err("new_template", json!({"tape_width_mm": 12, "dpi": 200}))
+        .await;
+    assert_eq!(msg, "[mcp error]: Unsupported dpi 200, expected 180 or 360");
+}

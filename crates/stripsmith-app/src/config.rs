@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use stripsmith_model::{DeviceProfile, PT_P750W_ID, device_profile};
+use stripsmith_model::{DEFAULT_DPI, DeviceProfile, PT_P750W_ID, device_profile};
 use stripsmith_printer::{Error as PrinterError, Printer, ProbeResult};
 
 use crate::error::AppError;
@@ -59,6 +59,24 @@ impl Config {
             .map_err(|e| AppError::Config(format!("Cannot serialize configuration: {e}")))?;
         write_atomic(&path(), text.as_bytes())
     }
+
+    /// Returns the resolution of the default printer's model: its stored
+    /// device, the PT-P750W when it has none. `None` without a default
+    /// printer or for an unknown device id.
+    pub fn default_printer_dpi(&self) -> Option<u32> {
+        let entry = self.printers.get(self.default_printer.as_deref()?)?;
+        device_profile(entry.device.as_deref().unwrap_or(PT_P750W_ID)).map(|p| p.dpi())
+    }
+}
+
+/// Returns the resolution of new templates: the default printer's
+/// ([`Config::default_printer_dpi`]), else [`DEFAULT_DPI`]. An unreadable
+/// configuration counts as none: creating a template does not depend on it.
+pub fn default_dpi() -> u32 {
+    Config::load()
+        .ok()
+        .and_then(|c| c.default_printer_dpi())
+        .unwrap_or(DEFAULT_DPI)
 }
 
 /// Returns whether `name` is usable as a printer name. Names end up in state
@@ -279,6 +297,26 @@ mod tests {
             "[printer error]: Unsupported printer model `Brother PT-D800W`"
         );
         assert!(e.issue_url().is_some());
+    }
+
+    #[test]
+    fn default_printer_sets_new_template_dpi() {
+        let entry = |device: Option<&str>| PrinterEntry {
+            uri: "file:///dev/null".to_owned(),
+            device: device.map(str::to_owned),
+        };
+        let mut config = Config::default();
+        assert_eq!(config.default_printer_dpi(), None);
+        config
+            .printers
+            .insert("a".into(), entry(Some("brother-pt-p950nw")));
+        config.printers.insert("b".into(), entry(None));
+        config.printers.insert("c".into(), entry(Some("acme-9000")));
+        assert_eq!(config.default_printer_dpi(), None);
+        for (name, dpi) in [("a", Some(360)), ("b", Some(180)), ("c", None)] {
+            config.default_printer = Some(name.to_owned());
+            assert_eq!(config.default_printer_dpi(), dpi, "{name}");
+        }
     }
 
     #[test]

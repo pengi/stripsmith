@@ -195,8 +195,8 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             format!(
-                "[canvas error]: Unsupported tape {} mm {} for device `{}`",
-                template.tape.width_mm, template.tape.media, template.device
+                "[canvas error]: Unsupported tape {} mm {} at {} dpi",
+                template.tape.width_mm, template.tape.media, template.dpi
             ),
             egui::FontId::proportional(14.0),
             p.error_text,

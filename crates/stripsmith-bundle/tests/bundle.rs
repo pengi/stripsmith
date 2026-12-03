@@ -13,6 +13,11 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.strip")
 }
 
+/// The sample as format version 1 wrote it, with `device` in place of `dpi`.
+fn v1_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1.strip")
+}
+
 fn sample_bundle() -> Bundle {
     let mut b = Bundle::new(load_template_json(model_sample()).unwrap());
     b.add_asset("assets/logo.svg", b"<svg/>".to_vec()).unwrap();
@@ -182,13 +187,13 @@ fn missing_manifest_or_template() {
 #[test]
 fn unsupported_format_version() {
     let bytes = raw_zip(&[
-        ("manifest.json", manifest(2).as_bytes()),
+        ("manifest.json", manifest(3).as_bytes()),
         ("template.json", &template_json()),
     ]);
     let err = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap_err();
     assert!(matches!(
         err,
-        BundleError::UnsupportedVersion { found: 2, .. }
+        BundleError::UnsupportedVersion { found: 3, .. }
     ));
     assert!(err.to_string().starts_with("[format error]: "));
 }
@@ -281,6 +286,75 @@ fn fixture_dir_loads() {
     let b = Bundle::load(fixture_dir()).unwrap();
     assert_eq!(b.template, load_template_json(model_sample()).unwrap());
     assert!(b.assets.is_empty());
+}
+
+#[test]
+fn version_1_migrates_device_to_dpi() {
+    let b = Bundle::load(v1_fixture_dir()).unwrap();
+    assert_eq!(b.template, load_template_json(model_sample()).unwrap());
+    assert_eq!(b.template.dpi, 180);
+
+    // Saving writes version 2 without `device`.
+    let dir = tmp();
+    let path = dir.path().join("v2.strip");
+    b.save(&path).unwrap();
+    let mut zip = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(manifest["format_version"], 2);
+    let template: serde_json::Value =
+        serde_json::from_reader(zip.by_name("template.json").unwrap()).unwrap();
+    assert_eq!(template["dpi"], 180);
+    assert!(template.get("device").is_none());
+    assert_eq!(Bundle::load(&path).unwrap().template, b.template);
+}
+
+/// `device` takes the resolution of its profile; an unknown or absent id
+/// takes 180 dpi.
+#[test]
+fn version_1_device_ids() {
+    let sample: serde_json::Value = serde_json::from_slice(&template_json()).unwrap();
+    for (device, dpi) in [
+        (Some("brother-pt-p950nw"), 360),
+        (Some("brother-pt-h500"), 180),
+        (Some("acme-label-9000"), 180),
+        (None, 180),
+    ] {
+        let mut v1 = sample.clone();
+        let obj = v1.as_object_mut().unwrap();
+        obj.remove("dpi");
+        if let Some(d) = device {
+            obj.insert("device".into(), d.into());
+        }
+        let text = serde_json::to_vec(&v1).unwrap();
+        let bytes = raw_zip(&[
+            ("manifest.json", manifest(1).as_bytes()),
+            ("template.json", &text),
+        ]);
+        let b = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap();
+        assert_eq!(b.template.dpi, dpi, "{device:?}");
+
+        // Bare JSON has no version; `device` marks version 1.
+        let dir = tmp();
+        let path = dir.path().join("t.json");
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(load_template_json(&path).unwrap().dpi, dpi, "{device:?}");
+    }
+}
+
+/// Version 2 refuses `device`: only version 1 had it.
+#[test]
+fn version_2_rejects_device() {
+    let text = String::from_utf8(template_json()).unwrap().replace(
+        r#""dpi": 180,"#,
+        r#""dpi": 180, "device": "brother-pt-p750w","#,
+    );
+    let bytes = raw_zip(&[
+        ("manifest.json", manifest(2).as_bytes()),
+        ("template.json", text.as_bytes()),
+    ]);
+    let err = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap_err();
+    assert!(err.to_string().contains("device"), "{err}");
 }
 
 #[test]

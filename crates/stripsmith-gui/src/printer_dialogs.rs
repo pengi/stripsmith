@@ -429,7 +429,8 @@ fn confirm_dialog(
         };
         ui.add(egui::Label::new(RichText::new(intro).color(p.text_weak)).wrap());
         ui.add_space(10.0);
-        if let Some(product) = products::product_picker(ui, products, &d.spec, profile) {
+        let target = profile.map_or("this printer", |p| p.name.as_str());
+        if let Some(product) = products::product_picker(ui, products, &d.spec, profile, target) {
             d.spec = product.spec();
             d.product = Some(product.code.clone());
         }

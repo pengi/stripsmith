@@ -28,7 +28,8 @@ use crate::{tape_legend, theme};
 pub enum Level {
     /// Ready and the tape matches.
     Ok,
-    /// Needs attention: tape type or colour differs, unconfirmed tape.
+    /// Needs attention: tape type or colour differs, unconfirmed tape,
+    /// printer resolution differs from the template's.
     Warn,
     /// Stopped or failing, or the loaded tape has another print width.
     Error,
@@ -206,7 +207,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
         }
         None => None,
     };
-    let profile: Option<DeviceProfile> = report.profile().or_else(|| device_profile(&t.device));
+    let profile: Option<DeviceProfile> = report.profile().or_else(|| t.reference_profile());
     let mut summary = Summary {
         level,
         state_level: level,
@@ -259,7 +260,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
             };
             if loaded.source != TapeSource::Assumed || known_width {
                 let c = &check.checks;
-                if tape_legend::has_block(c) || tape_legend::has_warning(c) {
+                if tape_legend::tape_differs(c) {
                     level = if tape_legend::has_block(c) {
                         Level::Error
                     } else {
@@ -270,6 +271,10 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
                         loaded: loaded.spec,
                     };
                 } else {
+                    // Another resolution prints, so it only warns.
+                    if tape_legend::has_warning(c) && level == Level::Ok {
+                        level = Level::Warn;
+                    }
                     summary.tape_match = TapeMatch::Match;
                 }
             } else {
@@ -979,7 +984,7 @@ mod tests {
 
     #[test]
     fn evaluates_match_mismatch_and_stop() {
-        let t = stripsmith_app::new_template("t", 12.0);
+        let t = stripsmith_app::new_template("t", 12.0, 180);
         let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
         probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::White, Color::Black));
         probe.loaded_width_mm = Some(12.0);

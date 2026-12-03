@@ -267,6 +267,13 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
+    /// Returns the normal-mode resolution in dots per inch. Every model of
+    /// the printer tables prints square dots in normal mode (`dpi_x` equals
+    /// `dpi_y`); `normal_mode_is_square` pins it.
+    pub fn dpi(&self) -> u32 {
+        self.dpi_y
+    }
+
     /// Returns the pin table entry of a family and width.
     pub fn tape_geometry(&self, family: TapeFamily, width_mm: f64) -> Option<&TapeWidth> {
         match family {
@@ -438,6 +445,35 @@ pub fn device_profile(id: &str) -> Option<DeviceProfile> {
     PROFILES.iter().find(|p| p.id == id).cloned()
 }
 
+/// Returns the normal-mode resolutions of the built-in profiles in dots per
+/// inch, ascending: the values [`crate::Template::dpi`] takes.
+pub fn resolutions() -> Vec<u32> {
+    let mut out: Vec<u32> = PROFILES.iter().map(DeviceProfile::dpi).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Returns the profile whose pin table defines the printable area of `tape`
+/// at `dpi`: the first built-in profile in table order with that resolution
+/// that has geometry for the tape. Profiles of equal resolution share the
+/// pin table rows of every media they have in common
+/// (`equal_resolutions_share_pin_tables`), so the choice among them leaves
+/// the geometry unchanged. `None` when no profile of that resolution takes
+/// the tape.
+pub fn reference_profile(tape: &TapeSpec, dpi: u32) -> Option<DeviceProfile> {
+    PROFILES
+        .iter()
+        .find(|p| p.dpi() == dpi && p.supports_tape(tape))
+        .cloned()
+}
+
+/// Returns the printable height of `tape` at `dpi` in mm, from
+/// [`reference_profile`].
+pub fn reference_height_mm(tape: &TapeSpec, dpi: u32) -> Option<f64> {
+    reference_profile(tape, dpi).and_then(|p| p.printable_height_for(tape))
+}
+
 /// Returns the built-in profile whose status block (byte 4) reports `code`.
 pub fn device_profile_by_status_code(code: u8) -> Option<DeviceProfile> {
     PROFILES
@@ -550,6 +586,89 @@ mod tests {
                 .iter()
                 .all(|t| t.min_margin_mm == dots_to_mm(14.0, 180))
         );
+    }
+
+    #[test]
+    fn normal_mode_is_square() {
+        for p in device_profiles() {
+            assert_eq!(p.dpi_x, p.dpi_y, "{}", p.id);
+        }
+        assert_eq!(resolutions(), [180, 360]);
+    }
+
+    /// Geometry of one pin table row; the status width code is protocol,
+    /// not geometry, and stays out.
+    fn geometry(t: &TapeWidth) -> (u16, f64, f64, f64, u32, u32, f64) {
+        (
+            t.media_id,
+            t.width_mm,
+            t.physical_width_mm,
+            t.printable_width_mm,
+            t.pin_offset,
+            t.pin_count,
+            t.min_margin_mm,
+        )
+    }
+
+    /// Every family × media row of a profile, keyed by family and media ID.
+    fn rows(p: &DeviceProfile) -> Vec<((TapeFamily, u16), &TapeWidth)> {
+        p.tape_widths
+            .iter()
+            .map(|t| ((TapeFamily::Tape, t.media_id), t))
+            .chain(
+                p.tube_widths
+                    .iter()
+                    .map(|t| ((t.family, t.geometry.media_id), &t.geometry)),
+            )
+            .collect()
+    }
+
+    /// The reference pin table of a resolution must not depend on which
+    /// profile of that resolution supplies it.
+    #[test]
+    fn equal_resolutions_share_pin_tables() {
+        let profiles = device_profiles();
+        let mut compared = 0;
+        for a in &profiles {
+            for b in profiles.iter().filter(|b| b.dpi() == a.dpi()) {
+                for (key, ra) in rows(a) {
+                    let Some((_, rb)) = rows(b).into_iter().find(|(k, _)| *k == key) else {
+                        continue;
+                    };
+                    assert_eq!(geometry(ra), geometry(rb), "{} {} {key:?}", a.id, b.id);
+                    compared += 1;
+                }
+            }
+        }
+        // 180 dpi: 9 models × 15 shared rows each way (plus SL on e3e5).
+        assert!(compared > 9 * 9 * 15, "{compared}");
+        let families_180: std::collections::HashSet<_> = profiles
+            .iter()
+            .filter(|p| p.dpi() == 180)
+            .map(|p| p.family)
+            .collect();
+        assert_eq!(families_180.len(), 3);
+    }
+
+    #[test]
+    fn reference_profiles() {
+        let tze12 = TapeSpec::laminated(12.0, Color::White, Color::Black);
+        let tze36 = TapeSpec::laminated(36.0, Color::White, Color::Black);
+        assert_eq!(reference_profile(&tze12, 180).unwrap().id, PT_P750W_ID);
+        let p360 = reference_profile(&tze12, 360).unwrap();
+        assert_eq!(p360.family, PrinterFamily::P900);
+        assert_eq!(p360.tape_for(&tze12).unwrap().pin_count, 150);
+        assert!(reference_profile(&tze36, 180).is_none());
+        assert_eq!(
+            reference_profile(&tze36, 360).unwrap().family,
+            PrinterFamily::P900
+        );
+        assert!(reference_profile(&tze12, 300).is_none());
+        assert_eq!(
+            reference_height_mm(&tze12, 180),
+            pt_p750w().printable_height_for(&tze12)
+        );
+        assert!((reference_height_mm(&tze12, 360).unwrap() - 150.0 * 25.4 / 360.0).abs() < 1e-9);
     }
 
     #[test]

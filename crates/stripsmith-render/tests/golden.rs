@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use image::{Rgba, RgbaImage};
 use serde_json::Map;
-use stripsmith_model::{Template, device_profile};
+use stripsmith_model::Template;
 use stripsmith_render::{
     MemoryResources, PreviewOptions, RenderIssueCode, Renderer, RendererOptions, encode_png,
 };
@@ -49,7 +49,7 @@ fn load(path: &Path) -> Template {
 }
 
 fn check(name: &str, template: &Template, opts: PreviewOptions) -> Vec<RenderIssueCode> {
-    let profile = device_profile(&template.device).unwrap();
+    let profile = template.reference_profile().unwrap();
     let mut renderer = Renderer::new(RendererOptions {
         system_fonts: false,
     });
@@ -161,7 +161,7 @@ fn frame_overlay_outlines_empty_elements() {
                       "kind": {"type": "image", "asset": ""}}]
     }))
     .unwrap();
-    let profile = device_profile(&t.device).unwrap();
+    let profile = t.reference_profile().unwrap();
     let mut renderer = Renderer::new(RendererOptions {
         system_fonts: false,
     });
