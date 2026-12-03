@@ -41,15 +41,17 @@ pub fn ceil_mm(mm: f64) -> f64 {
 pub struct TapeWidth {
     /// Nominal tape width in mm.
     pub width_mm: f64,
-    /// Physical width of the tape in mm (e.g. 11.9 for nominal 12 mm).
+    /// Physical width of the tape in mm (e.g. 3.38 for nominal 3.5 mm);
+    /// [`crate::MediaEntry::physical_mm`] of the media.
     pub physical_width_mm: f64,
     /// Printable width in mm as the manual states it; equals `pin_count`
     /// at `dpi_y`, rounded to 0.01 mm or 0.1 mm.
     pub printable_width_mm: f64,
     /// Unused head pins before the printable range, counted from pin 0
     /// (pin 0 is the MSB of the first byte of a raster line). The unused
-    /// pins after the range make up the rest of the head; the range is
-    /// centred on 128-pin heads, off centre by 16 pins on the P900 family.
+    /// pins after the range make up the rest of the head. The range is
+    /// centred on 128-pin heads; on the P900 family it sits 8 pins off
+    /// centre, so the right margin is 16 pins wider than the left.
     // TODO(hardware): verify which tape edge pin 0 faces (pending test print).
     pub pin_offset: u32,
     /// Printable pins across the tape.
@@ -60,7 +62,8 @@ pub struct TapeWidth {
     /// Media ID of the raster reference's tape tables.
     pub media_id: u16,
     /// Width code the status block (byte 10) reports for this width, and
-    /// `ESC i z` n3 takes; `None` where unconfirmed.
+    /// `ESC i z` n3 takes; `None` where unconfirmed. Profiles of the
+    /// built-in tables fill it for every width from the media table.
     pub status_width_code: Option<u8>,
 }
 
@@ -202,8 +205,8 @@ pub struct RasterProtocol {
 }
 
 /// Static description of a printer model, built from the printer tables
-/// (`data/printer-models.csv`, `data/printer-tape-widths.csv`). Holds no
-/// connection state.
+/// (`data/printer-models.csv`, `data/printer-tape-widths.csv`,
+/// `data/media.csv`). Holds no connection state.
 ///
 /// Axes follow the model: x runs along the tape (raster lines), y across the
 /// tape (head pins).
@@ -478,6 +481,7 @@ mod tests {
                 (
                     f,
                     t.width_mm,
+                    t.physical_width_mm,
                     t.pin_offset,
                     t.pin_count,
                     t.media_id,
@@ -488,21 +492,21 @@ mod tests {
         assert_eq!(
             rows,
             [
-                (Tape, 3.5, 52, 24, 263, Some(4)),
-                (Tape, 6.0, 48, 32, 257, Some(6)),
-                (Tape, 9.0, 39, 50, 258, Some(9)),
-                (Tape, 12.0, 29, 70, 259, Some(12)),
-                (Tape, 18.0, 8, 112, 260, Some(18)),
-                (Tape, 24.0, 0, 128, 261, Some(24)),
-                (Hs2, 5.8, 50, 28, 415, None),
-                (Hs2, 8.8, 40, 48, 416, None),
-                (Hs2, 11.7, 31, 66, 417, Some(12)),
-                (Hs2, 17.7, 11, 106, 418, Some(18)),
-                (Hs2, 23.6, 0, 128, 419, None),
-                (Hs3, 5.2, 54, 20, 420, None),
-                (Hs3, 9.0, 42, 44, 421, None),
-                (Hs3, 11.2, 39, 50, 422, None),
-                (Hs3, 21.0, 4, 120, 423, None),
+                (Tape, 3.5, 3.38, 52, 24, 263, Some(4)),
+                (Tape, 6.0, 6.0, 48, 32, 257, Some(6)),
+                (Tape, 9.0, 9.0, 39, 50, 258, Some(9)),
+                (Tape, 12.0, 12.0, 29, 70, 259, Some(12)),
+                (Tape, 18.0, 18.01, 8, 112, 260, Some(18)),
+                (Tape, 24.0, 24.0, 0, 128, 261, Some(24)),
+                (Hs2, 5.8, 5.6, 50, 28, 415, Some(6)),
+                (Hs2, 8.8, 8.7, 40, 48, 416, Some(9)),
+                (Hs2, 11.7, 11.6, 31, 66, 417, Some(12)),
+                (Hs2, 17.7, 17.8, 11, 106, 418, Some(18)),
+                (Hs2, 23.6, 23.7, 0, 128, 419, Some(24)),
+                (Hs3, 5.2, 5.2, 54, 20, 420, Some(5)),
+                (Hs3, 9.0, 9.0, 42, 44, 421, Some(9)),
+                (Hs3, 11.2, 11.3, 39, 50, 422, Some(11)),
+                (Hs3, 21.0, 21.0, 4, 120, 423, Some(21)),
             ]
         );
         assert_eq!(p.id, PT_P750W_ID);

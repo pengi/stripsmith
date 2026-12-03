@@ -1,117 +1,117 @@
-code,width_mm,text_color,tape_color,type,length_m
-TZe-151,24,Black,Clear,Laminated,8
-TZe-251,24,Black,White,Laminated,8
-TZe-252,24,Red,White,Laminated,8
-TZe-253,24,Blue,White,Laminated,8
-TZe-354,24,Gold,Black,Laminated,8
-TZe-355,24,White,Black,Laminated,8
-TZe-451,24,Black,Red,Laminated,8
-TZe-551,24,Black,Blue,Laminated,8
-TZe-555,24,White,Blue,Laminated,8
-TZe-651,24,Black,Yellow,Laminated,8
-TZe-751,24,Black,Green,Laminated,8
-TZe-B51,24,Black,Fluorescent Orange,Laminated,5
-TZe-C51,24,Black,Fluorescent Yellow,Laminated,5
-TZe-FX251,24,Black,White,Flexible ID,8
-TZe-FX651,24,Black,Yellow,Flexible ID,8
-TZe-M951,24,Black,Matte Silver,Laminated,8
-TZe-N251,24,Black,White,Non-laminated,8
-TZe-S151,24,Black,Clear,Strong Adhesive,8
-TZe-S251,24,Black,White,Strong Adhesive,8
-TZe-S651,24,Black,Yellow,Strong Adhesive,8
-TZe-S951,24,Black,Matte Silver,Strong Adhesive,8
-HSe-251,23.6,Black,White,Heat Shrink Tube,1.5
-TZe-141,18,Black,Clear,Laminated,8
-TZe-145,18,White,Clear,Laminated,8
-TZe-241,18,Black,White,Laminated,8
-TZe-242,18,Red,White,Laminated,8
-TZe-243,18,Blue,White,Laminated,8
-TZe-344,18,Gold,Black,Laminated,8
-TZe-345,18,White,Black,Laminated,8
-TZe-441,18,Black,Red,Laminated,8
-TZe-541,18,Black,Blue,Laminated,8
-TZe-545,18,White,Blue,Laminated,8
-TZe-641,18,Black,Yellow,Laminated,8
-TZe-741,18,Black,Green,Laminated,8
-TZe-B41,18,Black,Fluorescent Orange,Laminated,5
-TZe-FA4,18,Blue,White,Fabric,3
-TZe-FX241,18,Black,White,Flexible ID,8
-TZe-FX641,18,Black,Yellow,Flexible ID,8
-TZe-N241,18,Black,White,Non-laminated,8
-TZe-S141,18,Black,Clear,Strong Adhesive,8
-TZe-S241,18,Black,White,Strong Adhesive,8
-TZe-S641,18,Black,Yellow,Strong Adhesive,8
-TZe-S941,18,Black,Matte Silver,Strong Adhesive,8
-TZe-SE4,18,Black,White,Security,8
-HSe-241,17.7,Black,White,Heat Shrink Tube,1.5
-TZe-131,12,Black,Clear,Laminated,8
-TZe-131S,12,Black,Clear,Laminated,4
-TZe-132,12,Red,Clear,Laminated,8
-TZe-133,12,Blue,Clear,Laminated,8
-TZe-135,12,White,Clear,Laminated,8
-TZe-231,12,Black,White,Laminated,8
-TZe-231S,12,Black,White,Laminated,4
-TZe-232,12,Red,White,Laminated,8
-TZe-233,12,Blue,White,Laminated,8
-TZe-334,12,Gold,Black,Laminated,8
-TZe-335,12,White,Black,Laminated,8
-TZe-431,12,Black,Red,Laminated,8
-TZe-431S,12,Black,Red,Laminated,4
-TZe-435,12,White,Red,Laminated,8
-TZe-531,12,Black,Blue,Laminated,8
-TZe-535,12,White,Blue,Laminated,8
-TZe-631,12,Black,Yellow,Laminated,8
-TZe-631S,12,Black,Yellow,Laminated,4
-TZe-731,12,Black,Green,Laminated,8
-TZe-B31,12,Black,Fluorescent Orange,Laminated,5
-TZe-C31,12,Black,Fluorescent Yellow,Laminated,5
-TZe-FA3,12,Blue,White,Fabric,3
-TZe-FX231,12,Black,White,Flexible ID,8
-TZe-FX631,12,Black,Yellow,Flexible ID,8
-TZe-M31,12,Black,Matte Clear,Laminated,8
-TZe-M931,12,Black,Matte Silver,Laminated,8
-TZe-MPGG31,12,Black,Gold Geometric,Laminated,4
-TZe-MPPH31,12,Black,Pink Hearts,Laminated,4
-TZe-MPRG31,12,Black,Red Gingham,Laminated,4
-TZe-MPSL31,12,Black,Silver Lace,Laminated,4
-TZe-MQ531,12,Black,Pastel Blue,Laminated,4
-TZe-MQE31,12,Black,Pastel Pink,Laminated,4
-TZe-MQF31,12,Black,Pastel Purple,Laminated,4
-TZe-MQG35,12,White,Lime Green,Laminated,5
-TZe-MQL35,12,White,Light Gray,Laminated,5
-TZe-MQP35,12,White,Berry Pink,Laminated,5
-TZe-N231,12,Black,White,Non-laminated,8
-TZe-R231,12,Black,White,Ribbon,4
-TZe-R234,12,Gold,White,Ribbon,4
-TZe-RE34,12,Gold,Pink,Ribbon,4
-TZe-RN34,12,Gold,Navy Blue,Ribbon,4
-TZe-RW34,12,Gold,Wine Red,Ribbon,4
-TZe-S131,12,Black,Clear,Strong Adhesive,8
-TZe-S231,12,Black,White,Strong Adhesive,8
-TZe-S631,12,Black,Yellow,Strong Adhesive,8
-HSe-231,11.7,Black,White,Heat Shrink Tube,1.5
-TZe-121,9,Black,Clear,Laminated,8
-TZe-221,9,Black,White,Laminated,8
-TZe-222,9,Red,White,Laminated,8
-TZe-223,9,Blue,White,Laminated,8
-TZe-325,9,White,Black,Laminated,8
-TZe-421,9,Black,Red,Laminated,8
-TZe-521,9,Black,Blue,Laminated,8
-TZe-621,9,Black,Yellow,Laminated,8
-TZe-721,9,Black,Green,Laminated,8
-TZe-FX221,9,Black,White,Flexible ID,8
-TZe-FX621,9,Black,Yellow,Flexible ID,8
-TZe-N221,9,Black,White,Non-laminated,8
-TZe-S121,9,Black,Clear,Strong Adhesive,8
-TZe-S221,9,Black,White,Strong Adhesive,8
-TZe-S621,9,Black,Yellow,Strong Adhesive,8
-HSe-221,8.8,Black,White,Heat Shrink Tube,1.5
-TZe-111,6,Black,Clear,Laminated,8
-TZe-211,6,Black,White,Laminated,8
-TZe-315,6,White,Black,Laminated,8
-TZe-611,6,Black,Yellow,Laminated,8
-TZe-FX211,6,Black,White,Flexible ID,8
-TZe-FX611,6,Black,Yellow,Flexible ID,8
-TZe-S211,6,Black,White,Strong Adhesive,8
-HSe-211,5.8,Black,White,Heat Shrink Tube,1.5
-TZe-N201,3.5,Black,White,Non-laminated,8
+code,media_id,text_color,tape_color,type,length_m
+TZe-151,261,Black,Clear,Laminated,8
+TZe-251,261,Black,White,Laminated,8
+TZe-252,261,Red,White,Laminated,8
+TZe-253,261,Blue,White,Laminated,8
+TZe-354,261,Gold,Black,Laminated,8
+TZe-355,261,White,Black,Laminated,8
+TZe-451,261,Black,Red,Laminated,8
+TZe-551,261,Black,Blue,Laminated,8
+TZe-555,261,White,Blue,Laminated,8
+TZe-651,261,Black,Yellow,Laminated,8
+TZe-751,261,Black,Green,Laminated,8
+TZe-B51,261,Black,Fluorescent Orange,Laminated,5
+TZe-C51,261,Black,Fluorescent Yellow,Laminated,5
+TZe-FX251,261,Black,White,Flexible ID,8
+TZe-FX651,261,Black,Yellow,Flexible ID,8
+TZe-M951,261,Black,Matte Silver,Laminated,8
+TZe-N251,261,Black,White,Non-laminated,8
+TZe-S151,261,Black,Clear,Strong Adhesive,8
+TZe-S251,261,Black,White,Strong Adhesive,8
+TZe-S651,261,Black,Yellow,Strong Adhesive,8
+TZe-S951,261,Black,Matte Silver,Strong Adhesive,8
+HSe-251,419,Black,White,Heat Shrink Tube,1.5
+TZe-141,260,Black,Clear,Laminated,8
+TZe-145,260,White,Clear,Laminated,8
+TZe-241,260,Black,White,Laminated,8
+TZe-242,260,Red,White,Laminated,8
+TZe-243,260,Blue,White,Laminated,8
+TZe-344,260,Gold,Black,Laminated,8
+TZe-345,260,White,Black,Laminated,8
+TZe-441,260,Black,Red,Laminated,8
+TZe-541,260,Black,Blue,Laminated,8
+TZe-545,260,White,Blue,Laminated,8
+TZe-641,260,Black,Yellow,Laminated,8
+TZe-741,260,Black,Green,Laminated,8
+TZe-B41,260,Black,Fluorescent Orange,Laminated,5
+TZe-FA4,260,Blue,White,Fabric,3
+TZe-FX241,260,Black,White,Flexible ID,8
+TZe-FX641,260,Black,Yellow,Flexible ID,8
+TZe-N241,260,Black,White,Non-laminated,8
+TZe-S141,260,Black,Clear,Strong Adhesive,8
+TZe-S241,260,Black,White,Strong Adhesive,8
+TZe-S641,260,Black,Yellow,Strong Adhesive,8
+TZe-S941,260,Black,Matte Silver,Strong Adhesive,8
+TZe-SE4,260,Black,White,Security,8
+HSe-241,418,Black,White,Heat Shrink Tube,1.5
+TZe-131,259,Black,Clear,Laminated,8
+TZe-131S,259,Black,Clear,Laminated,4
+TZe-132,259,Red,Clear,Laminated,8
+TZe-133,259,Blue,Clear,Laminated,8
+TZe-135,259,White,Clear,Laminated,8
+TZe-231,259,Black,White,Laminated,8
+TZe-231S,259,Black,White,Laminated,4
+TZe-232,259,Red,White,Laminated,8
+TZe-233,259,Blue,White,Laminated,8
+TZe-334,259,Gold,Black,Laminated,8
+TZe-335,259,White,Black,Laminated,8
+TZe-431,259,Black,Red,Laminated,8
+TZe-431S,259,Black,Red,Laminated,4
+TZe-435,259,White,Red,Laminated,8
+TZe-531,259,Black,Blue,Laminated,8
+TZe-535,259,White,Blue,Laminated,8
+TZe-631,259,Black,Yellow,Laminated,8
+TZe-631S,259,Black,Yellow,Laminated,4
+TZe-731,259,Black,Green,Laminated,8
+TZe-B31,259,Black,Fluorescent Orange,Laminated,5
+TZe-C31,259,Black,Fluorescent Yellow,Laminated,5
+TZe-FA3,259,Blue,White,Fabric,3
+TZe-FX231,259,Black,White,Flexible ID,8
+TZe-FX631,259,Black,Yellow,Flexible ID,8
+TZe-M31,259,Black,Matte Clear,Laminated,8
+TZe-M931,259,Black,Matte Silver,Laminated,8
+TZe-MPGG31,259,Black,Gold Geometric,Laminated,4
+TZe-MPPH31,259,Black,Pink Hearts,Laminated,4
+TZe-MPRG31,259,Black,Red Gingham,Laminated,4
+TZe-MPSL31,259,Black,Silver Lace,Laminated,4
+TZe-MQ531,259,Black,Pastel Blue,Laminated,4
+TZe-MQE31,259,Black,Pastel Pink,Laminated,4
+TZe-MQF31,259,Black,Pastel Purple,Laminated,4
+TZe-MQG35,259,White,Lime Green,Laminated,5
+TZe-MQL35,259,White,Light Gray,Laminated,5
+TZe-MQP35,259,White,Berry Pink,Laminated,5
+TZe-N231,259,Black,White,Non-laminated,8
+TZe-R231,259,Black,White,Ribbon,4
+TZe-R234,259,Gold,White,Ribbon,4
+TZe-RE34,259,Gold,Pink,Ribbon,4
+TZe-RN34,259,Gold,Navy Blue,Ribbon,4
+TZe-RW34,259,Gold,Wine Red,Ribbon,4
+TZe-S131,259,Black,Clear,Strong Adhesive,8
+TZe-S231,259,Black,White,Strong Adhesive,8
+TZe-S631,259,Black,Yellow,Strong Adhesive,8
+HSe-231,417,Black,White,Heat Shrink Tube,1.5
+TZe-121,258,Black,Clear,Laminated,8
+TZe-221,258,Black,White,Laminated,8
+TZe-222,258,Red,White,Laminated,8
+TZe-223,258,Blue,White,Laminated,8
+TZe-325,258,White,Black,Laminated,8
+TZe-421,258,Black,Red,Laminated,8
+TZe-521,258,Black,Blue,Laminated,8
+TZe-621,258,Black,Yellow,Laminated,8
+TZe-721,258,Black,Green,Laminated,8
+TZe-FX221,258,Black,White,Flexible ID,8
+TZe-FX621,258,Black,Yellow,Flexible ID,8
+TZe-N221,258,Black,White,Non-laminated,8
+TZe-S121,258,Black,Clear,Strong Adhesive,8
+TZe-S221,258,Black,White,Strong Adhesive,8
+TZe-S621,258,Black,Yellow,Strong Adhesive,8
+HSe-221,416,Black,White,Heat Shrink Tube,1.5
+TZe-111,257,Black,Clear,Laminated,8
+TZe-211,257,Black,White,Laminated,8
+TZe-315,257,White,Black,Laminated,8
+TZe-611,257,Black,Yellow,Laminated,8
+TZe-FX211,257,Black,White,Flexible ID,8
+TZe-FX611,257,Black,Yellow,Flexible ID,8
+TZe-S211,257,Black,White,Strong Adhesive,8
+HSe-211,415,Black,White,Heat Shrink Tube,1.5
+TZe-N201,263,Black,White,Non-laminated,8

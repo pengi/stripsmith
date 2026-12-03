@@ -12,6 +12,7 @@ pub mod command;
 pub mod document;
 pub mod element;
 pub mod error;
+pub mod media;
 mod printer_table;
 pub mod product;
 pub mod profile;
@@ -31,6 +32,7 @@ pub use element::{
     QR_STANDARD_QUIET_ZONE, QrEcc, QrProps, RectProps, Rotation, Symbology, TextProps,
 };
 pub use error::ModelError;
+pub use media::{MediaEntry, MediaSeries, media_by_id, media_for, media_for_tape, media_table};
 pub use product::{
     ProductCatalogue, ProductVariant, TapeProduct, builtin_products, parse_products_csv,
 };

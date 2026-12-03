@@ -1,7 +1,8 @@
 //! Tape products by order code (e.g. `TZe-241`): a built-in list of
-//! P-touch tapes (`data/tapes.csv`) plus user entries. Whether a device
-//! prints a product follows from its profile (supported family and width),
-//! not from the list.
+//! P-touch tapes (`data/tapes.csv`, widths by media ID from
+//! `data/media.csv`) plus user entries. Whether a device prints a product
+//! follows from its profile (supported family and width), not from the
+//! list.
 
 use std::fmt;
 use std::sync::LazyLock;
@@ -9,6 +10,7 @@ use std::sync::LazyLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::media::media_by_id;
 use crate::tape::{Color, MediaKind, TapeFamily, TapeSpec, widths_match};
 
 /// Built-in tape list.
@@ -143,9 +145,11 @@ fn media_of_type(kind: &str) -> Option<(MediaKind, Option<ProductVariant>)> {
 }
 
 /// Parses a tape list: `#` comment lines, a header line, then
-/// `code,width_mm,text_color,tape_color,type,length_m` rows.
+/// `code,media_id,text_color,tape_color,type,length_m` rows. The width
+/// comes from the media table row of `media_id`, whose series must match
+/// the geometry family of `type`.
 pub fn parse_products_csv(text: &str) -> Result<Vec<TapeProduct>, String> {
-    const HEADER: &str = "code,width_mm,text_color,tape_color,type,length_m";
+    const HEADER: &str = "code,media_id,text_color,tape_color,type,length_m";
     let mut lines = text
         .lines()
         .enumerate()
@@ -153,37 +157,47 @@ pub fn parse_products_csv(text: &str) -> Result<Vec<TapeProduct>, String> {
         .filter(|(_, l)| !l.is_empty() && !l.starts_with('#'));
     match lines.next() {
         Some((_, h)) if h == HEADER => {}
-        _ => return Err(format!("Missing header `{HEADER}`")),
+        _ => return Err(format!("[data error]: Missing header `{HEADER}`")),
     }
     let mut out = Vec::new();
     for (n, line) in lines {
         let f: Vec<&str> = line.split(',').map(str::trim).collect();
-        let [code, width, text, tape, kind, length] = f[..] else {
+        let [code, media_id, text, tape, kind, length] = f[..] else {
             return Err(format!(
-                "Invalid line {n}: expected 6 fields, got {}",
+                "[data error]: Invalid line {n}: expected 6 fields, got {}",
                 f.len()
             ));
         };
-        let number = |what: &str, v: &str| {
-            v.parse::<f64>()
-                .ok()
-                .filter(|x| x.is_finite() && *x > 0.0)
-                .ok_or_else(|| format!("Invalid {what} `{v}` on line {n}"))
-        };
-        let (media, variant) =
-            media_of_type(kind).ok_or_else(|| format!("Unknown type `{kind}` on line {n}"))?;
-        if code.is_empty() {
-            return Err(format!("Missing code on line {n}"));
+        let (media, variant) = media_of_type(kind)
+            .ok_or_else(|| format!("[data error]: Unknown type `{kind}` on line {n}"))?;
+        let entry = media_id
+            .parse::<u16>()
+            .ok()
+            .and_then(media_by_id)
+            .ok_or_else(|| format!("[data error]: Unknown media_id `{media_id}` on line {n}"))?;
+        if entry.series.family() != Some(media.family()) {
+            return Err(format!(
+                "[data error]: Invalid media_id `{media_id}` for type `{kind}` on line {n}: {} media",
+                entry.series
+            ));
         }
+        if code.is_empty() {
+            return Err(format!("[data error]: Missing code on line {n}"));
+        }
+        let length = length
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .ok_or_else(|| format!("[data error]: Invalid length `{length}` on line {n}"))?;
         let mut p = TapeProduct::new(
             code,
-            number("width", width)?,
+            entry.nominal_mm,
             media,
             Color::from_name(tape),
             Color::from_name(text),
         );
         p.variant = variant;
-        p.length_m = Some(number("length", length)?);
+        p.length_m = Some(length);
         out.push(p);
     }
     Ok(out)
@@ -327,24 +341,59 @@ mod tests {
 
     #[test]
     fn rejects_bad_lists() {
-        let h = "code,width_mm,text_color,tape_color,type,length_m\n";
+        let h = "code,media_id,text_color,tape_color,type,length_m\n";
         assert!(
             parse_products_csv("x\n")
                 .unwrap_err()
-                .starts_with("Missing header")
+                .starts_with("[data error]: Missing header")
         );
         assert_eq!(
-            parse_products_csv(&format!("{h}A,9,Black,White,Paper,8")).unwrap_err(),
-            "Unknown type `Paper` on line 2"
+            parse_products_csv(&format!("{h}A,258,Black,White,Paper,8")).unwrap_err(),
+            "[data error]: Unknown type `Paper` on line 2"
         );
         assert_eq!(
             parse_products_csv(&format!("{h}A,x,Black,White,Laminated,8")).unwrap_err(),
-            "Invalid width `x` on line 2"
+            "[data error]: Unknown media_id `x` on line 2"
+        );
+        assert_eq!(
+            parse_products_csv(&format!("{h}A,999,Black,White,Laminated,8")).unwrap_err(),
+            "[data error]: Unknown media_id `999` on line 2"
+        );
+        assert_eq!(
+            parse_products_csv(&format!("{h}A,421,Black,White,Laminated,8")).unwrap_err(),
+            "[data error]: Invalid media_id `421` for type `Laminated` on line 2: hs3 media"
+        );
+        assert_eq!(
+            parse_products_csv(&format!("{h}A,258,Black,White,Laminated,x")).unwrap_err(),
+            "[data error]: Invalid length `x` on line 2"
         );
         assert!(
-            parse_products_csv(&format!("{h}A,9,Black"))
+            parse_products_csv(&format!("{h}A,258,Black"))
                 .unwrap_err()
                 .contains("expected 6 fields")
+        );
+    }
+
+    /// Pins products of each media ID kind: widths resolve from the media
+    /// table as the former `width_mm` column held them.
+    #[test]
+    fn widths_resolve_by_media_id() {
+        let c = ProductCatalogue::builtin();
+        let w = |code: &str| {
+            let p = c.find(code).unwrap();
+            (p.width_mm, p.media.clone(), p.length_m)
+        };
+        assert_eq!(c.products.len(), 116);
+        assert_eq!(w("TZe-251"), (24.0, MediaKind::Laminated, Some(8.0)));
+        assert_eq!(w("TZe-221"), (9.0, MediaKind::Laminated, Some(8.0)));
+        assert_eq!(w("HSe-211"), (5.8, MediaKind::HeatShrink, Some(1.5)));
+        assert_eq!(w("HSe-221"), (8.8, MediaKind::HeatShrink, Some(1.5)));
+        assert_eq!(w("HSe-251"), (23.6, MediaKind::HeatShrink, Some(1.5)));
+        let first = &c.products[0];
+        assert_eq!(first.code, "TZe-151");
+        assert_eq!(
+            (first.tape_color.clone(), first.text_color.clone()),
+            (Color::Clear, Color::Black)
         );
     }
 

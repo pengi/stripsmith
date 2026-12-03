@@ -123,8 +123,9 @@ fn setup<'p>(
     if let Some(code) = media::tube_status_media_type(family)
         && !protocol.status_media_types.contains(&code)
     {
-        // The tables share tube rows per family; a model that reports no
-        // such media (PT-P910BT) takes no tubes.
+        // A model that reports no such media (PT-P910BT) takes no tubes.
+        // Built-in profiles already leave these rows out; profiles from
+        // elsewhere may not.
         return Err(unknown_width());
     }
     let width_code = match (family, tape.status_width_code) {
@@ -720,7 +721,7 @@ mod tests {
             .contains("Invalid length of label 1")
         );
 
-        // HS 3:1 9.0 mm: own pin range (42..86), media 17h, width unchecked.
+        // HS 3:1 9.0 mm: own pin range (42..86), media 17h, width code 9.
         let job = encode_job(
             &p,
             &[l],
@@ -730,7 +731,7 @@ mod tests {
         let t = texts(&job.bytes);
         let info = t.iter().find(|t| t.contains("ESC i z")).unwrap();
         assert!(
-            info.contains("valid 82h") && info.contains("media type 17h"),
+            info.contains("valid 86h") && info.contains("media type 17h, width 9 mm"),
             "{info}"
         );
         let mut edge = Bitmap::new(128, 100);
@@ -999,12 +1000,11 @@ mod tests {
         );
     }
 
-    /// Tubes on the PT-P900 and PT-E310BT families send their confirmed
-    /// width codes; a P750W HS 2:1 11.7 mm sends 12 from the table.
+    /// Tubes send the width code of their media row with the WIDTH flag;
+    /// a row without a code sends 0 and leaves the flag off.
     #[test]
     fn tube_width_codes_from_the_rows() {
-        let tube_info = |id: &str, media, width: f64| {
-            let p = device_profile(id).unwrap();
+        let tube_info_on = |p: &DeviceProfile, media, width: f64| {
             let t = p.tape_geometry(MediaKind::family(&media), width).unwrap();
             let mut b = Bitmap::new(p.head_pins as usize, 200);
             b.set(100, (t.pin_offset + 1) as usize, true);
@@ -1012,13 +1012,15 @@ mod tests {
                 media: Some(media),
                 ..JobOptions::new(width)
             };
-            let job = encode_job(&p, &[Label::new(&b, p.dpi_x)], &o).unwrap();
+            let job = encode_job(p, &[Label::new(&b, p.dpi_x)], &o).unwrap();
             annotate(&job.bytes, &p.protocol)
                 .into_iter()
                 .find(|i| i.text.contains("ESC i z"))
                 .unwrap()
                 .text
         };
+        let tube_info =
+            |id: &str, media, width| tube_info_on(&device_profile(id).unwrap(), media, width);
         let t = tube_info("brother-pt-p950nw", MediaKind::HeatShrink, 8.8);
         assert!(
             t.contains("valid 86h") && t.contains("media type 11h, width 9 mm"),
@@ -1027,10 +1029,19 @@ mod tests {
         let t = tube_info("brother-pt-e560bt", MediaKind::HeatShrink3To1, 5.2);
         assert!(t.contains("media type 17h, width 5 mm"), "{t}");
         let t = tube_info("brother-pt-e560bt", MediaKind::HeatShrink3To1, 11.2);
-        assert!(t.contains("valid 82h") && t.contains("width 0 mm"), "{t}");
+        assert!(t.contains("valid 86h") && t.contains("width 11 mm"), "{t}");
         let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink, 11.7);
         assert!(t.contains("valid 86h") && t.contains("width 12 mm"), "{t}");
         let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink, 8.8);
+        assert!(t.contains("valid 86h") && t.contains("width 9 mm"), "{t}");
+        let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink3To1, 21.0);
+        assert!(t.contains("valid 86h") && t.contains("width 21 mm"), "{t}");
+        // Every built-in row has a code; a profile row without one sends 0.
+        let mut p = pt_p750w();
+        for t in &mut p.tube_widths {
+            t.geometry.status_width_code = None;
+        }
+        let t = tube_info_on(&p, MediaKind::HeatShrink, 8.8);
         assert!(t.contains("valid 82h") && t.contains("width 0 mm"), "{t}");
     }
 

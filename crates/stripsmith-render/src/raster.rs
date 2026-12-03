@@ -160,7 +160,7 @@ mod tests {
     fn tape() -> TapeWidth {
         TapeWidth {
             width_mm: 12.0,
-            physical_width_mm: 11.9,
+            physical_width_mm: 12.0,
             printable_width_mm: 9.9,
             pin_offset: 29,
             pin_count: 70,
