@@ -1,4 +1,19 @@
 code,media_id,text_color,tape_color,type,length_m
+TZe-161,262,Black,Clear,Laminated,8
+TZe-261,262,Black,White,Laminated,8
+TZe-262,262,Red,White,Laminated,8
+TZe-263,262,Blue,White,Laminated,8
+TZe-365,262,White,Black,Laminated,8
+TZe-461,262,Black,Red,Laminated,8
+TZe-561,262,Black,Blue,Laminated,8
+TZe-661,262,Black,Yellow,Laminated,8
+TZe-M961,262,Black,Matte Silver,Laminated,8
+TZe-FX261,262,Black,White,Flexible ID,8
+TZe-FX661,262,Black,Yellow,Flexible ID,8
+TZe-S261,262,Black,White,Strong Adhesive,8
+TZe-S961,262,Black,Matte Silver,Strong Adhesive,8
+HSe-261E,424,Black,White,Heat Shrink Tube 3:1,1.5
+HSe-661E,424,Black,Yellow,Heat Shrink Tube 3:1,1.5
 TZe-151,261,Black,Clear,Laminated,8
 TZe-251,261,Black,White,Laminated,8
 TZe-252,261,Red,White,Laminated,8
@@ -21,6 +36,8 @@ TZe-S251,261,Black,White,Strong Adhesive,8
 TZe-S651,261,Black,Yellow,Strong Adhesive,8
 TZe-S951,261,Black,Matte Silver,Strong Adhesive,8
 HSe-251,419,Black,White,Heat Shrink Tube,1.5
+HSe-251E,423,Black,White,Heat Shrink Tube 3:1,1.5
+HSe-651E,423,Black,Yellow,Heat Shrink Tube 3:1,1.5
 TZe-141,260,Black,Clear,Laminated,8
 TZe-145,260,White,Clear,Laminated,8
 TZe-241,260,Black,White,Laminated,8
@@ -90,6 +107,8 @@ TZe-S131,259,Black,Clear,Strong Adhesive,8
 TZe-S231,259,Black,White,Strong Adhesive,8
 TZe-S631,259,Black,Yellow,Strong Adhesive,8
 HSe-231,417,Black,White,Heat Shrink Tube,1.5
+HSe-231E,422,Black,White,Heat Shrink Tube 3:1,1.5
+HSe-631E,422,Black,Yellow,Heat Shrink Tube 3:1,1.5
 TZe-121,258,Black,Clear,Laminated,8
 TZe-221,258,Black,White,Laminated,8
 TZe-222,258,Red,White,Laminated,8
@@ -106,6 +125,8 @@ TZe-S121,258,Black,Clear,Strong Adhesive,8
 TZe-S221,258,Black,White,Strong Adhesive,8
 TZe-S621,258,Black,Yellow,Strong Adhesive,8
 HSe-221,416,Black,White,Heat Shrink Tube,1.5
+HSe-221E,421,Black,White,Heat Shrink Tube 3:1,1.5
+HSe-621E,421,Black,Yellow,Heat Shrink Tube 3:1,1.5
 TZe-111,257,Black,Clear,Laminated,8
 TZe-211,257,Black,White,Laminated,8
 TZe-315,257,White,Black,Laminated,8
@@ -114,4 +135,6 @@ TZe-FX211,257,Black,White,Flexible ID,8
 TZe-FX611,257,Black,Yellow,Flexible ID,8
 TZe-S211,257,Black,White,Strong Adhesive,8
 HSe-211,415,Black,White,Heat Shrink Tube,1.5
+HSe-211E,420,Black,White,Heat Shrink Tube 3:1,1.5
+HSe-611E,420,Black,Yellow,Heat Shrink Tube 3:1,1.5
 TZe-N201,263,Black,White,Non-laminated,8

@@ -52,10 +52,10 @@ fn products_and_detected_tape() {
         // Read-only: available without --allow-print.
         let h = start(ServerOptions::default()).await;
         let all = h.ok("list_tape_products", json!({})).await;
-        // Built-in list (116) plus one user entry.
-        assert_eq!(all["products"].as_array().unwrap().len(), 117);
+        // Built-in list (139) plus one user entry.
+        assert_eq!(all["products"].as_array().unwrap().len(), 140);
         let tubes = h
-            .ok("list_tape_products", json!({"search": "heat-shrink"}))
+            .ok("list_tape_products", json!({"search": "heat-shrink 2:1"}))
             .await;
         let codes: Vec<_> = tubes["products"]
             .as_array()
@@ -64,6 +64,10 @@ fn products_and_detected_tape() {
             .map(|p| p["code"].as_str().unwrap())
             .collect();
         assert_eq!(codes.len(), 5);
+        let tubes3 = h
+            .ok("list_tape_products", json!({"search": "heat-shrink 3:1"}))
+            .await;
+        assert_eq!(tubes3["products"].as_array().unwrap().len(), 10);
         let hse241 = tubes["products"]
             .as_array()
             .unwrap()

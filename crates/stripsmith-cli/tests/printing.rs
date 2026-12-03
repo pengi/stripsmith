@@ -661,7 +661,7 @@ fn tapes_list_and_user_entries() {
         "TZe-621\t9 mm laminated, black on yellow\t8 m\n"
     );
     let o = e.run(&["tapes", "list"]);
-    assert_eq!(stdout(&o).lines().count(), 116);
+    assert_eq!(stdout(&o).lines().count(), 139);
     let o = e.run(&["tapes", "list", "--search", "TZe-SE4"]);
     assert!(stdout(&o).contains("security"), "{}", stdout(&o));
 

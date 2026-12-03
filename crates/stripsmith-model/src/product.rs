@@ -138,8 +138,9 @@ fn media_of_type(kind: &str) -> Option<(MediaKind, Option<ProductVariant>)> {
         "Fabric" => (MediaKind::Fabric, None),
         // Satin ribbon (TZe-R): not laminated, no half cut.
         "Ribbon" => (MediaKind::Satin, None),
-        // The list holds HS 2:1 tubes only (HSe-2x1).
+        // HS 2:1 tubes (HSe-2x1); 3:1 tubes (HSe-2x1E) use the next entry.
         "Heat Shrink Tube" => (MediaKind::HeatShrink, None),
+        "Heat Shrink Tube 3:1" => (MediaKind::HeatShrink3To1, None),
         _ => return None,
     })
 }
@@ -265,16 +266,83 @@ mod tests {
     fn builtins_parse_and_fit_the_p750w() {
         let p = pt_p750w();
         let all = parse_products_csv(TAPES_CSV).unwrap();
-        assert_eq!(all.len(), 116);
+        assert_eq!(all.len(), 139);
         let mut codes = std::collections::HashSet::new();
         for product in &all {
-            assert!(p.supports_tape(&product.spec()), "{product}");
+            // 36 mm tape and 31 mm 3:1 tube need a wider print head.
+            let wide = product.width_mm >= 31.0;
+            assert_eq!(p.supports_tape(&product.spec()), !wide, "{product}");
             assert_eq!(product.family, product.media.family());
             assert!(codes.insert(product.code.to_lowercase()), "{product}");
         }
         // The profile's catalogue holds each distinct supported tape once.
         assert!(p.catalogue.iter().all(|t| p.supports_tape(t)));
-        assert!(all.iter().all(|x| p.catalogue.contains(&x.spec())));
+        assert!(
+            all.iter()
+                .filter(|x| p.supports_tape(&x.spec()))
+                .all(|x| p.catalogue.contains(&x.spec()))
+        );
+    }
+
+    /// 36 mm TZe products appear in P900-family catalogues only; HS 3:1
+    /// products appear where the status media types list 0x17.
+    #[test]
+    fn products_follow_device_profiles() {
+        let all = builtin_products();
+        let tze36 = all
+            .iter()
+            .filter(|x| x.width_mm == 36.0)
+            .collect::<Vec<_>>();
+        assert_eq!(tze36.len(), 13);
+        let hs3 = all
+            .iter()
+            .filter(|x| x.media == MediaKind::HeatShrink3To1)
+            .collect::<Vec<_>>();
+        assert_eq!(hs3.len(), 10);
+        for profile in crate::profile::device_profiles() {
+            let p900 = profile.family == crate::profile::PrinterFamily::P900;
+            for x in &tze36 {
+                assert_eq!(
+                    profile.catalogue.contains(&x.spec()),
+                    p900,
+                    "{} {x}",
+                    profile.id
+                );
+            }
+            let has_hs3 = profile.protocol.status_media_types.contains(&0x17);
+            for x in &hs3 {
+                if !has_hs3 {
+                    assert!(!profile.catalogue.contains(&x.spec()), "{} {x}", profile.id);
+                } else if x.width_mm < 31.0 {
+                    assert!(profile.catalogue.contains(&x.spec()), "{} {x}", profile.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_products_resolve() {
+        let c = ProductCatalogue::builtin();
+        let p = c.find("TZe-261").unwrap();
+        assert_eq!((p.width_mm, p.length_m), (36.0, Some(8.0)));
+        assert_eq!(p.tape_color, Color::White);
+        let s = c.find("TZe-S961").unwrap();
+        assert_eq!(s.variant, Some(ProductVariant::StrongAdhesive));
+        assert_eq!(c.find("TZe-FX661").unwrap().media, MediaKind::FlexibleId);
+        let h = c.find("HSe-651E").unwrap();
+        assert_eq!(
+            (
+                h.width_mm,
+                h.media.clone(),
+                h.tape_color.clone(),
+                h.length_m
+            ),
+            (21.0, MediaKind::HeatShrink3To1, Color::Yellow, Some(1.5))
+        );
+        assert_eq!(c.find("HSe-261E").unwrap().width_mm, 31.0);
+        assert_eq!(c.find("HSe-211E").unwrap().width_mm, 5.2);
+        // 2:1 and 3:1 tubes of the same colour are distinct tapes.
+        assert_eq!(c.find("HSe-231").unwrap().media, MediaKind::HeatShrink);
     }
 
     /// The user's cassettes (plan.md "Tape catalogue and heat-shrink
@@ -383,14 +451,14 @@ mod tests {
             let p = c.find(code).unwrap();
             (p.width_mm, p.media.clone(), p.length_m)
         };
-        assert_eq!(c.products.len(), 116);
+        assert_eq!(c.products.len(), 139);
         assert_eq!(w("TZe-251"), (24.0, MediaKind::Laminated, Some(8.0)));
         assert_eq!(w("TZe-221"), (9.0, MediaKind::Laminated, Some(8.0)));
         assert_eq!(w("HSe-211"), (5.8, MediaKind::HeatShrink, Some(1.5)));
         assert_eq!(w("HSe-221"), (8.8, MediaKind::HeatShrink, Some(1.5)));
         assert_eq!(w("HSe-251"), (23.6, MediaKind::HeatShrink, Some(1.5)));
         let first = &c.products[0];
-        assert_eq!(first.code, "TZe-151");
+        assert_eq!(first.code, "TZe-161");
         assert_eq!(
             (first.tape_color.clone(), first.text_color.clone()),
             (Color::Clear, Color::Black)
@@ -408,8 +476,9 @@ mod tests {
         let codes: Vec<_> = c.matching(&yellow).map(|p| p.code.as_str()).collect();
         assert!(codes.contains(&"TZe-621"), "{codes:?}");
         assert!(codes.iter().all(|c| c.starts_with("TZe-")));
-        assert_eq!(c.search("heat-shrink").count(), 5);
-        assert_eq!(c.search("hse-2").count(), 5);
+        assert_eq!(c.search("heat-shrink 2:1").count(), 5);
+        assert_eq!(c.search("heat-shrink 3:1").count(), 10);
+        assert_eq!(c.search("hse-2").count(), 10);
 
         c.merge([
             TapeProduct::new(
