@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <filter id="filter-1" filterUnits="userSpaceOnUse" x="15" y="15" width="994" height="994" data-vc-blend="multiply" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="11"/><feOffset dx="0" dy="14" result="shadow"/><feFlood flood-color="#000000" flood-opacity="0.45"/><feComposite in2="shadow" operator="in" result="paint"/><feMerge><feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <linearGradient id="linear-gradient-1" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#323c52"/>
+      <stop offset="1" stop-color="#141924"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-2" x1="512" y1="80" x2="512" y2="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#141924"/>
+    </linearGradient>
+    <filter id="filter-2" filterUnits="userSpaceOnUse" x="93.96" y="383.76" width="840.24" height="452.04" data-vc-blend="multiply" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="10"/><feOffset dx="0" dy="16" result="shadow"/><feFlood flood-color="#000000" flood-opacity="0.55"/><feComposite in2="shadow" operator="in" result="paint"/><feMerge><feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <linearGradient id="linear-gradient-3" x1="491.209" y1="502.185" x2="536.949" y2="717.378" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.75" stop-color="#eceef2"/>
+      <stop offset="1" stop-color="#d3d8e1"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-4" x1="504.723" y1="565.765" x2="523.435" y2="653.798" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2a3245"/>
+      <stop offset="1" stop-color="#151a24"/>
+    </linearGradient>
+    <filter id="filter-3" filterUnits="userSpaceOnUse" x="394.41" y="93.48" width="376.2" height="279.2" data-vc-blend="multiply" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="8"/><feOffset dx="0" dy="14" result="shadow"/><feFlood flood-color="#000000" flood-opacity="0.45"/><feComposite in2="shadow" operator="in" result="paint"/><feMerge><feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <linearGradient id="linear-gradient-5" x1="-61.612" y1="567.435" x2="-29.112" y2="623.727" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7d9dff"/>
+      <stop offset="1" stop-color="#2f55d4"/>
+    </linearGradient>
+    <filter id="filter-4" filterUnits="userSpaceOnUse" x="271.36" y="196.98" width="283.36" height="337.16" data-vc-blend="multiply" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="8"/><feOffset dx="0" dy="14" result="shadow"/><feFlood flood-color="#000000" flood-opacity="0.45"/><feComposite in2="shadow" operator="in" result="paint"/><feMerge><feMergeNode in="paint"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <linearGradient id="linear-gradient-6" x1="195.028" y1="95.948" x2="288.558" y2="41.948" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a9bfff"/>
+      <stop offset="0.45" stop-color="#5b84ff"/>
+      <stop offset="1" stop-color="#2b4fc7"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-7" x1="179.439" y1="104.948" x2="304.147" y2="32.948" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a9bfff"/>
+      <stop offset="0.45" stop-color="#5b84ff"/>
+      <stop offset="1" stop-color="#2b4fc7"/>
+    </linearGradient>
+  </defs>
+  <title>stripsmith-icon</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <g filter="url(#filter-1)">
+      <polygon id="tile" points="770,64 794.8,65.63 819.18,70.47 842.71,78.46 865,89.46 885.66,103.26 904.35,119.65 920.74,138.34 934.54,159 945.54,181.29 953.53,204.82 958.37,229.2 960,254 960,770 958.37,794.8 953.53,819.18 945.54,842.71 934.54,865 920.74,885.66 904.35,904.35 885.66,920.74 865,934.54 842.71,945.54 819.18,953.53 794.8,958.37 770,960 254,960 229.2,958.37 204.82,953.53 181.29,945.54 159,934.54 138.34,920.74 119.65,904.35 103.26,885.66 89.46,865 78.46,842.71 70.47,819.18 65.63,794.8 64,770 64,254 65.63,229.2 70.47,204.82 78.46,181.29 89.46,159 103.26,138.34 119.65,119.65 138.34,103.26 159,89.46 181.29,78.46 204.82,70.47 229.2,65.63 254,64" fill="url(#linear-gradient-1)"/>
+    </g>
+    <polygon id="tile-sheen" points="764,80 786.97,81.51 809.55,86 831.35,93.4 852,103.58 871.14,116.37 888.45,131.55 903.63,148.86 916.42,168 926.6,188.65 934,210.45 938.49,233.03 940,256 940,344 938.49,366.97 934,389.55 926.6,411.35 916.42,432 903.63,451.14 888.45,468.45 871.14,483.63 852,496.42 831.35,506.6 809.55,514 786.97,518.49 764,520 260,520 237.03,518.49 214.45,514 192.65,506.6 172,496.42 152.86,483.63 135.55,468.45 120.37,451.14 107.58,432 97.4,411.35 90,389.55 85.51,366.97 84,344 84,256 85.51,233.03 90,210.45 97.4,188.65 107.58,168 120.37,148.86 135.55,131.55 152.86,116.37 172,103.58 192.65,93.4 214.45,86 237.03,81.51 260,80" fill="url(#linear-gradient-2)" opacity="0.07"/>
+    <g filter="url(#filter-2)">
+      <polygon id="tape" points="819.87,432.33 824.93,431.76 830.01,432.19 834.91,433.61 839.43,435.95 843.41,439.13 846.7,443.03 849.16,447.5 850.7,452.35 885.63,616.68 886.2,621.75 885.77,626.83 884.35,631.72 882.01,636.25 878.83,640.23 874.93,643.51 870.46,645.98 865.61,647.52 208.29,787.24 203.23,787.8 198.15,787.37 193.25,785.95 188.73,783.61 184.74,780.43 181.46,776.53 179,772.07 177.45,767.21 142.53,602.88 141.96,597.82 142.39,592.74 143.81,587.84 146.15,583.31 149.33,579.33 153.23,576.05 157.69,573.59 162.55,572.04" fill="url(#linear-gradient-3)"/>
+    </g>
+    <polygon id="text-left" points="436.25,580.32 439.76,579.93 443.28,580.23 446.67,581.21 449.8,582.83 452.56,585.03 454.83,587.73 456.53,590.82 457.6,594.18 468.83,647 469.22,650.51 468.92,654.03 467.94,657.42 466.32,660.55 464.12,663.31 461.42,665.58 458.33,667.28 454.96,668.35 240.75,713.88 237.24,714.28 233.73,713.98 230.34,713 227.2,711.37 224.45,709.17 222.17,706.47 220.47,703.38 219.4,700.02 208.17,647.2 207.78,643.69 208.08,640.18 209.06,636.79 210.68,633.65 212.89,630.9 215.59,628.62 218.68,626.92 222.04,625.85" fill="url(#linear-gradient-4)"/>
+    <polygon id="text-right" points="768.82,509.63 772.33,509.24 775.85,509.54 779.24,510.52 782.37,512.14 785.13,514.34 787.4,517.04 789.1,520.13 790.17,523.49 801.4,576.31 801.79,579.82 801.49,583.34 800.51,586.73 798.89,589.86 796.69,592.62 793.99,594.89 790.9,596.59 787.53,597.66 591.91,639.24 588.4,639.64 584.88,639.34 581.49,638.36 578.36,636.73 575.6,634.53 573.33,631.83 571.62,628.74 570.56,625.38 559.33,572.56 558.94,569.05 559.24,565.54 560.22,562.15 561.84,559.01 564.04,556.26 566.74,553.98 569.83,552.28 573.19,551.21" fill="url(#linear-gradient-4)"/>
+    <line id="half-cut" x1="495.37" y1="521.75" x2="532.79" y2="697.81" fill="none" stroke="#8a93a6" stroke-width="14" stroke-linecap="round" stroke-miterlimit="10" stroke-dasharray="26 20"/>
+    <line id="impact" x1="367.59" y1="497.79" x2="318.2" y2="467.4" fill="none" stroke="#ffd166" stroke-width="16" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line id="impact-2" data-name="impact" x1="362.09" y1="529.63" x2="307.26" y2="536.17" fill="none" stroke="#ffd166" stroke-width="16" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line id="impact-3" data-name="impact" x1="606.26" y1="447.06" x2="641.4" y2="400.74" fill="none" stroke="#ffd166" stroke-width="16" stroke-linecap="round" stroke-miterlimit="10"/>
+    <g filter="url(#filter-3)">
+      <polygon id="hammer-handle" points="683.17,137.44 688.53,135.01 694.25,133.67 700.13,133.48 705.93,134.44 711.44,136.51 716.43,139.62 720.73,143.64 724.15,148.42 726.65,152.75 729.08,158.1 730.41,163.83 730.61,169.71 729.65,175.51 727.58,181.01 724.47,186.01 720.45,190.3 715.67,193.73 481.84,328.73 476.49,331.15 470.76,332.49 464.88,332.68 459.08,331.72 453.57,329.65 448.58,326.55 444.29,322.53 440.86,317.75 438.36,313.42 435.94,308.06 434.6,302.33 434.41,296.45 435.37,290.65 437.44,285.15 440.54,280.15 444.56,275.86 449.34,272.44" fill="url(#linear-gradient-5)"/>
+    </g>
+    <g filter="url(#filter-4)">
+      <polygon id="hammer-head" points="375.27,240.14 379.56,238.2 384.14,237.13 388.84,236.98 393.49,237.75 397.89,239.4 401.88,241.89 405.32,245.1 408.06,248.93 511.56,428.2 513.5,432.48 514.57,437.06 514.72,441.77 513.96,446.41 512.3,450.81 509.81,454.81 506.6,458.24 502.77,460.98 450.81,490.98 446.53,492.92 441.94,493.99 437.24,494.14 432.6,493.38 428.2,491.72 424.2,489.24 420.77,486.02 418.03,482.2 314.53,302.93 312.59,298.64 311.52,294.06 311.36,289.36 312.13,284.72 313.79,280.31 316.27,276.32 319.49,272.88 323.31,270.14" fill="url(#linear-gradient-6)"/>
+    </g>
+    <polygon id="hammer-face" points="503.56,414.34 506.77,412.88 510.21,412.08 513.74,411.97 517.22,412.54 520.52,413.78 523.52,415.65 526.09,418.06 528.15,420.93 544.15,448.64 545.6,451.85 546.4,455.29 546.52,458.82 545.95,462.3 544.7,465.6 542.84,468.6 540.43,471.17 537.56,473.23 444.03,527.23 440.81,528.69 437.38,529.49 433.85,529.6 430.37,529.03 427.07,527.78 424.07,525.92 421.49,523.51 419.44,520.64 403.44,492.93 401.98,489.71 401.18,486.28 401.07,482.75 401.64,479.27 402.88,475.97 404.75,472.97 407.16,470.39 410.03,468.34" fill="url(#linear-gradient-7)"/>
+    <polygon id="hammer-shine" points="336.41,286.83 338.02,286.1 339.74,285.7 341.5,285.64 343.24,285.93 344.89,286.55 346.39,287.48 347.68,288.69 348.7,290.12 431.7,433.88 432.43,435.49 432.83,437.21 432.89,438.97 432.6,440.71 431.98,442.37 431.05,443.86 429.84,445.15 428.41,446.18 428.41,446.18 426.8,446.91 425.09,447.31 423.32,447.37 421.58,447.08 419.93,446.46 418.43,445.52 417.14,444.32 416.12,442.88 333.12,299.12 332.39,297.52 331.99,295.8 331.93,294.04 332.22,292.3 332.84,290.64 333.77,289.15 334.98,287.86" fill="#ffffff" opacity="0.45"/>
+  </g>
+</svg>

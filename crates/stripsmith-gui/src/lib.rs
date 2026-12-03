@@ -79,6 +79,15 @@ pub const DEFAULT_RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
 #[cfg(not(target_os = "macos"))]
 pub const DEFAULT_RENDERER: eframe::Renderer = eframe::Renderer::Glow;
 
+/// Returns the window and taskbar icon. Desktop environments that use the
+/// installed `stripsmith.desktop` entry take its themed icon instead.
+fn window_icon() -> std::sync::Arc<eframe::egui::IconData> {
+    let png = include_bytes!("../../../assets/icon/stripsmith-256.png");
+    std::sync::Arc::new(
+        eframe::icon_data::from_png_bytes(png).expect("bundled icon is a valid PNG"),
+    )
+}
+
 /// Opens the editor window and runs until it closes.
 pub fn run(options: AppOptions) -> Result<(), String> {
     let native = eframe::NativeOptions {
@@ -86,7 +95,8 @@ pub fn run(options: AppOptions) -> Result<(), String> {
             .with_title("stripsmith")
             .with_app_id("stripsmith")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            .with_icon(window_icon()),
         renderer: renderer_from_env()?,
         ..Default::default()
     };
