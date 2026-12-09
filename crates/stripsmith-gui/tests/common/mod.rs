@@ -7,15 +7,17 @@ use std::path::PathBuf;
 use eframe::egui::{self, Modifiers, PointerButton, Pos2, ThemePreference, Vec2, vec2};
 use egui_kittest::Harness;
 use stripsmith_app::WorkspaceOptions;
+use stripsmith_gui::products::ProductsState;
 use stripsmith_gui::{AppOptions, StripsmithApp};
-use stripsmith_model::Frame;
+use stripsmith_model::{Frame, builtin_products};
 
 pub fn crates_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
 /// Returns the app with `path` open (`None`: a new document), fonts from
-/// the render fixtures only, so output does not depend on installed fonts.
+/// the render fixtures only and the built-in tape catalogue, so output does
+/// not depend on installed fonts or the user's tapes.
 pub fn harness_with(
     path: Option<PathBuf>,
     theme: ThemePreference,
@@ -77,6 +79,9 @@ fn harness_opts(
         .with_max_steps(12)
         .with_theme(harness_theme)
         .build_eframe(move |cc| StripsmithApp::new(&cc.egui_ctx, options));
+    // The built-in catalogue without the user's `tapes.toml`, so tape
+    // selectors show the same products on every machine.
+    h.state_mut().editor.products = ProductsState::with_products(builtin_products());
     h.run();
     h
 }

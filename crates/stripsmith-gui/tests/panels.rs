@@ -1,5 +1,5 @@
-//! Panel tests on egui_kittest: font selector, tape product picker, data
-//! panel with batch preview, and live drags over embedded fonts.
+//! Panel tests on egui_kittest: font selector, tape selector, data panel
+//! with batch preview, and live drags over embedded fonts.
 
 mod common;
 
@@ -10,13 +10,16 @@ use common::*;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, Modifiers, ThemePreference, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use stripsmith_app::Row;
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::data_panel::DataDialog;
 use stripsmith_gui::products::ProductsState;
-use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, MediaKind, TapeProduct};
+use stripsmith_model::{
+    Color, Command, ElementKind, Field, FontRef, MediaKind, TapeChoices, TapeProduct, TapeSpec,
+    builtin_products,
+};
 
 /// Directory of the bundled UI fonts; tests use Inter as a second family.
 fn ui_fonts_dir() -> PathBuf {
@@ -134,8 +137,21 @@ fn products() -> ProductsState {
     ])
 }
 
+/// Returns the name of a colour pair as the selector shows it.
+fn pair(text: &Color, tape: &Color) -> String {
+    let cap = |c: &Color| {
+        let s = c.to_string();
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(f) => f.to_uppercase().chain(chars).collect::<String>(),
+            None => s,
+        }
+    };
+    format!("{} on {}", cap(text), cap(tape))
+}
+
 fn pick_product(h: &mut Harness<'_, StripsmithApp>, code: &str) {
-    h.get_by_label_contains("Choose product").click();
+    h.get_by_label("Tape product").click();
     h.run();
     h.get_by_label(code).click();
     h.run();
@@ -178,16 +194,271 @@ fn product_pick_sets_tape_and_scales_with_layout() {
     );
 }
 
-#[test]
-fn snapshot_product_picker_dark() {
-    let mut h = harness(ThemePreference::Dark);
-    h.state_mut().editor.products = products();
+fn tape(h: &Harness<'_, StripsmithApp>) -> TapeSpec {
+    h.state().editor.template().tape.clone()
+}
+
+/// Returns the tape selector's dropdown `label`; "Tape colour" also names
+/// a checkbox.
+fn dropdown<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == Role::ComboBox)
+        .unwrap_or_else(|| panic!("dropdown {label}"))
+}
+
+/// Returns the text a selector button or the product row shows.
+fn shown(h: &Harness<'_, StripsmithApp>, label: &str) -> String {
+    h.get_all_by_label(label)
+        .find(|n| matches!(n.accesskit_node().role(), Role::ComboBox | Role::Button))
+        .unwrap_or_else(|| panic!("selector {label}"))
+        .accesskit_node()
+        .value()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Opens the dropdown `button` and picks the row `row`.
+fn choose(h: &mut Harness<'_, StripsmithApp>, button: &str, row: &str) {
+    dropdown(h, button).click();
     h.run();
-    h.get_by_label_contains("Choose product").click();
+    h.get_by_label(row).click();
+    h.run();
+}
+
+#[test]
+fn type_change_takes_closest_width_and_offered_colours() {
+    let mut h = harness(ThemePreference::Light);
+    assert_eq!(
+        (shown(&h, "Tape type"), shown(&h, "Tape width")),
+        ("Laminated".into(), "12 mm".into())
+    );
+    assert_eq!(shown(&h, "Tape colour"), "White");
+    assert_eq!(shown(&h, "Tape product"), "TZe-231");
+
+    dropdown(&h, "Tape colour").click();
+    h.run();
+    h.get_by_label("Search colours").type_text("black yellow");
+    h.run();
+    h.get_by_label("Black on Yellow").click();
+    h.run();
+    let lam = |w, tape| TapeSpec {
+        width_mm: w,
+        media: MediaKind::Laminated,
+        tape_color: tape,
+        text_color: Color::Black,
+    };
+    assert_eq!(tape(&h), lam(12.0, Color::Yellow));
+    assert_eq!(shown(&h, "Tape product"), "TZe-631");
+
+    // Flexible ID offers black on yellow at 12 mm: the colours stay.
+    choose(&mut h, "Tape type", "Flexible ID");
+    assert_eq!(
+        tape(&h),
+        TapeSpec {
+            media: MediaKind::FlexibleId,
+            ..lam(12.0, Color::Yellow)
+        }
+    );
+    assert_eq!(shown(&h, "Tape type"), "Flex ID");
+    assert_eq!(shown(&h, "Tape product"), "TZe-FX631");
+
+    // Heat-shrink 2:1: the closest tube width, black on white only.
+    choose(&mut h, "Tape type", "Heat-shrink 2:1");
+    assert_eq!(
+        tape(&h),
+        TapeSpec {
+            media: MediaKind::HeatShrink,
+            ..lam(11.7, Color::White)
+        }
+    );
+    assert_eq!(shown(&h, "Tape width"), "11.7 mm");
+    // Each pick is one undo step; the selector closes after it.
+    assert_eq!(undo_len(&h), 3);
+    assert!(h.query_by_label("Laminated").is_none(), "type list closed");
+    assert!(
+        h.state().editor.errors.is_empty(),
+        "{:?}",
+        h.state().editor.errors
+    );
+
+    // The width list holds the tube widths of the catalogue only.
+    dropdown(&h, "Tape width").click();
+    h.run();
+    let all = builtin_products();
+    let choices = TapeChoices::new(&all, None, "x");
+    for w in choices.widths(&tape(&h)) {
+        assert!(w.in_catalogue);
+        h.get_by_label(&format!("{} mm", w.width_mm));
+    }
+    assert!(h.query_by_label("12 mm").is_none());
+}
+
+#[test]
+fn colour_list_holds_colours_of_type_and_width() {
+    let mut h = harness(ThemePreference::Light);
+    let all = builtin_products();
+    let choices = TapeChoices::new(&all, None, "x");
+    let pairs = |spec: &TapeSpec| -> Vec<String> {
+        choices
+            .colours(spec)
+            .iter()
+            .map(|c| pair(&c.text_color, &c.tape_color))
+            .collect()
+    };
+
+    // Fabric at 12 mm: one pair, no search field.
+    choose(&mut h, "Tape type", "Fabric");
+    let fabric = tape(&h);
+    assert_eq!(fabric.media, MediaKind::Fabric);
+    dropdown(&h, "Tape colour").click();
+    h.run();
+    assert!(h.query_by_label("Search colours").is_none());
+    let offered = pairs(&fabric);
+    assert_eq!(offered, ["Blue on White"]);
+    h.get_by_label("Blue on White");
+    h.get_by_label_contains("1 colour for Fabric 12 mm");
+    assert!(h.query_by_label("Black on White").is_none());
+    dropdown(&h, "Tape colour").click();
+    h.run();
+
+    // Laminated 12 mm: a long list with a search field over the pairs.
+    choose(&mut h, "Tape type", "Laminated");
+    let lam = tape(&h);
+    let offered = pairs(&lam);
+    assert!(offered.len() >= 8, "{offered:?}");
+    let search = |h: &mut Harness<'_, StripsmithApp>, text: &str| {
+        // Opening the list clears the search text.
+        dropdown(h, "Tape colour").click();
+        h.run();
+        h.get_by_label("Search colours").type_text(text);
+        h.run();
+    };
+    let close = |h: &mut Harness<'_, StripsmithApp>| {
+        dropdown(h, "Tape colour").click();
+        h.run();
+    };
+    search(&mut h, "");
+    h.get_by_label_contains(&format!("{} colours for Laminated 12 mm", offered.len()));
+    close(&mut h);
+    for name in &offered {
+        search(&mut h, name);
+        h.get_by_label(name);
+        close(&mut h);
+    }
+    // A pair of another type or width, whose words no listed row holds.
+    let rows: Vec<String> = choices
+        .colours(&lam)
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {}",
+                pair(&c.text_color, &c.tape_color),
+                c.codes.join(", ")
+            )
+            .to_lowercase()
+        })
+        .collect();
+    let elsewhere = all
+        .iter()
+        .map(|p| pair(&p.text_color, &p.tape_color))
+        .find(|name| {
+            rows.iter().all(|row| {
+                !name
+                    .to_lowercase()
+                    .split_whitespace()
+                    .all(|w| row.contains(w))
+            })
+        })
+        .expect("a pair missing at 12 mm laminated");
+    search(&mut h, &elsewhere);
+    assert!(h.query_by_label(&elsewhere).is_none(), "{elsewhere}");
+    h.get_by_label("No match");
+}
+
+#[test]
+fn product_row_opens_full_search() {
+    let mut h = harness(ThemePreference::Light);
+    h.get_by_label("Tape product").click();
+    h.run();
+    h.get_by_label("Search tapes").type_text("12 yellow fx");
+    h.run();
+    assert!(
+        h.query_by_label("TZe-631").is_none(),
+        "words narrow the list"
+    );
+    h.get_by_label("TZe-FX631").click();
+    h.run();
+    assert_eq!(
+        tape(&h),
+        TapeSpec {
+            width_mm: 12.0,
+            media: MediaKind::FlexibleId,
+            tape_color: Color::Yellow,
+            text_color: Color::Black,
+        }
+    );
+    assert_eq!(
+        [
+            shown(&h, "Tape type"),
+            shown(&h, "Tape width"),
+            shown(&h, "Tape colour")
+        ],
+        ["Flex ID", "12 mm", "Yellow"]
+    );
+    assert!(h.query_by_label("Search tapes").is_none(), "search closed");
+    assert_eq!(undo_len(&h), 1);
+}
+
+#[test]
+fn custom_colours_show_colour_combos() {
+    let mut h = harness(ThemePreference::Light);
+    let combo = |h: &Harness<'_, StripsmithApp>| h.query_by_label("Custom text colour").is_some();
+    assert!(!combo(&h));
+    choose(&mut h, "Tape colour", "Custom colours…");
+    assert!(combo(&h));
+    h.get_by_label("Custom tape colour");
+
+    h.get_by_label("Custom text colour").click();
+    h.run();
+    h.get_by_label("Green").click();
+    h.run();
+    let t = tape(&h);
+    assert_eq!((t.text_color, t.tape_color), (Color::Green, Color::White));
+    assert_eq!(shown(&h, "Tape product"), "Custom tape");
+
+    // Off the catalogue the combos stay, even with the toggle off.
+    choose(&mut h, "Tape colour", "Custom colours…");
+    assert!(combo(&h));
+    choose(&mut h, "Tape colour", "Black on White");
+    assert!(!combo(&h));
+    assert_eq!(shown(&h, "Tape product"), "TZe-231");
+}
+
+fn snapshot_selector(theme: ThemePreference, name: &str) {
+    let mut h = harness(theme);
+    h.remove_cursor();
+    h.run();
+    common::snapshot(&mut h, name);
+}
+
+#[test]
+fn snapshot_tape_selector_light() {
+    snapshot_selector(ThemePreference::Light, "tape_selector_light");
+}
+
+#[test]
+fn snapshot_tape_selector_dark() {
+    snapshot_selector(ThemePreference::Dark, "tape_selector_dark");
+}
+
+#[test]
+fn snapshot_tape_selector_colours_light() {
+    let mut h = harness(ThemePreference::Light);
+    dropdown(&h, "Tape colour").click();
     h.run();
     h.remove_cursor();
     h.run();
-    common::snapshot(&mut h, "product_picker_dark");
+    common::snapshot(&mut h, "tape_selector_colours_light");
 }
 
 /// Returns the sample app with a required field `dept` without default

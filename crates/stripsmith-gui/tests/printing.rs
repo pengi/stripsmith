@@ -459,6 +459,35 @@ fn confirm_tape_dialog_sets_loaded_tape() {
     h.get_by_label_contains("Confirm loaded tape").click();
     h.run();
     assert!(h.state().printers.confirm.is_some());
+    // The printer reports 12 mm: the width is locked, and types without
+    // 12 mm products cannot be picked. The inspector shows a selector
+    // too; the dialog's comes last.
+    fn dropdown<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest::Node<'a> {
+        h.get_all_by_role_and_label(Role::ComboBox, label)
+            .last()
+            .unwrap()
+    }
+    assert!(dropdown(&h, "Tape width").accesskit_node().is_disabled());
+    assert!(!dropdown(&h, "Tape type").accesskit_node().is_disabled());
+    dropdown(&h, "Tape type").click();
+    h.run();
+    let row_disabled = |h: &Harness<'_, StripsmithApp>, label: &str| {
+        h.get_by_label(label).accesskit_node().is_disabled()
+    };
+    assert!(row_disabled(&h, "Heat-shrink 2:1"));
+    assert!(!row_disabled(&h, "Flexible ID"));
+    h.get_by_label("Flexible ID").click();
+    h.run();
+    let d = h.state().printers.confirm.as_ref().unwrap();
+    assert_eq!(d.spec.width_mm, 12.0);
+    assert_eq!(d.product.as_deref(), Some("TZe-FX231"));
+    // Back to the template's laminated tape.
+    dropdown(&h, "Tape type").click();
+    h.run();
+    h.get_by_label("Laminated").click();
+    h.run();
+    let d = h.state().printers.confirm.as_ref().unwrap();
+    assert_eq!(d.product.as_deref(), Some("TZe-231"));
     h.get_by_role_and_label(Role::Button, "Confirm").click();
     h.step();
     wait_for(&mut h, "confirmation", |a| {

@@ -12,7 +12,6 @@ use stripsmith_model::{PT_P750W_ID, TapeSpec, device_profile, device_profiles};
 use stripsmith_printer::error::Mm;
 
 use crate::files::{dialog_frame, primary_button, secondary_button};
-use crate::inspector::{MEDIA, color_combo, family_widths};
 use crate::printer_panel::PrinterPanel;
 use crate::products::{self, ProductsState};
 use crate::task::Task;
@@ -418,70 +417,33 @@ fn confirm_dialog(
         ui.add_space(4.0);
         let intro = match d.detected_width {
             Some(w) => format!(
-                "Printer `{}` reports {} mm tape but no colours. Pick the cassette, or set its media and colours.",
+                "Printer `{}` reports {} mm tape but no colours. Pick the cassette, or set its type and colours.",
                 d.printer,
                 Mm(w)
             ),
             None => format!(
-                "Printer `{}` reports no tape. Pick the cassette, or set width, media and colours.",
+                "Printer `{}` reports no tape. Pick the cassette, or set its type, width and colours.",
                 d.printer
             ),
         };
         ui.add(egui::Label::new(RichText::new(intro).color(p.text_weak)).wrap());
         ui.add_space(10.0);
         let target = profile.map_or("this printer", |p| p.name.as_str());
-        if let Some(product) = products::product_picker(ui, products, &d.spec, profile, target) {
-            d.spec = product.spec();
-            d.product = Some(product.code.clone());
+        if let Some(pick) = products::tape_selector(
+            ui,
+            products,
+            &d.spec,
+            profile,
+            target,
+            "confirm-tape",
+            d.detected_width,
+        ) {
+            // A dropdown change leaves the picked product behind for the
+            // first product that holds the new tape.
+            d.product = pick.product.or_else(|| products.first_match(&pick.spec));
+            d.spec = pick.spec;
         }
-        ui.add_space(8.0);
-        let before = d.spec.clone();
-        egui::Grid::new("confirm-tape-grid")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                let label = ui.label("Width").id;
-                let widths = family_widths(profile, &d.spec.media);
-                ui.add_enabled_ui(d.detected_width.is_none(), |ui| {
-                    egui::ComboBox::from_id_salt("confirm-width")
-                        .selected_text(format!("{} mm", Mm(d.spec.width_mm)))
-                        .show_ui(ui, |ui| {
-                            for w in &widths {
-                                ui.selectable_value(&mut d.spec.width_mm, *w, format!("{w} mm"));
-                            }
-                        })
-                        .response
-                        .labelled_by(label);
-                });
-                ui.end_row();
-                let label = ui.label("Media").id;
-                egui::ComboBox::from_id_salt("confirm-media")
-                    .selected_text(d.spec.media.to_string())
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        for m in MEDIA {
-                            let text = m.to_string();
-                            ui.selectable_value(&mut d.spec.media, m, text);
-                        }
-                    })
-                    .response
-                    .labelled_by(label);
-                ui.end_row();
-                let label = ui.label("Tape colour").id;
-                if let Some(c) = color_combo(ui, "confirm-tape-color", label, &d.spec.tape_color) {
-                    d.spec.tape_color = c;
-                }
-                ui.end_row();
-                let label = ui.label("Text colour").id;
-                if let Some(c) = color_combo(ui, "confirm-text-color", label, &d.spec.text_color) {
-                    d.spec.text_color = c;
-                }
-                ui.end_row();
-            });
-        if d.spec != before {
-            // A manual change leaves the product behind.
-            d.product = None;
-        }
+        ui.add_space(4.0);
         if let Some(code) = &d.product {
             ui.label(RichText::new(format!("Product {code}")).color(p.text_weak));
         }

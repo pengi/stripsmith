@@ -410,9 +410,9 @@ fn snapshot_rect_inspector_dark() {
 #[test]
 fn heat_shrink_media_switches_to_tube_widths() {
     let mut h = harness(ThemePreference::Light);
-    combo(&h, "Media").click();
+    combo(&h, "Tape type").click();
     h.run();
-    h.get_by_label("heat-shrink 2:1").click();
+    h.get_by_label("Heat-shrink 2:1").click();
     h.run();
     let editor = &h.state().editor;
     let tape = &editor.template().tape;
@@ -426,13 +426,20 @@ fn heat_shrink_media_switches_to_tube_widths() {
     assert!(editor.canvas.mapping.is_some(), "canvas laid out");
     assert!(editor.errors.is_empty(), "{:?}", editor.errors);
     assert_eq!(undo_len(&h), 1);
-    // The width list now offers tube sizes only.
-    combo(&h, "Width").click();
+    // The width list now offers the catalogue's tube sizes only.
+    combo(&h, "Tape width").click();
     h.run();
-    let tubes = profile.widths(stripsmith_model::TapeFamily::HeatShrink2To1);
+    let products = stripsmith_model::builtin_products();
+    let tubes: Vec<f64> = products
+        .iter()
+        .filter(|p| p.media == stripsmith_model::MediaKind::HeatShrink)
+        .map(|p| p.width_mm)
+        .collect();
+    assert!(!tubes.is_empty());
     for w in &tubes {
-        h.get_by_label(&format!("{} mm", w.width_mm));
+        h.get_by_label(&format!("{w} mm"));
     }
+    assert!(h.query_by_label("12 mm").is_none());
 }
 
 /// The resolution dropdown sets the template's `dpi` as one undo step; the

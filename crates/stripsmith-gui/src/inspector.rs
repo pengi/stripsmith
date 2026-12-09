@@ -11,8 +11,8 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
-    Color, Command, DeviceProfile, Element, ElementKind, Frame, LabelLength, Margins, MediaKind,
-    Rotation, TapeSpec, Template, device_profiles, resolutions,
+    Command, DeviceProfile, Element, ElementKind, Frame, LabelLength, Margins, Rotation, Template,
+    device_profiles, resolutions,
 };
 
 use stripsmith_app::DocId;
@@ -30,45 +30,6 @@ use crate::theme;
 
 /// Width of the inspector panel, points.
 pub const WIDTH: f32 = 284.0;
-
-pub(crate) const MEDIA: [MediaKind; 7] = [
-    MediaKind::Laminated,
-    MediaKind::NonLaminated,
-    MediaKind::Fabric,
-    MediaKind::HeatShrink,
-    MediaKind::HeatShrink3To1,
-    MediaKind::FlexibleId,
-    MediaKind::Satin,
-];
-
-const COLORS: [Color; 26] = [
-    Color::White,
-    Color::Clear,
-    Color::Black,
-    Color::Red,
-    Color::Blue,
-    Color::Yellow,
-    Color::Green,
-    Color::Gold,
-    Color::Silver,
-    Color::Orange,
-    Color::Pink,
-    Color::Purple,
-    Color::Brown,
-    Color::Grey,
-    Color::Navy,
-    Color::LightBlue,
-    Color::LimeGreen,
-    Color::FluorescentOrange,
-    Color::FluorescentYellow,
-    Color::FluorescentGreen,
-    Color::FluorescentPink,
-    Color::MatteWhite,
-    Color::MatteClear,
-    Color::MatteSilver,
-    Color::SatinGold,
-    Color::SatinSilver,
-];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Buffered {
@@ -482,18 +443,6 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
     arrange_section(ui, form);
 }
 
-/// Returns the nominal widths of the media's family on the device.
-pub(crate) fn family_widths(profile: Option<&DeviceProfile>, media: &MediaKind) -> Vec<f64> {
-    profile
-        .map(|p| {
-            p.widths(media.family())
-                .into_iter()
-                .map(|w| w.width_mm)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Shows the resolution selector; returns the new resolution when the user
 /// picks another one. The hover text names the models of each resolution.
 fn resolution_combo(ui: &mut Ui, label: Id, current: u32) -> Option<u32> {
@@ -537,25 +486,6 @@ fn rotation_text(r: Rotation) -> &'static str {
     }
 }
 
-pub(crate) fn color_combo(ui: &mut Ui, salt: &str, label: Id, current: &Color) -> Option<Color> {
-    let mut sel = current.clone();
-    ui.horizontal(|ui| {
-        products::swatch(ui, current, 16.0);
-        egui::ComboBox::from_id_salt(salt)
-            .selected_text(current.to_string())
-            .width(150.0)
-            .show_ui(ui, |ui| {
-                for c in COLORS {
-                    let text = c.to_string();
-                    ui.selectable_value(&mut sel, c, text);
-                }
-            })
-            .response
-            .labelled_by(label);
-    });
-    (sel != *current).then_some(sel)
-}
-
 fn template_section(
     ui: &mut Ui,
     form: &mut Form<'_>,
@@ -584,109 +514,33 @@ fn template_section(
     // The editor's profile is the reference pin table of the template's
     // resolution, which every printer of that resolution shares.
     let target = format!("{} dpi printers", t.dpi);
-    if let Some(product) = products::product_picker(ui, form.products, &t.tape, profile, &target) {
-        form.immediate.push(products::tape_command(
+    if let Some(pick) = products::tape_selector(
+        ui,
+        form.products,
+        &t.tape,
+        profile,
+        &target,
+        "inspector",
+        None,
+    ) && pick.spec != t.tape
+    {
+        form.immediate.push(products::spec_command(
             t,
             profile,
-            &product,
+            pick.spec,
             form.state.scale_on_width_change,
         ));
     }
     ui.add_space(4.0);
-    let set_tape = |tape: TapeSpec| Command::SetTape { tape };
     grid("tape-grid").show(ui, |ui| {
         let label = row_label(ui, "Resolution");
         if let Some(dpi) = resolution_combo(ui, label, t.dpi) {
             form.immediate.push(Command::SetDpi { dpi });
         }
         ui.end_row();
-
-        let label = row_label(ui, "Width");
-        let mut width = t.tape.width_mm;
-        // Heat-shrink media list tube sizes, other media tape widths.
-        let widths = family_widths(profile, &t.tape.media);
-        egui::ComboBox::from_id_salt("tape-width")
-            .selected_text(format!("{} mm", t.tape.width_mm))
-            .show_ui(ui, |ui| {
-                for w in &widths {
-                    ui.selectable_value(&mut width, *w, format!("{w} mm"));
-                }
-            })
-            .response
-            .labelled_by(label);
-        if width != t.tape.width_mm {
-            let tape = TapeSpec {
-                width_mm: width,
-                ..t.tape.clone()
-            };
-            form.immediate.push(if form.state.scale_on_width_change {
-                Command::ConvertToTape { tape }
-            } else {
-                set_tape(tape)
-            });
-        }
-        ui.end_row();
         ui.label("");
         ui.checkbox(&mut form.state.scale_on_width_change, "Scale layout")
             .on_hover_text("Scales frames and font sizes with the printable height");
-        ui.end_row();
-
-        let label = row_label(ui, "Media");
-        let mut media = t.tape.media.clone();
-        egui::ComboBox::from_id_salt("tape-media")
-            .selected_text(media.to_string())
-            .width(150.0)
-            .show_ui(ui, |ui| {
-                for m in MEDIA {
-                    let text = m.to_string();
-                    ui.selectable_value(&mut media, m, text);
-                }
-            })
-            .response
-            .labelled_by(label);
-        if media != t.tape.media {
-            // A change between tape and tube families keeps the closest
-            // width the new family offers.
-            let widths = family_widths(profile, &media);
-            let width = widths
-                .iter()
-                .copied()
-                .min_by(|a, b| {
-                    (a - t.tape.width_mm)
-                        .abs()
-                        .total_cmp(&(b - t.tape.width_mm).abs())
-                })
-                .unwrap_or(t.tape.width_mm);
-            let tape = TapeSpec {
-                media,
-                width_mm: width,
-                ..t.tape.clone()
-            };
-            form.immediate.push(
-                if width != t.tape.width_mm && form.state.scale_on_width_change {
-                    Command::ConvertToTape { tape }
-                } else {
-                    set_tape(tape)
-                },
-            );
-        }
-        ui.end_row();
-
-        let label = row_label(ui, "Tape colour");
-        if let Some(c) = color_combo(ui, "tape-color", label, &t.tape.tape_color) {
-            form.immediate.push(set_tape(TapeSpec {
-                tape_color: c,
-                ..t.tape.clone()
-            }));
-        }
-        ui.end_row();
-        let label = row_label(ui, "Text colour");
-        if let Some(c) = color_combo(ui, "text-color", label, &t.tape.text_color) {
-            form.immediate.push(set_tape(TapeSpec {
-                text_color: c,
-                ..t.tape.clone()
-            }));
-        }
         ui.end_row();
     });
 
