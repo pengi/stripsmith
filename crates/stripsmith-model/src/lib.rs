@@ -8,6 +8,7 @@
 
 pub mod binding;
 pub mod bitmap;
+pub mod catalogue;
 pub mod command;
 pub mod document;
 pub mod element;
@@ -24,6 +25,9 @@ pub use binding::{
     BoundTemplate, bind, element_placeholders, placeholders, resolve_values, template_placeholders,
 };
 pub use bitmap::Bitmap;
+pub use catalogue::{
+    ColourChoice, TapeChoices, TypeChoice, WidthChoice, unprintable_reason, with_colours,
+};
 pub use command::{Command, ZPosition, convert_to_tape};
 pub use document::{Document, HistoryEntry};
 pub use element::{

@@ -104,12 +104,14 @@ impl TapeProduct {
             && self.text_color == tape.text_color
     }
 
-    /// Returns whether the code or the description contains `text`,
-    /// ignoring case.
+    /// Returns whether every whitespace-separated word of `text` occurs in
+    /// the code or the description, ignoring case and word order
+    /// (`12 yellow`, `s631`). Text without words matches.
     pub fn contains(&self, text: &str) -> bool {
-        let needle = text.to_lowercase();
-        self.code.to_lowercase().contains(&needle)
-            || self.to_string().to_lowercase().contains(&needle)
+        // The description starts with the code, so it covers both.
+        let haystack = self.to_string().to_lowercase();
+        text.split_whitespace()
+            .all(|word| haystack.contains(&word.to_lowercase()))
     }
 }
 
@@ -250,8 +252,8 @@ impl ProductCatalogue {
         self.products.iter().filter(move |p| p.matches(tape))
     }
 
-    /// Returns the products whose code or description contains `text`,
-    /// ignoring case.
+    /// Returns the products that match every word of `text` (see
+    /// [`TapeProduct::contains`]).
     pub fn search<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a TapeProduct> {
         self.products.iter().filter(move |p| p.contains(text))
     }
@@ -463,6 +465,19 @@ mod tests {
             (first.tape_color.clone(), first.text_color.clone()),
             (Color::Clear, Color::Black)
         );
+    }
+
+    #[test]
+    fn search_matches_every_word() {
+        let c = ProductCatalogue::builtin();
+        let codes = |text| c.search(text).map(|p| p.code.as_str()).collect::<Vec<_>>();
+        for text in ["12 yellow", "Yellow 12", "  tze-631  "] {
+            assert!(codes(text).contains(&"TZe-631"), "{text}");
+        }
+        assert_eq!(codes("s631"), ["TZe-S631"]);
+        assert!(!codes("12 purple").contains(&"TZe-631"));
+        assert_eq!(c.search("").count(), c.products.len());
+        assert_eq!(c.search(" \t").count(), c.products.len());
     }
 
     #[test]

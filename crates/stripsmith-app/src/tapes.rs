@@ -99,8 +99,8 @@ pub fn tape_products() -> Result<ProductCatalogue> {
     Ok(catalogue)
 }
 
-/// Returns the products whose code or description contains `search`
-/// (all without one).
+/// Returns the products whose code or description contains every word of
+/// `search`, in any order (all without one).
 pub fn list_tapes(search: Option<&str>) -> Result<Vec<TapeProduct>> {
     let catalogue = tape_products()?;
     Ok(match search.filter(|s| !s.trim().is_empty()) {

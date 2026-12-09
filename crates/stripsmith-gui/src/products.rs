@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
-    Color, Command, DeviceProfile, TapeFamily, TapeProduct, TapeSpec, Template, widths_match,
+    Color, Command, DeviceProfile, TapeProduct, TapeSpec, Template, widths_match,
 };
 
 use crate::theme;
@@ -59,19 +59,7 @@ pub fn unprintable_reason(
     target: &str,
     product: &TapeProduct,
 ) -> Option<String> {
-    let Some(profile) = profile else {
-        return Some("Unknown device".to_owned());
-    };
-    if profile.supports_tape(&product.spec()) {
-        return None;
-    }
-    Some(match product.family {
-        TapeFamily::Tape => format!("{} mm tape not supported by {target}", product.width_mm),
-        _ => format!(
-            "{} mm {} not supported by {target}",
-            product.width_mm, product.family
-        ),
-    })
+    stripsmith_model::unprintable_reason(profile, target, &product.spec())
 }
 
 /// Returns the command that makes `product` the target tape: with `scale`

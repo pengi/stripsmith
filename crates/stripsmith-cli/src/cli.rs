@@ -129,8 +129,8 @@ pub enum TapeCmd {
 pub enum TapesCmd {
     /// Lists built-in products and the entries of `tapes.toml`.
     List {
-        /// Shows only products whose code or description contains TEXT,
-        /// ignoring case.
+        /// Shows only products whose code or description contains every
+        /// word of TEXT, in any order, ignoring case.
         #[arg(long, value_name = "TEXT")]
         search: Option<String>,
     },

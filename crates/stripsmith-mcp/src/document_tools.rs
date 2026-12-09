@@ -132,8 +132,9 @@ pub struct FontsParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct TapeProductsParams {
-    /// Keeps products whose code or description contains this text,
-    /// ignoring case (e.g. `tze-2`, `heat-shrink`, `yellow`).
+    /// Keeps products whose code or description contains every
+    /// whitespace-separated word of this text, in any order, ignoring case
+    /// (e.g. `tze-2`, `heat-shrink`, `12 yellow`).
     search: Option<String>,
 }
 
