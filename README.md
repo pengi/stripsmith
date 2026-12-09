@@ -9,7 +9,8 @@ Designs and prints labels on Brother P-touch label printers. Supports the P-touc
 - Template editor with text, QR codes, barcodes, images, rectangles and lines.
 - Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON.
 - Live preview of every row, with warnings for QR codes that are too small to scan.
-- Reads the loaded tape from the printer over the network and checks width, type and colour before printing.
+- Target tape picked by type, width and colour from the Brother tape catalogue, or searched by order code.
+- Reads the loaded tape from the printer over the network: sets the template's tape and resolution from it in one click, warns in the editor when the template does not match it, and checks width, type and colour before printing.
 - Half cut or full cut between labels, and chain printing to save tape.
 - `stripsmith` command line for previews, validation and batch printing.
 - `stripsmith-mcp` server that lets an AI assistant design, preview and print labels, either on the document open in the editor or through stdio.
