@@ -22,6 +22,7 @@ use crate::actions::{self, EditAction};
 use crate::canvas::PreviewCache;
 use crate::fields::{self, RenamePrompt};
 use crate::fonts::{self, FontsState};
+use crate::from_printer::{PrinterView, TapeLine};
 use crate::issues;
 use crate::products::{self, ProductsState};
 use crate::properties;
@@ -58,6 +59,14 @@ pub struct InspectorState {
     /// Width changes scale the layout (`convert_to_tape`) instead of only
     /// setting the tape (`set_tape`).
     pub scale_on_width_change: bool,
+    /// Selected printer for the "Tape from printer" button; the app
+    /// writes it each frame.
+    pub printer: PrinterView,
+    /// The user clicked "Tape from printer"; the app takes the request.
+    pub tape_from_printer: bool,
+    /// Result of the last "Tape from printer" request, until the tape or
+    /// resolution changes.
+    pub tape_line: Option<TapeLine>,
 }
 
 impl Default for InspectorState {
@@ -66,6 +75,9 @@ impl Default for InspectorState {
             pending: Vec::new(),
             rename: None,
             scale_on_width_change: true,
+            printer: PrinterView::default(),
+            tape_from_printer: false,
+            tape_line: None,
         }
     }
 }
@@ -514,19 +526,29 @@ fn template_section(
     // The editor's profile is the reference pin table of the template's
     // resolution, which every printer of that resolution shares.
     let target = format!("{} dpi printers", t.dpi);
-    if let Some(pick) = products::tape_selector(
-        ui,
-        form.products,
-        &t.tape,
-        profile,
-        &target,
-        "inspector",
-        None,
-    ) && pick.spec != t.tape
+    if form
+        .state
+        .tape_line
+        .as_ref()
+        .is_some_and(|l| !l.is_current(t))
+    {
+        form.state.tape_line = None;
+    }
+    let opts = products::SelectorOptions {
+        target: &target,
+        salt: "inspector",
+        locked_width: None,
+        from_printer: Some((&form.state.printer, form.state.tape_line.as_ref())),
+    };
+    let selection = products::tape_selector(ui, form.products, &t.tape, profile, &opts);
+    if selection.from_printer {
+        form.state.tape_from_printer = true;
+    }
+    if let Some(pick) = selection.pick
+        && pick.spec != t.tape
     {
         form.immediate.push(products::spec_command(
             t,
-            profile,
             pick.spec,
             form.state.scale_on_width_change,
         ));

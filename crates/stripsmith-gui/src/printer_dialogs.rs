@@ -6,7 +6,8 @@ use std::time::Duration;
 use eframe::egui::{self, Id, Modal, RichText, TextEdit};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    AddPrinterOutcome, DeviceChoice, DiscoveredPrinter, TapeSetRequest, describe_tape, valid_name,
+    AddPrinterOutcome, DeviceChoice, DiscoveredPrinter, TapeSetRequest, confirmed_spec,
+    describe_tape, valid_name,
 };
 use stripsmith_model::{PT_P750W_ID, TapeSpec, device_profile, device_profiles};
 use stripsmith_printer::error::Mm;
@@ -189,7 +190,10 @@ pub struct ConfirmTapeDialog {
     pub detected_width: Option<f64>,
     /// Library message of a failed confirmation.
     pub error: Option<String>,
-    task: Option<Task<Result<String, String>>>,
+    /// Opened by "Tape from printer": the confirmed tape also becomes the
+    /// template's, with the printer's resolution.
+    pub adapt_template: bool,
+    task: Option<Task<Result<(String, TapeSpec), String>>>,
 }
 
 impl ConfirmTapeDialog {
@@ -204,12 +208,14 @@ impl ConfirmTapeDialog {
             product: None,
             detected_width,
             error: None,
+            adapt_template: false,
             task: None,
         }
     }
 
-    /// Returns the result of a finished confirmation.
-    pub fn poll(&mut self) -> Option<Result<String, String>> {
+    /// Returns the result text and the confirmed tape of a finished
+    /// confirmation.
+    pub fn poll(&mut self) -> Option<Result<(String, TapeSpec), String>> {
         let result = self.task.as_ref().and_then(Task::poll)?;
         self.task = None;
         Some(result.and_then(|r| r))
@@ -234,7 +240,7 @@ impl ConfirmTapeDialog {
                         msg.push('\n');
                         msg.push_str(&w.to_string());
                     }
-                    msg
+                    (msg, confirmed_spec(&out.tape))
                 })
                 .map_err(|e| e.to_string())
         }));
@@ -429,15 +435,13 @@ fn confirm_dialog(
         ui.add(egui::Label::new(RichText::new(intro).color(p.text_weak)).wrap());
         ui.add_space(10.0);
         let target = profile.map_or("this printer", |p| p.name.as_str());
-        if let Some(pick) = products::tape_selector(
-            ui,
-            products,
-            &d.spec,
-            profile,
+        let opts = products::SelectorOptions {
             target,
-            "confirm-tape",
-            d.detected_width,
-        ) {
+            salt: "confirm-tape",
+            locked_width: d.detected_width,
+            from_printer: None,
+        };
+        if let Some(pick) = products::tape_selector(ui, products, &d.spec, profile, &opts).pick {
             // A dropdown change leaves the picked product behind for the
             // first product that holds the new tape.
             d.product = pick.product.or_else(|| products.first_match(&pick.spec));

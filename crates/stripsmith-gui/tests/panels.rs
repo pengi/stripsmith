@@ -434,6 +434,17 @@ fn custom_colours_show_colour_combos() {
     assert_eq!(shown(&h, "Tape product"), "TZe-231");
 }
 
+#[test]
+fn tape_from_printer_needs_printer_integration() {
+    let h = harness(ThemePreference::Light);
+    let button = h.get_by_role_and_label(Role::Button, "Tape from printer");
+    assert!(button.accesskit_node().is_disabled());
+    assert_eq!(
+        button.accesskit_node().description().as_deref(),
+        Some("Printer integration off")
+    );
+}
+
 fn snapshot_selector(theme: ThemePreference, name: &str) {
     let mut h = harness(theme);
     h.remove_cursor();

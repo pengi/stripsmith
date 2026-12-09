@@ -9,6 +9,7 @@
 //! actions), [`clipboard`] (copy and paste), [`live`] (live re-render),
 //! [`mapping`] (mm ↔ screen), [`inspector`] and [`properties`] (property
 //! forms), [`fonts`] (font selector), [`products`] (tape product picker),
+//! [`from_printer`] ("Tape from printer" button),
 //! [`fields`] (fields editor), [`data_panel`] (data rows, batch preview),
 //! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences),
 //! [`ui_font`] (UI font preparation), [`printer_panel`] (printer
@@ -26,6 +27,7 @@ pub mod data_panel;
 pub mod fields;
 pub mod files;
 pub mod fonts;
+pub mod from_printer;
 pub mod inspector;
 pub mod interact;
 pub mod issues;

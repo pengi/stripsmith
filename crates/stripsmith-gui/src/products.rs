@@ -17,6 +17,7 @@ use stripsmith_model::{
     TypeChoice, widths_match, with_colours,
 };
 
+use crate::from_printer::{self, PrinterView, TapeLine};
 use crate::theme;
 
 /// Height of a list row, points.
@@ -131,37 +132,11 @@ pub fn unprintable_reason(
     stripsmith_model::unprintable_reason(profile, target, &product.spec())
 }
 
-/// Returns the command that makes `product` the target tape: with `scale`
-/// and a different printable height, the layout scales with it.
-pub fn tape_command(
-    t: &Template,
-    profile: Option<&DeviceProfile>,
-    product: &TapeProduct,
-    scale: bool,
-) -> Command {
-    spec_command(t, profile, product.spec(), scale)
-}
-
-/// Returns the command that makes `tape` the target tape: with `scale` and
-/// a different printable height, the layout scales with it.
-pub fn spec_command(
-    t: &Template,
-    profile: Option<&DeviceProfile>,
-    tape: TapeSpec,
-    scale: bool,
-) -> Command {
-    let heights = profile.map(|p| {
-        (
-            p.printable_height_for(&t.tape),
-            p.printable_height_for(&tape),
-        )
-    });
-    let rescale = matches!(heights, Some((Some(a), Some(b))) if !widths_match(a, b));
-    if scale && rescale {
-        Command::ConvertToTape { tape }
-    } else {
-        Command::SetTape { tape }
-    }
+/// Returns the command that makes `tape` the target tape at the template's
+/// resolution: with `scale` and a different printable height, the layout
+/// scales with it ([`stripsmith_model::tape_command`]).
+pub fn spec_command(t: &Template, tape: TapeSpec, scale: bool) -> Command {
+    stripsmith_model::tape_command(t, tape, t.dpi, scale)
 }
 
 /// Returns `s` with its first letter in upper case.
@@ -844,11 +819,13 @@ fn product_look(matching: &[&TapeProduct], tape: &TapeSpec) -> (RowLook, String)
     }
 }
 
-/// Shows the product row as a bordered card.
-fn product_card(ui: &mut Ui, look: &RowLook, hover: &str) -> egui::Response {
+/// Height of the product row, points.
+const CARD_HEIGHT: f32 = ROW_HEIGHT + 4.0;
+
+/// Shows the product row as a bordered card `width` points wide.
+fn product_card(ui: &mut Ui, width: f32, look: &RowLook, hover: &str) -> egui::Response {
     let p = theme::current(ui);
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT + 4.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, CARD_HEIGHT), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, "Tape product"));
     let value = look.title.clone();
     ui.ctx()
@@ -922,21 +899,44 @@ fn colour_combo(
     (sel != *current).then_some(sel)
 }
 
+/// Options of a tape selector.
+pub(crate) struct SelectorOptions<'a> {
+    /// What the device profile stands for (see [`unprintable_reason`]).
+    pub target: &'a str,
+    /// Keeps the state of selectors on one screen apart.
+    pub salt: &'a str,
+    /// Width the tape must keep.
+    pub locked_width: Option<f64>,
+    /// Shows the "Tape from printer" button beside the product row and its
+    /// result line under it.
+    pub from_printer: Option<(&'a PrinterView, Option<&'a TapeLine>)>,
+}
+
+/// Outcome of a tape selector pass.
+#[derive(Debug, Default)]
+pub(crate) struct Selection {
+    /// Tape the user picked.
+    pub pick: Option<TapePick>,
+    /// The user clicked "Tape from printer".
+    pub from_printer: bool,
+}
+
 /// Shows the tape selector: type, width and colour dropdowns with captions,
-/// the product row below them, and the custom colour combos when shown.
-/// `target` names what `profile` stands for (see [`unprintable_reason`]);
-/// `salt` keeps the state of selectors on one screen apart. With
-/// `locked_width`, the width cannot change. Returns the tape the user
-/// picked.
+/// the product row below them (with the "Tape from printer" button when
+/// asked for), and the custom colour combos when shown.
 pub(crate) fn tape_selector(
     ui: &mut Ui,
     state: &mut ProductsState,
     tape: &TapeSpec,
     profile: Option<&DeviceProfile>,
-    target: &str,
-    salt: &str,
-    locked_width: Option<f64>,
-) -> Option<TapePick> {
+    opts: &SelectorOptions<'_>,
+) -> Selection {
+    let SelectorOptions {
+        target,
+        salt,
+        locked_width,
+        from_printer,
+    } = *opts;
     let p = theme::current(ui);
     let id = Id::unique(("tape-selector", salt));
     let load_error = state.products().err().map(str::to_owned);
@@ -986,7 +986,23 @@ pub(crate) fn tape_selector(
     ui.add_space(4.0);
     let matching = choices.matching(tape);
     let (look, hover) = product_look(&matching, tape);
-    let card = product_card(ui, &look, &hover);
+    let mut printer_clicked = false;
+    let card = match from_printer {
+        None => product_card(ui, ui.available_width(), &look, &hover),
+        Some((view, _)) => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                let width = (ui.available_width() - CARD_HEIGHT - GAP).max(40.0);
+                let card = product_card(ui, width, &look, &hover);
+                printer_clicked = from_printer::button(ui, view, CARD_HEIGHT);
+                card
+            })
+            .inner
+        }
+    };
+    if let Some((_, Some(line))) = from_printer {
+        from_printer::line(ui, line);
+    }
     let popup_id = Popup::default_response_id(&card);
     let opened = card.clicked() && !Popup::is_id_open(ui.ctx(), popup_id);
     let mut product = None;
@@ -1040,7 +1056,7 @@ pub(crate) fn tape_selector(
         }
     }
 
-    match product {
+    let pick = match product {
         Some(x) => Some(TapePick {
             spec: x.spec(),
             product: Some(x.code),
@@ -1049,6 +1065,10 @@ pub(crate) fn tape_selector(
             spec,
             product: None,
         }),
+    };
+    Selection {
+        pick,
+        from_printer: printer_clicked,
     }
 }
 
@@ -1230,16 +1250,16 @@ mod tests {
 
         let t = stripsmith_app::new_template("t", 12.0, 180);
         assert!(matches!(
-            tape_command(&t, Some(&profile), &narrow, true),
+            spec_command(&t, narrow.spec(), true),
             Command::ConvertToTape { .. }
         ));
         assert!(matches!(
-            tape_command(&t, Some(&profile), &narrow, false),
+            spec_command(&t, narrow.spec(), false),
             Command::SetTape { .. }
         ));
         let same = TapeProduct::new("X-12", 12.0, MediaKind::Laminated, Color::Red, Color::White);
         assert!(matches!(
-            tape_command(&t, Some(&profile), &same, true),
+            spec_command(&t, same.spec(), true),
             Command::SetTape { .. }
         ));
     }

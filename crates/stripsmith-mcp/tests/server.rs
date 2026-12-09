@@ -6,13 +6,14 @@ use common::{start, text, text_and_rect};
 use serde_json::{Value, json};
 use stripsmith_mcp::ServerOptions;
 
-const PRINT_TOOLS: [&str; 6] = [
+const PRINT_TOOLS: [&str; 7] = [
     "finish_session",
     "print_auto",
     "print_labels",
     "printer_status",
     "set_loaded_tape",
     "start_session",
+    "use_loaded_tape",
 ];
 
 #[tokio::test]

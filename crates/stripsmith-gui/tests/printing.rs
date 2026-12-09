@@ -10,6 +10,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
+use std::time::Instant;
 
 use common::*;
 use eframe::egui::accesskit::{Role, Toggled};
@@ -574,4 +575,164 @@ fn unsupported_model_blocks_printing_with_link() {
             .accesskit_node()
             .is_disabled()
     );
+}
+
+/// Returns the "Tape from printer" button of the inspector.
+fn from_printer_button<'a>(h: &'a Harness<'_, StripsmithApp>) -> egui_kittest::Node<'a> {
+    h.get_by_role_and_label(Role::Button, "Tape from printer")
+}
+
+/// Returns the accessible description (the hover text) of the button.
+fn from_printer_hover(h: &Harness<'_, StripsmithApp>) -> String {
+    from_printer_button(h)
+        .accesskit_node()
+        .description()
+        .unwrap_or_default()
+}
+
+/// Clicks "Tape from printer" and waits for the request to finish. The
+/// fake probe answers at once, often within the frame of the click.
+fn tape_from_printer(h: &mut Harness<'_, StripsmithApp>) {
+    from_printer_button(h).click();
+    h.step();
+    wait_for(h, "printer answer", |a| {
+        a.printers.tape_request.is_none() && a.editor.inspector.tape_line.is_some()
+    });
+}
+
+/// Returns the template's tape and resolution.
+fn tape_and_dpi(h: &Harness<'_, StripsmithApp>) -> (TapeSpec, u32) {
+    let t = h.state().editor.template();
+    (t.tape.clone(), t.dpi)
+}
+
+#[test]
+fn tape_from_printer_disabled_without_printer() {
+    let Some(_dir) = in_child("tape_from_printer_disabled_without_printer", "state=idle") else {
+        return;
+    };
+    let mut h = harness_printers(None, ThemePreference::Light);
+    h.run();
+    assert!(from_printer_button(&h).accesskit_node().is_disabled());
+    assert_eq!(from_printer_hover(&h), "No printer selected");
+}
+
+#[test]
+fn tape_from_printer_sets_tape_and_dpi_in_one_step() {
+    // A PT-P900W (360 dpi) with 24 mm yellow tape.
+    let Some(dir) = in_child(
+        "tape_from_printer_sets_tape_and_dpi_in_one_step",
+        "state=idle,model=6F,tape=24:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    assert!(
+        h.state_mut()
+            .editor
+            .apply(vec![Command::SetDpi { dpi: 180 }])
+    );
+    h.run();
+    let before = tape_and_dpi(&h);
+    assert_eq!(before.0.width_mm, 12.0);
+    assert_eq!(
+        from_printer_hover(&h),
+        "Use the tape loaded in dump\nAsks the printer, sets tape and 360 dpi"
+    );
+    let undo = undo_len(&h);
+
+    // A status polled before the request does not answer it. The worker
+    // polls again only on refresh or after 10 s.
+    let since = Instant::now();
+    h.state_mut().printers.tape_request = Some(since);
+    // The spinner repaints forever: step instead of run.
+    h.run_steps(4);
+    assert!(h.state().printers.status.as_ref().unwrap().at < since);
+    assert_eq!(h.state().printers.tape_request, Some(since));
+    assert_eq!(tape_and_dpi(&h), before);
+    // A click while waiting cancels; a newer status then changes nothing.
+    from_printer_button(&h).click();
+    h.run_steps(2);
+    assert!(h.state().printers.tape_request.is_none(), "cancelled");
+    h.state().printers.refresh();
+    wait_for(&mut h, "status after the cancel", |a| {
+        a.printers.status.as_ref().is_some_and(|s| s.at > since)
+    });
+    assert_eq!(tape_and_dpi(&h), before);
+    assert_eq!(undo_len(&h), undo);
+
+    tape_from_printer(&mut h);
+    let (tape, dpi) = tape_and_dpi(&h);
+    assert_eq!(
+        (tape, dpi),
+        (TapeSpec::laminated(24.0, Color::Yellow, Color::Black), 360)
+    );
+    assert_eq!(undo_len(&h), undo + 1);
+    h.get_by_label_contains("Set to TZe-651, 360 dpi (from dump)");
+
+    tape_from_printer(&mut h);
+    assert_eq!(undo_len(&h), undo + 1);
+    h.get_by_label_contains("Already matches the tape in dump");
+
+    // One undo step restores tape and resolution; the line goes with them.
+    h.state_mut().editor.undo();
+    h.run();
+    assert_eq!(tape_and_dpi(&h), before);
+    assert!(h.query_by_label_contains("Already matches").is_none());
+}
+
+#[test]
+fn tape_from_printer_shows_error_and_changes_nothing() {
+    let Some(dir) = in_child(
+        "tape_from_printer_shows_error_and_changes_nothing",
+        "unreachable",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    let (before, undo) = (tape_and_dpi(&h), undo_len(&h));
+    tape_from_printer(&mut h);
+    h.get_by_label_contains("[printer error]: Cannot reach `dump`");
+    assert_eq!(tape_and_dpi(&h), before);
+    assert_eq!(undo_len(&h), undo);
+}
+
+#[test]
+fn tape_from_printer_confirms_width_only_tape() {
+    let Some(dir) = in_child(
+        "tape_from_printer_confirms_width_only_tape",
+        "state=idle,width=9",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    let undo = undo_len(&h);
+    tape_from_printer(&mut h);
+    let d = h.state().printers.confirm.as_ref().expect("confirm dialog");
+    assert!(d.adapt_template);
+    assert_eq!(d.detected_width, Some(9.0));
+    h.get_by_label_contains("dump reports 9 mm, colours unknown: confirm the tape");
+    // The dialog is the source of the tape: no button of its own.
+    assert_eq!(
+        h.get_all_by_role_and_label(Role::Button, "Tape from printer")
+            .count(),
+        1
+    );
+    h.get_by_role_and_label(Role::Button, "Confirm").click();
+    h.step();
+    wait_for(&mut h, "confirmation", |a| {
+        a.printers.confirm.is_none() && a.printers.task.is_none()
+    });
+    assert_eq!(
+        tape_and_dpi(&h),
+        (TapeSpec::laminated(9.0, Color::White, Color::Black), 180)
+    );
+    assert_eq!(undo_len(&h), undo + 1);
+    h.get_by_label_contains("Set to TZe-221, 180 dpi (from dump)");
+    let confirmed = PrinterStore::unlocked(PRINTER)
+        .load()
+        .unwrap()
+        .tape
+        .unwrap();
+    assert_eq!(confirmed.width_mm, 9.0);
 }

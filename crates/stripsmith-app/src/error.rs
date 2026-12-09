@@ -43,6 +43,18 @@ pub enum AppError {
     /// sent. [`AppError::issue_url`] links to a support request.
     #[error("[printer error]: {0}")]
     UnsupportedModel(crate::model::UnsupportedModel),
+    /// The printer cannot report its loaded tape: unreachable, or stopped
+    /// (a stopped printer reports no reliable tape).
+    #[error(
+        "[printer error]: {headline}{}",
+        .detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default()
+    )]
+    PrinterUnavailable {
+        /// `Cannot reach `p750w``, `Stopped printer `p750w``.
+        headline: String,
+        /// Probe failure or stop reasons.
+        detail: Option<String>,
+    },
     #[error(transparent)]
     Printer(#[from] stripsmith_printer::Error),
     #[error(transparent)]

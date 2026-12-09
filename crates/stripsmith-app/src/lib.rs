@@ -49,10 +49,10 @@ pub use model::{
 };
 pub use printing::{
     CheckState, Completion, DetectedTape, FinishAction, FinishOutcome, LoadedTape, PrintInput,
-    PrintOptions, PrintOutcome, PrintedJob, StartOutcome, StatusReport, TapeCheck, TapeCheckRow,
-    TapeChecks, TapeSetOutcome, TapeSetRequest, TapeSource, confirmed_spec, describe_spec,
-    describe_tape, find_product, finish, half_cut_for, job_warnings, loaded_tape, print, start,
-    state_name, status, tape_check, tape_set, tape_show,
+    PrintOptions, PrintOutcome, PrintedJob, PrinterTape, StartOutcome, StatusReport, TapeCheck,
+    TapeCheckRow, TapeChecks, TapeSetOutcome, TapeSetRequest, TapeSource, confirmed_spec,
+    describe_spec, describe_tape, find_product, finish, half_cut_for, job_warnings, loaded_tape,
+    print, printer_tape, start, state_name, status, tape_check, tape_set, tape_show,
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
 pub use stripsmith_render::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};

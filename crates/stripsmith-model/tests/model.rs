@@ -680,6 +680,89 @@ fn convert_uses_template_resolution() {
     );
 }
 
+/// Adapting to a 360 dpi printer with 24 mm tape: the resolution first,
+/// then the tape scaled at 360 dpi, one batch that undoes in one step.
+#[test]
+fn adapt_to_printer_sets_dpi_then_converts() {
+    let t = sample();
+    assert_eq!((t.dpi, t.tape.width_mm), (180, 12.0));
+    let p900w = device_profile("brother-pt-p900w").unwrap();
+    let tape = TapeSpec::laminated(24.0, Color::Yellow, Color::Black);
+    let cmd = adapt_to_printer(&t, &tape, &p900w, true).unwrap();
+    assert_eq!(
+        cmd,
+        Command::Batch {
+            commands: vec![
+                Command::SetDpi { dpi: 360 },
+                Command::ConvertToTape { tape: tape.clone() },
+            ]
+        }
+    );
+    let mut adapted = t.clone();
+    let inverse = cmd.apply(&mut adapted).unwrap();
+    assert_eq!((adapted.dpi, &adapted.tape), (360, &tape));
+    // 12 mm is 150 pins and 24 mm 320 pins at 360 dpi.
+    let qr = adapted.element("qr-1").unwrap().frame;
+    let before = t.element("qr-1").unwrap().frame;
+    assert!((qr.h - before.h * 320.0 / 150.0).abs() < 1e-9);
+    inverse.apply(&mut adapted).unwrap();
+    assert_eq!(adapted, t);
+
+    // Scale layout off: the tape only.
+    assert_eq!(
+        adapt_to_printer(&t, &tape, &p900w, false).unwrap(),
+        Command::Batch {
+            commands: vec![
+                Command::SetDpi { dpi: 360 },
+                Command::SetTape { tape: tape.clone() },
+            ]
+        }
+    );
+}
+
+#[test]
+fn adapt_to_printer_at_same_dpi_changes_tape_only() {
+    let t = sample();
+    let p750w = pt_p750w();
+    let narrow = TapeSpec::laminated(9.0, Color::Yellow, Color::Black);
+    assert_eq!(
+        adapt_to_printer(&t, &narrow, &p750w, true).unwrap(),
+        Command::Batch {
+            commands: vec![Command::ConvertToTape {
+                tape: narrow.clone()
+            }]
+        }
+    );
+    // Same width, other colour: the printable height stays, no scaling.
+    let yellow = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+    assert_eq!(
+        adapt_to_printer(&t, &yellow, &p750w, true).unwrap(),
+        Command::Batch {
+            commands: vec![Command::SetTape {
+                tape: yellow.clone()
+            }]
+        }
+    );
+    assert_eq!(
+        tape_command(&t, narrow.clone(), 180, false),
+        Command::SetTape { tape: narrow }
+    );
+}
+
+#[test]
+fn adapt_to_printer_matching_tape() {
+    let t = sample();
+    assert_eq!(adapt_to_printer(&t, &t.tape, &pt_p750w(), true), None);
+    // Same tape on a 360 dpi printer: the resolution only.
+    let p900w = device_profile("brother-pt-p900w").unwrap();
+    assert_eq!(
+        adapt_to_printer(&t, &t.tape, &p900w, true).unwrap(),
+        Command::Batch {
+            commands: vec![Command::SetDpi { dpi: 360 }]
+        }
+    );
+}
+
 #[test]
 fn schemas_describe_types() {
     let template = serde_json::to_value(template_schema()).unwrap();

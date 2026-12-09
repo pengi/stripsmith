@@ -3,18 +3,23 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use eframe::egui::{
     self, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, RichText, ThemePreference,
     ViewportCommand,
 };
 use egui_phosphor::regular as icon;
-use stripsmith_app::{Workspace, WorkspaceOptions};
+use stripsmith_app::{Workspace, WorkspaceOptions, describe_spec};
+use stripsmith_model::{DeviceProfile, TapeSpec, adapt_to_printer};
+use stripsmith_printer::error::Mm;
 
 use crate::files::{self, Action, FileState, UNTITLED};
+use crate::from_printer::{self, Answer, LineLevel, PrinterView, TapeLine};
 use crate::mcp_host::McpHost;
 use crate::prefs::{self, McpPrefs, Prefs};
 use crate::print_dialog::PrintDialog;
+use crate::printer_dialogs::ConfirmTapeDialog;
 use crate::printer_panel::{PanelAction, PrinterPanel};
 use crate::settings::SettingsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View};
@@ -128,16 +133,92 @@ impl StripsmithApp {
     fn perform(&mut self, action: PanelAction) {
         match action {
             PanelAction::AdaptTemplate(tape) => {
-                let t = self.editor.template();
-                let cmd = products::spec_command(
-                    t,
-                    self.editor.profile().as_ref(),
-                    tape,
-                    self.editor.inspector.scale_on_width_change,
-                );
-                self.editor.apply(vec![cmd]);
+                let profile = self.printers.profile();
+                self.use_printer_tape(&tape, profile.as_ref());
             }
             PanelAction::OpenPrintDialog => self.open_print_dialog(),
+        }
+    }
+
+    /// Makes the selected printer's loaded `tape` the target tape and the
+    /// resolution of its `profile` the template's, as one undo step, and
+    /// reports the result under the product row. Without a profile only
+    /// the tape changes.
+    fn use_printer_tape(&mut self, tape: &TapeSpec, profile: Option<&DeviceProfile>) {
+        let name = self.printers.selected.clone().unwrap_or_default();
+        let scale = self.editor.inspector.scale_on_width_change;
+        let t = self.editor.template();
+        let Some(profile) = profile else {
+            let cmd = products::spec_command(t, tape.clone(), scale);
+            self.editor.apply(vec![cmd]);
+            return;
+        };
+        let text = match adapt_to_printer(t, tape, profile, scale) {
+            None => format!("Already matches the tape in {name}"),
+            Some(cmd) => {
+                // A failure lands in the error banner.
+                if !self.editor.apply(vec![cmd]) {
+                    return;
+                }
+                let what = self
+                    .editor
+                    .products
+                    .first_match(tape)
+                    .unwrap_or_else(|| describe_spec(tape));
+                format!("Set to {what}, {} dpi (from {name})", profile.dpi())
+            }
+        };
+        self.editor.inspector.tape_line = Some(TapeLine::new(
+            LineLevel::Ok,
+            text,
+            None,
+            self.editor.template(),
+        ));
+    }
+
+    /// Starts or cancels the "Tape from printer" request the inspector
+    /// recorded, and answers a waiting one from the first status of the
+    /// selected printer polled after the click.
+    fn tape_from_printer(&mut self) {
+        if std::mem::take(&mut self.editor.inspector.tape_from_printer)
+            && self.printers.tape_request.take().is_none()
+        {
+            self.printers.tape_request = Some(Instant::now());
+            self.editor.inspector.tape_line = None;
+            self.printers.refresh();
+        }
+        let (Some(since), Some(name), Some(update)) = (
+            self.printers.tape_request,
+            self.printers.selected.clone(),
+            self.printers.status.clone(),
+        ) else {
+            return;
+        };
+        if !from_printer::answers(&update, &name, since) {
+            return;
+        }
+        self.printers.tape_request = None;
+        let line = |level, text, hover, t| Some(TapeLine::new(level, text, hover, t));
+        match from_printer::answer(&update) {
+            Answer::Apply { tape, profile } => self.use_printer_tape(&tape, Some(&profile)),
+            Answer::Confirm(width) => {
+                let t = self.editor.template();
+                let mut dialog = ConfirmTapeDialog::new(name.clone(), width, &t.tape);
+                dialog.adapt_template = true;
+                self.printers.confirm = Some(dialog);
+                let text = match width {
+                    Some(w) => format!(
+                        "{name} reports {} mm, colours unknown: confirm the tape",
+                        Mm(w)
+                    ),
+                    None => format!("{name} reports no tape: confirm the tape"),
+                };
+                self.editor.inspector.tape_line = line(LineLevel::Warn, text, None, t);
+            }
+            Answer::Failed { text, hover } => {
+                let t = self.editor.template();
+                self.editor.inspector.tape_line = line(LineLevel::Error, text, hover, t);
+            }
         }
     }
 
@@ -280,7 +361,10 @@ impl eframe::App for StripsmithApp {
         // The status bar and the inspector, drawn before the canvas, show
         // the issues and facts of this revision.
         canvas::refresh_preview(&ctx, &mut self.editor);
-        self.printers.update(&ctx, &mut self.editor.errors);
+        if let Some(action) = self.printers.update(&ctx, &mut self.editor.errors) {
+            self.perform(action);
+        }
+        self.editor.inspector.printer = PrinterView::of(&self.printers, self.print.busy());
         if self.print.poll(&mut self.editor.errors) {
             self.printers.refresh();
         }
@@ -353,6 +437,7 @@ impl eframe::App for StripsmithApp {
         printer_dialogs::show(&ctx, &mut self.printers, &mut self.editor.products);
         print_dialog::show(&ctx, &mut self.editor, &mut self.printers, &mut self.print);
         settings::show(&ctx, &mut self.settings, &mut self.mcp_prefs, &mcp_status);
+        self.tape_from_printer();
         self.editor.publish_selection();
         self.track_recent();
         self.editor.zoom_mode = self.editor.view.mode();

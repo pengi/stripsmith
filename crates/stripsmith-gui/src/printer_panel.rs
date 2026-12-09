@@ -6,6 +6,7 @@
 //! thread: status through [`StatusWorker`], the others as [`Task`]s.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use egui_phosphor::regular as icon;
@@ -289,7 +290,8 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
 /// Action the printer UI asks the app to perform on the document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PanelAction {
-    /// Makes the loaded tape the target tape (one undo step).
+    /// Makes the loaded tape the target tape and the selected printer's
+    /// resolution the template's (one undo step).
     AdaptTemplate(TapeSpec),
     /// Opens the print dialog.
     OpenPrintDialog,
@@ -315,6 +317,9 @@ pub struct PrinterPanel {
     pub task: Option<Task<Result<String, String>>>,
     /// Result text of the last operation.
     pub message: Option<String>,
+    /// Click time of a "Tape from printer" request waiting for a status
+    /// polled after it.
+    pub tape_request: Option<Instant>,
 }
 
 impl PrinterPanel {
@@ -332,6 +337,7 @@ impl PrinterPanel {
             confirm: None,
             task: None,
             message: None,
+            tape_request: None,
         };
         if enabled {
             panel.reload_config();
@@ -373,6 +379,7 @@ impl PrinterPanel {
         if name != self.selected {
             self.selected = name.clone();
             self.status = None;
+            self.tape_request = None;
             if let Some(w) = &self.worker {
                 w.select(name);
             }
@@ -388,9 +395,11 @@ impl PrinterPanel {
 
     /// Starts the worker, drains its results and finished operations, and
     /// adapts the poll interval to the window focus. Call once per frame.
-    pub fn update(&mut self, ctx: &egui::Context, errors: &mut Vec<String>) {
+    /// Returns the action of a finished tape confirmation that also adapts
+    /// the template.
+    pub fn update(&mut self, ctx: &egui::Context, errors: &mut Vec<String>) -> Option<PanelAction> {
         if !self.enabled {
-            return;
+            return None;
         }
         let worker = self
             .worker
@@ -417,11 +426,15 @@ impl PrinterPanel {
             self.message = Some(added.message);
             self.select(Some(added.name));
         }
+        let mut action = None;
         if let Some(d) = &mut self.confirm
             && let Some(result) = d.poll()
         {
             match result {
-                Ok(msg) => {
+                Ok((msg, spec)) => {
+                    if d.adapt_template {
+                        action = Some(PanelAction::AdaptTemplate(spec));
+                    }
                     self.confirm = None;
                     self.message = Some(msg);
                     self.refresh();
@@ -429,6 +442,7 @@ impl PrinterPanel {
                 Err(e) => d.error = Some(e),
             }
         }
+        action
     }
 
     /// Returns the selected printer's state file from the last status.
@@ -723,9 +737,9 @@ fn details(
                             icon::MAGIC_WAND
                         ))
                         .on_hover_text(if editor.inspector.scale_on_width_change {
-                            "Sets the target tape and scales the layout (Scale layout is on)"
+                            "Sets the target tape and the printer's resolution, scales the layout (Scale layout is on)"
                         } else {
-                            "Sets the target tape; the layout keeps its size"
+                            "Sets the target tape and the printer's resolution; the layout keeps its size"
                         })
                         .clicked()
                     {

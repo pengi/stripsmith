@@ -4,8 +4,8 @@ use serde_json::{Map, Value};
 
 use crate::element::{Element, ElementKind, Frame};
 use crate::error::ModelError;
-use crate::profile::{reference_height_mm, resolutions};
-use crate::tape::{Requirements, TapeSpec};
+use crate::profile::{DeviceProfile, reference_height_mm, resolutions};
+use crate::tape::{Requirements, TapeSpec, widths_match};
 use crate::template::{Field, LabelLength, Margins, Template, is_valid_field_name};
 
 /// Target z-position of an element. The last element draws on top.
@@ -493,6 +493,56 @@ fn patch_field(
     let mut value = serde_json::to_value(field).map_err(|e| invalid(e.to_string()))?;
     merge_patch(&mut value, &Value::Object(properties.clone()));
     serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
+}
+
+/// Returns the command that makes `tape` the target tape of `t` designed
+/// for `dpi`: with `scale` and another printable height at `dpi`
+/// ([`reference_height_mm`]), [`Command::ConvertToTape`] scales the layout
+/// with it; else [`Command::SetTape`] keeps the layout. A width no profile
+/// of `dpi` takes also gives `SetTape`, which validation then reports.
+pub fn tape_command(t: &Template, tape: TapeSpec, dpi: u32, scale: bool) -> Command {
+    let heights = (
+        reference_height_mm(&t.tape, dpi),
+        reference_height_mm(&tape, dpi),
+    );
+    let rescale = matches!(heights, (Some(a), Some(b)) if !widths_match(a, b));
+    if scale && rescale {
+        Command::ConvertToTape { tape }
+    } else {
+        Command::SetTape { tape }
+    }
+}
+
+/// Returns whether two tape specs hold the same tape: width within
+/// rounding, media and colours equal.
+fn same_tape(a: &TapeSpec, b: &TapeSpec) -> bool {
+    widths_match(a.width_mm, b.width_mm)
+        && a.media == b.media
+        && a.tape_color == b.tape_color
+        && a.text_color == b.text_color
+}
+
+/// Returns the command that adapts `t` to a printer: its loaded `tape` and
+/// the resolution of its `profile`. One [`Command::Batch`] (one undo step)
+/// of [`Command::SetDpi`] when the resolution differs, then
+/// [`tape_command`] at the printer's resolution when the tape differs; the
+/// layout stays in mm across the resolution change and scales with the
+/// tape only with `scale`. `None` when tape and resolution already match.
+pub fn adapt_to_printer(
+    t: &Template,
+    tape: &TapeSpec,
+    profile: &DeviceProfile,
+    scale: bool,
+) -> Option<Command> {
+    let dpi = profile.dpi();
+    let mut commands = Vec::new();
+    if t.dpi != dpi {
+        commands.push(Command::SetDpi { dpi });
+    }
+    if !same_tape(&t.tape, tape) {
+        commands.push(tape_command(t, tape.clone(), dpi, scale));
+    }
+    (!commands.is_empty()).then_some(Command::Batch { commands })
 }
 
 /// Returns a copy of `t` converted to `tape`, scaled by the ratio of the

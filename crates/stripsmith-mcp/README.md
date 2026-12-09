@@ -97,6 +97,9 @@ annotated destructive and open-world; a call while printing is not allowed
 fails with `[mcp error]`): `printer_status` (state, reasons and the tape
 detected from the printer's status block), `set_loaded_tape {product?, width_mm?, media?,
 tape_color?, text_color?}` (fallback when no status block is served),
+`use_loaded_tape {doc, printer?, scale?}` (probes the printer, then sets
+the loaded tape and the printer's resolution on the document in one undo
+step; refuses unconfirmed colours: call `set_loaded_tape` first),
 `start_session`,
 `print_labels {doc, rows?, printer?, full_cut?, allow_tape_mismatch?,
 finish?}`, `finish_session {printer?, defer?}`, `print_auto {doc, rows?,

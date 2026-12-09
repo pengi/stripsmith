@@ -28,7 +28,7 @@ pub use bitmap::Bitmap;
 pub use catalogue::{
     ColourChoice, TapeChoices, TypeChoice, WidthChoice, unprintable_reason, with_colours,
 };
-pub use command::{Command, ZPosition, convert_to_tape};
+pub use command::{Command, ZPosition, adapt_to_printer, convert_to_tape, tape_command};
 pub use document::{Document, HistoryEntry};
 pub use element::{
     AlignH, AlignV, BarcodeProps, Dither, Element, ElementKind, FontRef, FontSize, Frame, ImageFit,

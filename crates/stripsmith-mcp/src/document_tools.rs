@@ -30,7 +30,7 @@ const AI_PREFIX: &str = "AI: ";
 /// Returns the undo label of an agent edit: `AI: <label>`, or the label
 /// as given when it already carries the prefix (any case), so a client
 /// that adds it itself does not get `AI: AI: ...`.
-fn ai_label(label: Option<&str>) -> String {
+pub(crate) fn ai_label(label: Option<&str>) -> String {
     match label.map(str::trim) {
         Some("") | None => AI_EDIT_LABEL.to_owned(),
         Some(l) if l.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("ai:")) => l.to_owned(),

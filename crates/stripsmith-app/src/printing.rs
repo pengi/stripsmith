@@ -293,6 +293,83 @@ pub fn tape_show(printer: Option<&str>) -> Result<Option<ConfirmedTape>> {
     Ok(PrinterStore::unlocked(&target.name).load()?.tape)
 }
 
+/// Loaded tape of a printer as its status reports it, for adapting a
+/// template to the printer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrinterTape {
+    /// Width, type and colours known: detected from the status block, or
+    /// confirmed for the reported width (for any width when the printer
+    /// reports none).
+    Known { spec: TapeSpec, source: TapeSource },
+    /// The printer reports only a width, and no tape of that width is
+    /// confirmed.
+    WidthOnly(f64),
+    /// The printer reports no tape, and none is confirmed.
+    Unknown,
+}
+
+/// Returns the device profile and the loaded tape of `report`, for adapting
+/// a template to the printer. Fails with [`AppError::PrinterUnavailable`]
+/// when the probe failed or the printer is stopped, and with
+/// [`AppError::UnsupportedModel`] for a model the printer tables lack.
+pub fn printer_tape(report: &StatusReport) -> Result<(DeviceProfile, PrinterTape)> {
+    let name = &report.target.name;
+    let probe = match &report.probe {
+        Ok(p) => p.as_ref(),
+        Err(e) => {
+            return Err(AppError::PrinterUnavailable {
+                headline: format!("Cannot reach `{name}`"),
+                detail: Some(strip_code(&e.to_string()).to_owned()),
+            });
+        }
+    };
+    if let Some(p) = probe {
+        let blocking = p.blocking_reasons();
+        if p.state == PrinterState::Stopped || !blocking.is_empty() {
+            let reasons = if blocking.is_empty() {
+                &p.reasons
+            } else {
+                &blocking
+            };
+            return Err(AppError::PrinterUnavailable {
+                headline: format!("Stopped printer `{name}`"),
+                detail: (!reasons.is_empty()).then(|| describe_reasons(reasons)),
+            });
+        }
+    }
+    if let Some(Err(m)) = &report.model {
+        return Err(AppError::UnsupportedModel(m.clone()));
+    }
+    let profile = report
+        .profile()
+        .ok_or_else(|| AppError::Config(format!("Unknown device `{}`", report.target.device)))?;
+    let width = probe.and_then(|p| p.loaded_width_mm);
+    let tape = match (probe.and_then(|p| p.loaded_tape.as_ref()), width) {
+        (Some(t), _) => PrinterTape::Known {
+            spec: t.clone(),
+            source: TapeSource::Detected,
+        },
+        (None, Some(w)) => match confirmed_for(&report.state, w) {
+            Some(c) => PrinterTape::Known {
+                spec: TapeSpec {
+                    width_mm: w,
+                    ..confirmed_spec(c)
+                },
+                source: TapeSource::Confirmed,
+            },
+            None => PrinterTape::WidthOnly(w),
+        },
+        (None, None) => match &report.state.tape {
+            Some(c) => PrinterTape::Known {
+                spec: confirmed_spec(c),
+                source: TapeSource::Confirmed,
+            },
+            None => PrinterTape::Unknown,
+        },
+    };
+    Ok((profile, tape))
+}
+
 /// Loaded tape to confirm. Absent values come from `product`, else
 /// `template_tape`, else the detected tape and width, else the defaults:
 /// laminated, black on white.
@@ -1249,6 +1326,84 @@ pub fn print<'a>(
 mod tests {
     use super::*;
     use stripsmith_model::{PT_P750W_ID, device_profile};
+
+    fn report(probe: std::result::Result<Option<ProbeResult>, PrinterError>) -> StatusReport {
+        StatusReport {
+            target: Target {
+                name: "p".into(),
+                uri: "file:///tmp/x.bin".parse().unwrap(),
+                device: PT_P750W_ID.into(),
+            },
+            probe,
+            state: PrinterStateFile::default(),
+            products: Vec::new(),
+            model: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn printer_tape_sources() {
+        use stripsmith_printer::ProbeSource;
+        let idle = || ProbeResult::new(PrinterState::Idle, ProbeSource::Ipp);
+        let yellow = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+
+        let mut p = idle();
+        p.loaded_tape = Some(yellow.clone());
+        p.loaded_width_mm = Some(12.0);
+        let (profile, tape) = printer_tape(&report(Ok(Some(p)))).unwrap();
+        assert_eq!(profile.id, PT_P750W_ID);
+        assert_eq!(
+            tape,
+            PrinterTape::Known {
+                spec: yellow.clone(),
+                source: TapeSource::Detected
+            }
+        );
+
+        let mut p = idle();
+        p.loaded_width_mm = Some(9.0);
+        let mut r = report(Ok(Some(p)));
+        assert_eq!(printer_tape(&r).unwrap().1, PrinterTape::WidthOnly(9.0));
+        // A confirmed tape of another width does not count.
+        r.state.tape = Some(ConfirmedTape {
+            width_mm: 12.0,
+            media: MediaKind::Laminated,
+            tape_color: Color::Yellow,
+            text_color: Color::Black,
+            confirmed_at: String::new(),
+        });
+        assert_eq!(printer_tape(&r).unwrap().1, PrinterTape::WidthOnly(9.0));
+        // Without a status channel the confirmed tape counts.
+        r.probe = Ok(None);
+        assert_eq!(
+            printer_tape(&r).unwrap().1,
+            PrinterTape::Known {
+                spec: yellow,
+                source: TapeSource::Confirmed
+            }
+        );
+        r.state.tape = None;
+        assert_eq!(printer_tape(&r).unwrap().1, PrinterTape::Unknown);
+    }
+
+    #[test]
+    fn printer_tape_failures() {
+        let mut p = ProbeResult::new(PrinterState::Stopped, stripsmith_printer::ProbeSource::Ipp);
+        p.reasons = vec!["cover-open".into()];
+        p.loaded_width_mm = Some(24.0);
+        assert_eq!(
+            printer_tape(&report(Ok(Some(p)))).unwrap_err().to_string(),
+            "[printer error]: Stopped printer `p`: cover open"
+        );
+        let unreachable = PrinterError::Probe("no answer".into());
+        assert_eq!(
+            printer_tape(&report(Err(unreachable)))
+                .unwrap_err()
+                .to_string(),
+            "[printer error]: Cannot reach `p`: no answer"
+        );
+    }
 
     #[test]
     fn half_cut_follows_the_model() {

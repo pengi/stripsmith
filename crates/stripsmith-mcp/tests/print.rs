@@ -282,8 +282,148 @@ fn printer_status_reports_unsupported_model_with_link() {
             "{msg}"
         );
         assert!(msg.contains(url), "{msg}");
+        let msg = h.err("use_loaded_tape", json!({"doc": doc})).await;
+        assert!(
+            msg.starts_with("[printer error]: Unsupported printer model") && msg.contains(url),
+            "{msg}"
+        );
     });
     assert!(!dump.exists());
+}
+
+/// Starts a server on the child's `file://` printer and returns it with a
+/// new 12 mm, 180 dpi document holding a text and a rectangle.
+async fn server_with_doc(dump: &Path) -> (common::Harness, String) {
+    let uri = PrinterUri::File {
+        path: dump.to_owned(),
+    }
+    .to_string();
+    let h = start(ServerOptions {
+        allow_print: true,
+        printer: Some(uri),
+        ..ServerOptions::default()
+    })
+    .await;
+    let doc = h
+        .ok("new_template", json!({"tape_width_mm": 12, "dpi": 180}))
+        .await["doc"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.ok(
+        "apply_commands",
+        json!({"doc": doc, "commands": text_and_rect()}),
+    )
+    .await;
+    (h, doc)
+}
+
+#[test]
+fn use_loaded_tape_sets_tape_and_resolution() {
+    // A PT-P900W (360 dpi) with 24 mm yellow tape.
+    let Some(dump) = child_with_probe(
+        "use_loaded_tape_sets_tape_and_resolution",
+        "state=idle,model=6F,tape=24:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (h, doc) = server_with_doc(&dump).await;
+        let before = h.ok("get_template", json!({"doc": doc})).await;
+        let rect_h = before["template"]["elements"][1]["frame"]["h"]
+            .as_f64()
+            .unwrap();
+        let out = h.ok("use_loaded_tape", json!({"doc": doc})).await;
+        assert_eq!(out["changed"], true);
+        assert_eq!(out["scaled"], true);
+        assert_eq!(
+            (out["dpi"].as_u64(), out["previous_dpi"].as_u64()),
+            (Some(360), Some(180))
+        );
+        assert_eq!(out["tape_source"], "detected");
+        assert_eq!(out["tape"]["width_mm"], 24.0);
+        assert_eq!(out["tape"]["tape_color"], "yellow");
+        assert_eq!(out["previous_tape"]["width_mm"], 12.0);
+        assert!(
+            out["products"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("TZe-651")),
+            "{out}"
+        );
+        let after = h.ok("get_template", json!({"doc": doc})).await;
+        assert_eq!(after["template"]["dpi"], 360);
+        // 12 mm is 150 pins and 24 mm 320 pins at 360 dpi.
+        let scaled = after["template"]["elements"][1]["frame"]["h"]
+            .as_f64()
+            .unwrap();
+        assert!((scaled - rect_h * 320.0 / 150.0).abs() < 1e-6, "{scaled}");
+
+        // Matching already: nothing applies.
+        let again = h.ok("use_loaded_tape", json!({"doc": doc})).await;
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["revision"], out["revision"]);
+
+        // One undo step restores tape and resolution.
+        h.ok("undo", json!({"doc": doc})).await;
+        let undone = h.ok("get_template", json!({"doc": doc})).await;
+        assert_eq!(undone["template"]["dpi"], 180);
+        assert_eq!(undone["template"]["tape"]["width_mm"], 12.0);
+
+        // Scale off: the layout keeps its size.
+        let out = h
+            .ok("use_loaded_tape", json!({"doc": doc, "scale": false}))
+            .await;
+        assert_eq!(out["scaled"], false);
+        let kept = h.ok("get_template", json!({"doc": doc})).await;
+        assert_eq!(kept["template"]["elements"][1]["frame"]["h"], rect_h);
+    });
+    assert!(!dump.exists(), "nothing printed");
+}
+
+#[test]
+fn use_loaded_tape_needs_confirmed_colours() {
+    let Some(dump) = child_with_probe(
+        "use_loaded_tape_needs_confirmed_colours",
+        "state=idle,width=9",
+    ) else {
+        return;
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (h, doc) = server_with_doc(&dump).await;
+        let msg = h.err("use_loaded_tape", json!({"doc": doc})).await;
+        assert_eq!(
+            msg,
+            "[tape error]: Unconfirmed tape colours for 9 mm tape: call set_loaded_tape first"
+        );
+        h.ok("set_loaded_tape", json!({"product": "TZe-621"})).await;
+        let out = h.ok("use_loaded_tape", json!({"doc": doc})).await;
+        assert_eq!(out["tape_source"], "confirmed");
+        assert_eq!(out["dpi"], 180);
+        assert_eq!(out["tape"]["width_mm"], 9.0);
+        assert_eq!(out["tape"]["tape_color"], "yellow");
+        assert!(
+            out["products"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("TZe-621"))
+        );
+    });
+}
+
+#[test]
+fn use_loaded_tape_refuses_unreachable_printer() {
+    let Some(dump) = child_with_probe("use_loaded_tape_refuses_unreachable_printer", "unreachable")
+    else {
+        return;
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (h, doc) = server_with_doc(&dump).await;
+        let msg = h.err("use_loaded_tape", json!({"doc": doc})).await;
+        assert!(msg.starts_with("[printer error]: Cannot reach `"), "{msg}");
+        let t = h.ok("get_template", json!({"doc": doc})).await;
+        assert_eq!(t["template"]["tape"]["width_mm"], 12.0);
+    });
 }
 
 #[test]

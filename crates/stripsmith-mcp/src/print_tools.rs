@@ -3,14 +3,16 @@
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{schemars, tool, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stripsmith_app::{
-    AppError, PrintOptions, Row, TapeSetRequest, finish, start, state_name, status, tape_set,
+    AppError, ApplyOptions, PrintOptions, PrinterTape, Row, TapeSetRequest, TapeSource, finish,
+    printer_tape, start, state_name, status, tape_products, tape_set,
 };
-use stripsmith_model::{Color, MediaKind, Severity};
+use stripsmith_model::{Color, Command, MediaKind, Severity, TapeSpec, adapt_to_printer};
 
 use crate::StripsmithServer;
+use crate::document_tools::ai_label;
 use crate::util::{Res, error_result, json_content, reply};
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -38,6 +40,41 @@ pub struct TapeParams {
     tape_color: Option<Color>,
     /// Ink colour of the loaded tape; default black.
     text_color: Option<Color>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct UseTapeParams {
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
+    doc: String,
+    /// Printer name or URI; see `printer_status`.
+    printer: Option<String>,
+    /// Scale frames and font sizes with the printable height when the
+    /// tape width changes (as `convert_to_tape`); false sets the tape only
+    /// (as `set_tape`). Default true, as the editor's "Scale layout".
+    scale: Option<bool>,
+}
+
+/// Result of `use_loaded_tape`.
+#[derive(Serialize)]
+struct UsedTape {
+    printer: String,
+    /// The template already had the loaded tape and the printer's
+    /// resolution; nothing applied.
+    changed: bool,
+    /// Loaded tape, now the target tape.
+    tape: TapeSpec,
+    tape_source: TapeSource,
+    /// Catalogue products that hold the loaded tape.
+    products: Vec<String>,
+    /// Printer resolution, now the template's.
+    dpi: u32,
+    previous_tape: TapeSpec,
+    previous_dpi: u32,
+    /// The layout scaled with the printable height (`convert_to_tape`).
+    scaled: bool,
+    issues: Vec<stripsmith_app::Issue>,
+    revision: u64,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -212,6 +249,76 @@ impl StripsmithServer {
                 product: p.product,
             };
             Ok(tape_set(self.printer(&p.printer).as_deref(), req)?)
+        })())
+    }
+
+    #[tool(
+        title = "Use loaded tape",
+        description = "Probes the printer, then makes its loaded tape the document's target tape and its resolution the template's, as one undo step (`AI: Use loaded tape`). With `scale` (default true) a tape of another printable height scales the layout. Returns the tape, its source (`detected` from the status block or `confirmed` with set_loaded_tape), matching product codes, the dpi, the previous tape and dpi, whether the layout scaled and `changed` (false when the template already matched). Refuses when the printer reports a width but no colours: call set_loaded_tape first. Refuses an unreachable or stopped printer and an unsupported model (with `issue_url` to show the user). Contacts the printer.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    fn use_loaded_tape(&self, Parameters(p): Parameters<UseTapeParams>) -> CallToolResult {
+        reply((|| -> Res<UsedTape> {
+            // The probe runs without the workspace lock, so a host GUI
+            // keeps working while a sleeping printer wakes.
+            let report = status(self.printer(&p.printer).as_deref())?;
+            let (profile, loaded) = printer_tape(&report)?;
+            let (spec, source) = match loaded {
+                PrinterTape::Known { spec, source } => (spec, source),
+                PrinterTape::WidthOnly(w) => {
+                    return Err(AppError::TapeRead(format!(
+                        "Unconfirmed tape colours for {w} mm tape: call set_loaded_tape first"
+                    ))
+                    .into());
+                }
+                PrinterTape::Unknown => {
+                    return Err(AppError::TapeRead(
+                        "Unknown loaded tape, printer reports none: call set_loaded_tape first"
+                            .to_owned(),
+                    )
+                    .into());
+                }
+            };
+            let products = tape_products()
+                .map(|c| c.matching(&spec).map(|x| x.code.clone()).collect())
+                .unwrap_or_default();
+            let mut ws = self.lock();
+            let id = ws.resolve(&Self::doc_id(&p.doc))?;
+            let t = ws.template(&id)?;
+            let (previous_tape, previous_dpi) = (t.tape.clone(), t.dpi);
+            let cmd = adapt_to_printer(t, &spec, &profile, p.scale.unwrap_or(true));
+            let scaled = matches!(&cmd, Some(Command::Batch { commands })
+                if commands.iter().any(|c| matches!(c, Command::ConvertToTape { .. })));
+            let changed = cmd.is_some();
+            let issues = match cmd {
+                Some(cmd) => {
+                    let options = ApplyOptions {
+                        label: Some(ai_label(Some("Use loaded tape"))),
+                        expected_revision: None,
+                    };
+                    ws.apply_with(&id, vec![cmd], options)?.issues
+                }
+                None => Vec::new(),
+            };
+            let revision = ws.document(&id)?.document.revision();
+            Ok(UsedTape {
+                printer: report.target.name,
+                changed,
+                tape: spec,
+                tape_source: source,
+                products,
+                dpi: profile.dpi(),
+                previous_tape,
+                previous_dpi,
+                scaled,
+                issues,
+                revision,
+            })
         })())
     }
 
