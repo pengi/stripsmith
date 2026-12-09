@@ -320,6 +320,10 @@ pub struct PrinterPanel {
     /// Click time of a "Tape from printer" request waiting for a status
     /// polled after it.
     pub tape_request: Option<Instant>,
+    /// Last status against the current template, for the pill and the
+    /// inspector's warnings; [`Self::evaluate_status`] sets it once per
+    /// frame. `None` with printer integration off.
+    pub summary: Option<Summary>,
 }
 
 impl PrinterPanel {
@@ -338,6 +342,7 @@ impl PrinterPanel {
             task: None,
             message: None,
             tape_request: None,
+            summary: None,
         };
         if enabled {
             panel.reload_config();
@@ -384,6 +389,15 @@ impl PrinterPanel {
                 w.select(name);
             }
         }
+    }
+
+    /// Evaluates the last status against template `t` into
+    /// [`Self::summary`]; `catalogue` names the target tape's products.
+    pub fn evaluate_status(&mut self, t: &Template, catalogue: &[TapeProduct]) {
+        self.summary = self.enabled.then(|| match &self.selected {
+            None => Summary::plain(Level::Neutral, "No printer"),
+            Some(_) => evaluate(self.status.as_deref(), t, catalogue),
+        });
     }
 
     /// Asks the worker for a status at once.
@@ -562,26 +576,26 @@ fn pill_tape(summary: &Summary, t: &Template) -> Option<String> {
 }
 
 /// Drops the source suffix of a tape description.
-fn short_tape(s: &str) -> String {
+pub(crate) fn short_tape(s: &str) -> String {
     s.split(" (").next().unwrap_or(s).to_owned()
 }
 
-/// Shows the status pill; a click opens the details popup. Returns an
-/// action for the document.
+/// Shows the status pill of [`PrinterPanel::summary`]; a click opens the
+/// details popup. Returns an action for the document.
 pub fn pill(ui: &mut Ui, editor: &mut Editor, panel: &mut PrinterPanel) -> Option<PanelAction> {
     if !panel.enabled {
         return None;
     }
     let p = theme::current(ui);
-    let catalogue = editor
-        .products
-        .products()
-        .map(<[_]>::to_vec)
-        .unwrap_or_default();
-    let summary = match &panel.selected {
-        None => Summary::plain(Level::Neutral, "No printer"),
-        Some(_) => evaluate(panel.status.as_deref(), editor.template(), &catalogue),
-    };
+    if panel.summary.is_none() {
+        let catalogue = editor
+            .products
+            .products()
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        panel.evaluate_status(editor.template(), &catalogue);
+    }
+    let summary = panel.summary.clone()?;
     let mut text = panel.selected.clone().unwrap_or_default();
     for part in [
         Some(summary.state.clone()),

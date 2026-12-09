@@ -14,14 +14,18 @@ use std::time::Instant;
 
 use common::*;
 use eframe::egui::accesskit::{Role, Toggled};
-use eframe::egui::{Key, Modifiers, ThemePreference};
+use eframe::egui::{self, Key, Modifiers, ThemePreference};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use egui_phosphor::regular as icon;
 use serde_json::json;
 use stripsmith_app::{PrinterStore, Row};
 use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::from_printer::Warnings;
 use stripsmith_gui::print_dialog::{ChainPrinting, JobResult, run_job};
 use stripsmith_gui::printer_panel::{TapeMatch, evaluate};
+use stripsmith_gui::products::Outlines;
+use stripsmith_gui::theme::palette;
 use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, Frame, TapeSpec, TextProps};
 use stripsmith_printer::PrinterUri;
 
@@ -615,6 +619,144 @@ fn tape_from_printer_disabled_without_printer() {
     h.run();
     assert!(from_printer_button(&h).accesskit_node().is_disabled());
     assert_eq!(from_printer_hover(&h), "No printer selected");
+    assert!(h.query_by_label("Tape warning").is_none());
+    assert_eq!(warnings(&h), Warnings::default());
+}
+
+/// Returns the inspector's warnings in the light palette.
+fn warnings(h: &Harness<'_, StripsmithApp>) -> Warnings {
+    h.state()
+        .editor
+        .inspector
+        .printer
+        .warnings(&palette(egui::Theme::Light))
+}
+
+/// Returns the hover text of the warning icon `label`.
+fn warning_hover(h: &Harness<'_, StripsmithApp>, label: &str) -> String {
+    h.get_by_label(label)
+        .accesskit_node()
+        .description()
+        .unwrap_or_default()
+}
+
+#[test]
+fn colour_warning_follows_enforcement() {
+    let Some(dir) = in_child(
+        "colour_warning_follows_enforcement",
+        "state=idle,tape=12:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    let p = palette(egui::Theme::Light);
+    let w = warnings(&h);
+    let tape = w.tape.expect("tape warning");
+    assert_eq!((tape.glyph, tape.color), (icon::WARNING, p.warn));
+    assert_eq!(
+        w.outlines,
+        Outlines {
+            colour: Some(p.warn),
+            ..Outlines::default()
+        }
+    );
+    assert_eq!(w.resolution, None);
+    let hover = warning_hover(&h, "Tape warning");
+    assert!(
+        hover.starts_with("dump has 12 mm laminated, black on yellow\nWidth ok: "),
+        "{hover}"
+    );
+    assert!(hover.contains("\nWrong colour: "), "{hover}");
+    assert!(h.query_by_label("Resolution warning").is_none());
+
+    // A check switched off never warns.
+    h.get_by_role_and_label(Role::CheckBox, "Tape colour")
+        .click();
+    h.run();
+    assert!(h.query_by_label("Tape warning").is_none());
+    assert_eq!(warnings(&h), Warnings::default());
+}
+
+#[test]
+fn width_warning_is_red() {
+    let Some(dir) = in_child(
+        "width_warning_is_red",
+        "state=idle,tape=9:laminated:white:black",
+    ) else {
+        return;
+    };
+    let h = setup(&dir, 1);
+    let p = palette(egui::Theme::Light);
+    let w = warnings(&h);
+    let tape = w.tape.expect("tape warning");
+    assert_eq!((tape.glyph, tape.color), (icon::X_CIRCLE, p.error_text));
+    assert_eq!(
+        w.outlines,
+        Outlines {
+            width: Some(p.error_text),
+            ..Outlines::default()
+        }
+    );
+    assert!(warning_hover(&h, "Tape warning").contains("\nWrong width: "));
+}
+
+#[test]
+fn resolution_warning_until_tape_from_printer() {
+    // A PT-P900W prints at 360 dpi; the template is for 180 dpi.
+    let Some(dir) = in_child(
+        "resolution_warning_until_tape_from_printer",
+        "state=idle,model=6F,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    // New documents take the default printer's resolution.
+    assert!(
+        h.state_mut()
+            .editor
+            .apply(vec![Command::SetDpi { dpi: 180 }])
+    );
+    h.run();
+    let p = palette(egui::Theme::Light);
+    let w = warnings(&h);
+    assert_eq!(w.tape, None);
+    assert_eq!(w.outlines, Outlines::default());
+    assert_eq!(w.resolution_outline, Some(p.warn));
+    assert_eq!(
+        warning_hover(&h, "Resolution warning"),
+        "dump has 12 mm laminated, black on white\n\
+         Other resolution: Template designed for 180 dpi, printer prints at 360 dpi"
+    );
+    assert!(h.query_by_label("Tape warning").is_none());
+
+    tape_from_printer(&mut h);
+    assert_eq!(h.state().editor.template().dpi, 360);
+    h.run();
+    assert!(h.query_by_label("Resolution warning").is_none());
+    assert_eq!(warnings(&h), Warnings::default());
+}
+
+#[test]
+fn snapshot_tape_warnings_light() {
+    // Another colour and another resolution: amber icons and outlines.
+    let Some(dir) = in_child(
+        "snapshot_tape_warnings_light",
+        "state=idle,model=6F,tape=12:laminated:yellow:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    assert!(
+        h.state_mut()
+            .editor
+            .apply(vec![Command::SetDpi { dpi: 180 }])
+    );
+    h.run();
+    let w = warnings(&h);
+    assert!(w.tape.is_some() && w.resolution.is_some());
+    h.get_by_label("Tape warning").hover();
+    h.run();
+    snapshot(&mut h, "tape_warnings_light");
 }
 
 #[test]

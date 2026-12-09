@@ -1,6 +1,7 @@
 //! Tape check legend: one row each for print width, tape type, colour and
 //! printer resolution, with an icon, a short text and the details in the
-//! hover text. Shared by the print dialog and the printer popup.
+//! hover text. Shared by the print dialog, the printer popup and the
+//! inspector's warnings.
 
 use eframe::egui::{self, Color32, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -57,6 +58,29 @@ fn look(p: &Palette, check: Check, state: CheckState) -> (&'static str, Color32)
         CheckState::NotChecked => (icon::MINUS_CIRCLE, p.text_weak),
         CheckState::Unknown => (icon::QUESTION, p.text_weak),
     }
+}
+
+/// Returns the icon and colour of a row that differs: red for a block,
+/// amber for another or unconfirmed value; `None` for a row that does
+/// not warn (ok, not checked, unknown).
+pub fn alert(p: &Palette, check: Check, state: CheckState) -> Option<(&'static str, Color32)> {
+    matches!(state, CheckState::Wrong | CheckState::Unconfirmed).then(|| look(p, check, state))
+}
+
+/// Returns the alert of the worst of `rows`: a block before an amber row.
+pub fn worst_alert(
+    p: &Palette,
+    rows: &[(Check, &TapeCheckRow)],
+) -> Option<(&'static str, Color32)> {
+    rows.iter()
+        .find(|(k, r)| blocks(*k, r.state))
+        .or_else(|| rows.iter().find(|(k, r)| alert(p, *k, r.state).is_some()))
+        .and_then(|(k, r)| alert(p, *k, r.state))
+}
+
+/// Returns a row as one line of text: its short text and its details.
+pub fn row_line(check: Check, row: &TapeCheckRow) -> String {
+    format!("{}: {}", row_text(check, row.state), row.detail)
 }
 
 fn rows(c: &TapeChecks) -> [(Check, &TapeCheckRow); 4] {
@@ -144,6 +168,29 @@ mod tests {
         assert_eq!(
             row_text(Check::Resolution, CheckState::Wrong),
             "Other resolution"
+        );
+    }
+
+    #[test]
+    fn worst_alert_prefers_block() {
+        let p = theme::palette(egui::Theme::Light);
+        let (ok, wrong, open) = (
+            row(CheckState::Ok),
+            row(CheckState::Wrong),
+            row(CheckState::Unconfirmed),
+        );
+        let off = row(CheckState::NotChecked);
+        assert_eq!(
+            worst_alert(&p, &[(Check::Width, &ok), (Check::Colour, &off)]),
+            None
+        );
+        assert_eq!(
+            worst_alert(&p, &[(Check::Type, &open), (Check::Width, &ok)]),
+            Some((icon::WARNING, p.warn))
+        );
+        assert_eq!(
+            worst_alert(&p, &[(Check::Colour, &wrong), (Check::Width, &wrong)]),
+            Some((icon::X_CIRCLE, p.error_text))
         );
     }
 }

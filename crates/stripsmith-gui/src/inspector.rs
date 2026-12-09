@@ -11,8 +11,8 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
-    Command, DeviceProfile, Element, ElementKind, Frame, LabelLength, Margins, Rotation, Template,
-    device_profiles, resolutions,
+    Command, DeviceProfile, Element, ElementKind, Frame, LabelLength, Margins, Requirements,
+    Rotation, Template, device_profiles, resolutions,
 };
 
 use stripsmith_app::DocId;
@@ -455,9 +455,37 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
     arrange_section(ui, form);
 }
 
-/// Shows the resolution selector; returns the new resolution when the user
+/// Shows the "Enforce at print" checkboxes; returns the requirements
+/// after a click. "Tape colour" stands for both colour fields of the
+/// model, which files and MCP may set apart: then it shows neither state,
+/// and a click enforces both.
+fn enforce_checkboxes(ui: &mut Ui, current: &Requirements) -> Option<Requirements> {
+    let mut req = *current;
+    ui.checkbox(&mut req.enforce_media, "Tape type")
+        .on_hover_text("Refuses printing on another tape type unless overridden");
+    let mixed = req.enforce_tape_color != req.enforce_text_color;
+    let mut colour = req.enforce_tape_color && req.enforce_text_color;
+    let hover = match (req.enforce_tape_color, req.enforce_text_color) {
+        (true, false) => "Only the tape colour is enforced; a click enforces both",
+        (false, true) => "Only the text colour is enforced; a click enforces both",
+        _ => "Refuses printing on other tape or text colours unless overridden",
+    };
+    let r = ui.add(egui::Checkbox::new(&mut colour, "Tape colour").indeterminate(mixed));
+    if mixed {
+        ui.ctx()
+            .accesskit_node_builder(r.id, |n| n.set_toggled(egui::accesskit::Toggled::Mixed));
+    }
+    if r.on_hover_text(hover).clicked() {
+        req.enforce_tape_color = colour;
+        req.enforce_text_color = colour;
+    }
+    (req != *current).then_some(req)
+}
+
+/// Shows the resolution selector, outlined in `outline` when it differs
+/// from the selected printer's; returns the new resolution when the user
 /// picks another one. The hover text names the models of each resolution.
-fn resolution_combo(ui: &mut Ui, label: Id, current: u32) -> Option<u32> {
+fn resolution_combo(ui: &mut Ui, current: u32, outline: Option<egui::Color32>) -> Option<u32> {
     let mut sel = current;
     let profiles = device_profiles();
     let models = |dpi: u32| {
@@ -472,7 +500,7 @@ fn resolution_combo(ui: &mut Ui, label: Id, current: u32) -> Option<u32> {
         .into_iter()
         .map(|dpi| format!("{dpi} dpi: {}", models(dpi)))
         .collect();
-    egui::ComboBox::from_id_salt("template-dpi")
+    let response = egui::ComboBox::from_id_salt("template-dpi")
         .selected_text(format!("{current} dpi"))
         .width(150.0)
         .show_ui(ui, |ui| {
@@ -480,12 +508,25 @@ fn resolution_combo(ui: &mut Ui, label: Id, current: u32) -> Option<u32> {
                 ui.selectable_value(&mut sel, dpi, format!("{dpi} dpi"));
             }
         })
-        .response
-        .labelled_by(label)
-        .on_hover_text(format!(
-            "Printer resolution the label is designed for; sets the printable area\n{}",
-            hover.join("\n")
-        ));
+        .response;
+    // The heading above names the combo for the eye; screen readers and
+    // tests get the plain word.
+    ui.ctx()
+        .accesskit_node_builder(response.id, |n| n.set_label("Resolution"));
+    if let Some(color) = outline
+        && ui.is_rect_visible(response.rect)
+    {
+        ui.painter().rect_stroke(
+            response.rect,
+            ui.visuals().widgets.inactive.corner_radius,
+            egui::Stroke::new(theme::ALERT_OUTLINE, color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_text(format!(
+        "Printer resolution the label is designed for; sets the printable area\n{}",
+        hover.join("\n")
+    ));
     (sel != current).then_some(sel)
 }
 
@@ -522,7 +563,8 @@ fn template_section(
         ui.end_row();
     });
 
-    theme::section_heading(ui, "Target tape");
+    let warnings = form.state.printer.warnings(&p);
+    theme::section_heading_icon(ui, "Target tape", warnings.tape.as_ref());
     // The editor's profile is the reference pin table of the template's
     // resolution, which every printer of that resolution shares.
     let target = format!("{} dpi printers", t.dpi);
@@ -539,6 +581,7 @@ fn template_section(
         salt: "inspector",
         locked_width: None,
         from_printer: Some((&form.state.printer, form.state.tape_line.as_ref())),
+        outlines: warnings.outlines,
     };
     let selection = products::tape_selector(ui, form.products, &t.tape, profile, &opts);
     if selection.from_printer {
@@ -554,26 +597,18 @@ fn template_section(
         ));
     }
     ui.add_space(4.0);
-    grid("tape-grid").show(ui, |ui| {
-        let label = row_label(ui, "Resolution");
-        if let Some(dpi) = resolution_combo(ui, label, t.dpi) {
-            form.immediate.push(Command::SetDpi { dpi });
-        }
-        ui.end_row();
-        ui.label("");
-        ui.checkbox(&mut form.state.scale_on_width_change, "Scale layout")
-            .on_hover_text("Scales frames and font sizes with the printable height");
-        ui.end_row();
-    });
+    ui.checkbox(&mut form.state.scale_on_width_change, "Scale layout")
+        .on_hover_text("Scales frames and font sizes with the printable height");
+
+    theme::section_heading_icon(ui, "Resolution", warnings.resolution.as_ref());
+    if let Some(dpi) = resolution_combo(ui, t.dpi, warnings.resolution_outline) {
+        form.immediate.push(Command::SetDpi { dpi });
+    }
 
     theme::section_heading(ui, "Enforce at print");
-    let mut req = t.requirements;
-    ui.checkbox(&mut req.enforce_media, "Media");
-    ui.checkbox(&mut req.enforce_tape_color, "Tape colour");
-    ui.checkbox(&mut req.enforce_text_color, "Text colour");
-    if req != t.requirements {
+    if let Some(requirements) = enforce_checkboxes(ui, &t.requirements) {
         form.immediate
-            .push(Command::SetRequirements { requirements: req });
+            .push(Command::SetRequirements { requirements });
     }
 
     theme::section_heading(ui, "Length");

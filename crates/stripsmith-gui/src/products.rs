@@ -468,6 +468,8 @@ struct ButtonLook<'a> {
     swatch: Option<(&'a Color, &'a Color)>,
     hover: String,
     enabled: bool,
+    /// Outline colour of a value that differs from the loaded tape.
+    outline: Option<Color32>,
 }
 
 /// Shows a dropdown button `width` points wide.
@@ -490,6 +492,8 @@ fn dropdown_button(ui: &mut Ui, width: f32, look: &ButtonLook<'_>) -> egui::Resp
             (p.panel, egui::Stroke::new(1.0, p.border))
         } else if open {
             (p.surface, egui::Stroke::new(1.0, p.accent))
+        } else if let Some(c) = look.outline {
+            (visuals.bg_fill, egui::Stroke::new(theme::ALERT_OUTLINE, c))
         } else {
             (visuals.bg_fill, visuals.bg_stroke)
         };
@@ -591,6 +595,7 @@ fn type_dropdown(
     tape: &TapeSpec,
     locked: Option<f64>,
     search: &mut String,
+    outline: Option<Color32>,
 ) -> Option<TapeSpec> {
     let types = choices.types(tape);
     let button = dropdown_button(
@@ -602,6 +607,7 @@ fn type_dropdown(
             swatch: None,
             hover: type_name(&tape.media),
             enabled: true,
+            outline,
         },
     );
     let rows = types
@@ -643,6 +649,7 @@ fn width_dropdown(
     tape: &TapeSpec,
     locked: Option<f64>,
     search: &mut String,
+    outline: Option<Color32>,
 ) -> Option<TapeSpec> {
     let widths = choices.widths(tape);
     let text = format!("{} mm", tape.width_mm);
@@ -659,6 +666,7 @@ fn width_dropdown(
             swatch: None,
             hover,
             enabled: locked.is_none(),
+            outline,
         },
     );
     let rows = widths
@@ -704,6 +712,7 @@ fn colour_dropdown(
     tape: &TapeSpec,
     custom: bool,
     search: &mut String,
+    outline: Option<Color32>,
 ) -> Option<ColourPick> {
     let colours = choices.colours(tape);
     let button = dropdown_button(
@@ -715,6 +724,7 @@ fn colour_dropdown(
             swatch: Some((&tape.tape_color, &tape.text_color)),
             hover: pair_name(&tape.text_color, &tape.tape_color),
             enabled: true,
+            outline,
         },
     );
     let offered = colours.iter().filter(|c| c.in_catalogue).count();
@@ -860,8 +870,8 @@ fn product_card(ui: &mut Ui, width: f32, look: &RowLook, hover: &str) -> egui::R
 }
 
 /// Shows a colour combo of the custom colours; returns the new colour.
-/// `name` is its accessible name; the caption beside it repeats the names
-/// of the colour dropdown and the "Enforce at print" checkboxes.
+/// `name` is its accessible name; the caption beside it names the colour
+/// it sets.
 fn colour_combo(
     ui: &mut Ui,
     salt: Id,
@@ -899,6 +909,15 @@ fn colour_combo(
     (sel != *current).then_some(sel)
 }
 
+/// Outline colours of the dropdowns whose value differs from the tape
+/// loaded in the selected printer; `None` keeps the normal border.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Outlines {
+    pub kind: Option<Color32>,
+    pub width: Option<Color32>,
+    pub colour: Option<Color32>,
+}
+
 /// Options of a tape selector.
 pub(crate) struct SelectorOptions<'a> {
     /// What the device profile stands for (see [`unprintable_reason`]).
@@ -910,6 +929,7 @@ pub(crate) struct SelectorOptions<'a> {
     /// Shows the "Tape from printer" button beside the product row and its
     /// result line under it.
     pub from_printer: Option<(&'a PrinterView, Option<&'a TapeLine>)>,
+    pub outlines: Outlines,
 }
 
 /// Outcome of a tape selector pass.
@@ -936,6 +956,7 @@ pub(crate) fn tape_selector(
         salt,
         locked_width,
         from_printer,
+        outlines,
     } = *opts;
     let p = theme::current(ui);
     let id = Id::unique(("tape-selector", salt));
@@ -962,17 +983,41 @@ pub(crate) fn tape_selector(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
         if let Some(s) = column(ui, cell, "Type", |ui| {
-            type_dropdown(ui, cell, &choices, tape, locked_width, list_search)
+            type_dropdown(
+                ui,
+                cell,
+                &choices,
+                tape,
+                locked_width,
+                list_search,
+                outlines.kind,
+            )
         }) {
             spec = Some(s);
         }
         if let Some(s) = column(ui, cell, "Width", |ui| {
-            width_dropdown(ui, cell, &choices, tape, locked_width, list_search)
+            width_dropdown(
+                ui,
+                cell,
+                &choices,
+                tape,
+                locked_width,
+                list_search,
+                outlines.width,
+            )
         }) {
             spec = Some(s);
         }
         match column(ui, cell, "Colour", |ui| {
-            colour_dropdown(ui, cell, &choices, tape, custom, list_search)
+            colour_dropdown(
+                ui,
+                cell,
+                &choices,
+                tape,
+                custom,
+                list_search,
+                outlines.colour,
+            )
         }) {
             Some(ColourPick::Spec(s)) => spec = Some(s),
             Some(ColourPick::ToggleCustom) => toggle_custom = true,

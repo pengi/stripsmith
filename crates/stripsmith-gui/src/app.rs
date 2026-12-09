@@ -364,7 +364,6 @@ impl eframe::App for StripsmithApp {
         if let Some(action) = self.printers.update(&ctx, &mut self.editor.errors) {
             self.perform(action);
         }
-        self.editor.inspector.printer = PrinterView::of(&self.printers, self.print.busy());
         if self.print.poll(&mut self.editor.errors) {
             self.printers.refresh();
         }
@@ -374,6 +373,19 @@ impl eframe::App for StripsmithApp {
             &self.mcp_prefs,
             self.printers.selected.clone(),
         );
+        // One evaluation per frame serves the status pill and the
+        // inspector's warnings.
+        if self.printers.enabled {
+            let catalogue = self
+                .editor
+                .products
+                .products()
+                .map(<[_]>::to_vec)
+                .unwrap_or_default();
+            self.printers
+                .evaluate_status(self.editor.template(), &catalogue);
+        }
+        self.editor.inspector.printer = PrinterView::of(&self.printers, self.print.busy());
         self.handle_close(&ctx);
         self.shortcuts(&ctx);
         let p = theme::current(ui);

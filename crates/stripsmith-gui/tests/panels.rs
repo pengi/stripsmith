@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::*;
-use eframe::egui::accesskit::Role;
+use eframe::egui::accesskit::{Role, Toggled};
 use eframe::egui::{self, Modifiers, ThemePreference, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -17,8 +17,8 @@ use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::data_panel::DataDialog;
 use stripsmith_gui::products::ProductsState;
 use stripsmith_model::{
-    Color, Command, ElementKind, Field, FontRef, MediaKind, TapeChoices, TapeProduct, TapeSpec,
-    builtin_products,
+    Color, Command, ElementKind, Field, FontRef, MediaKind, Requirements, TapeChoices, TapeProduct,
+    TapeSpec, builtin_products,
 };
 
 /// Directory of the bundled UI fonts; tests use Inter as a second family.
@@ -442,6 +442,70 @@ fn tape_from_printer_needs_printer_integration() {
     assert_eq!(
         button.accesskit_node().description().as_deref(),
         Some("Printer integration off")
+    );
+}
+
+/// Returns the checkbox `label` of the inspector.
+fn checkbox<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by_role_and_label(Role::CheckBox, label)
+}
+
+fn requirements(h: &Harness<'_, StripsmithApp>) -> Requirements {
+    h.state().editor.template().requirements
+}
+
+#[test]
+fn resolution_section_without_printer_warnings() {
+    let h = harness(ThemePreference::Light);
+    h.get_by_label("RESOLUTION");
+    h.get_by_role_and_label(Role::ComboBox, "Resolution");
+    // "Scale layout" stays with the tape.
+    h.get_by_label("Scale layout");
+    for label in ["Tape warning", "Resolution warning"] {
+        assert!(
+            h.query_by_label(label).is_none(),
+            "{label} without printers"
+        );
+    }
+}
+
+#[test]
+fn tape_colour_checkbox_sets_both_colour_fields() {
+    let mut h = harness(ThemePreference::Light);
+    assert!(h.query_by_label("Media").is_none());
+    assert!(h.query_by_label("Text colour").is_none());
+    checkbox(&h, "Tape type").click();
+    h.run();
+    assert!(!requirements(&h).enforce_media);
+    assert_eq!(undo_len(&h), 1);
+
+    checkbox(&h, "Tape colour").click();
+    h.run();
+    let r = requirements(&h);
+    assert!(!r.enforce_tape_color && !r.enforce_text_color);
+    assert_eq!(undo_len(&h), 2, "both fields in one step");
+
+    // A file or MCP may enforce only one colour: neither state shows, and
+    // a click enforces both.
+    assert!(h.state_mut().editor.apply(vec![Command::SetRequirements {
+        requirements: Requirements {
+            enforce_tape_color: true,
+            ..r
+        },
+    }]));
+    h.run();
+    assert_eq!(
+        checkbox(&h, "Tape colour").accesskit_node().toggled(),
+        Some(Toggled::Mixed)
+    );
+    checkbox(&h, "Tape colour").click();
+    h.run();
+    let r = requirements(&h);
+    assert!(r.enforce_tape_color && r.enforce_text_color);
+    assert!(!r.enforce_media, "type untouched");
+    assert_eq!(
+        checkbox(&h, "Tape colour").accesskit_node().toggled(),
+        Some(Toggled::True)
     );
 }
 

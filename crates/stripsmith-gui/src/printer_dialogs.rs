@@ -440,6 +440,7 @@ fn confirm_dialog(
             salt: "confirm-tape",
             locked_width: d.detected_width,
             from_printer: None,
+            outlines: products::Outlines::default(),
         };
         if let Some(pick) = products::tape_selector(ui, products, &d.spec, profile, &opts).pick {
             // A dropdown change leaves the picked product behind for the

@@ -13,6 +13,9 @@ pub const RADIUS: u8 = 6;
 pub const ICON_BUTTON: f32 = 30.0;
 /// Glyph size of icons inside icon buttons, in points.
 pub const ICON_SIZE: f32 = 18.0;
+/// Stroke width of the outline that marks a control whose value differs
+/// from the selected printer, in points.
+pub const ALERT_OUTLINE: f32 = 1.5;
 /// Height of the top toolbar, in points.
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
 /// Height of the status bar, in points.
@@ -367,16 +370,53 @@ pub fn toolbar_separator(ui: &mut Ui) {
 /// Shows a small upper-case section heading.
 /// Returns the heading's id for labelling the widget below it.
 pub fn section_heading(ui: &mut Ui, text: &str) -> egui::Id {
+    section_heading_icon(ui, text, None)
+}
+
+/// Icon after a section heading's text, e.g. a warning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeadingIcon {
+    pub glyph: &'static str,
+    pub color: Color32,
+    /// Accessible label, e.g. "Tape warning".
+    pub label: String,
+    /// Hover text, also the accessible description.
+    pub hover: String,
+}
+
+/// Shows a section heading like [`section_heading`], with `icon` after
+/// its text on the same line. The icon takes no layout room, so the
+/// section keeps its place when the icon comes and goes.
+pub fn section_heading_icon(ui: &mut Ui, text: &str, icon: Option<&HeadingIcon>) -> egui::Id {
     let p = current(ui);
     ui.add_space(4.0);
-    let id = ui
-        .label(
-            egui::RichText::new(text.to_uppercase())
-                .size(11.0)
-                .family(semibold())
-                .color(p.text_weak),
-        )
-        .id;
+    let heading = ui.label(
+        egui::RichText::new(text.to_uppercase())
+            .size(11.0)
+            .family(semibold())
+            .color(p.text_weak),
+    );
+    if let Some(icon) = icon {
+        let galley = ui.painter().layout_no_wrap(
+            icon.glyph.to_owned(),
+            egui::FontId::proportional(12.5),
+            icon.color,
+        );
+        // Centred on the line box, the glyph stands about one point above
+        // the text's baseline; the shift puts its foot on it.
+        let center_y = heading.rect.center().y + 1.0;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(heading.rect.right() + 5.0, center_y - galley.size().y / 2.0),
+            galley.size(),
+        );
+        let response = ui.interact(rect, heading.id.with("icon"), egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &icon.label));
+        let hover = icon.hover.clone();
+        ui.ctx()
+            .accesskit_node_builder(response.id, |n| n.set_description(hover));
+        ui.painter().galley(rect.min, galley, icon.color);
+        response.on_hover_text(&icon.hover);
+    }
     ui.add_space(2.0);
-    id
+    heading.id
 }
