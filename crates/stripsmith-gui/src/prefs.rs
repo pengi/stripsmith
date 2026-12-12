@@ -56,6 +56,9 @@ pub enum ZoomMode {
 /// Default port of the MCP endpoint.
 pub const DEFAULT_MCP_PORT: u16 = 7413;
 
+/// Reason the endpoint refuses to start with a restriction and no folder.
+pub const MISSING_ROOT: &str = "[settings error]: Missing folder for restricted AI file access";
+
 /// Settings of the GUI's MCP endpoint ("AI access").
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -86,10 +89,16 @@ impl Default for McpPrefs {
 }
 
 impl McpPrefs {
-    /// Returns the folder the AI's file access is confined to, `None`
-    /// when unrestricted.
-    pub fn effective_root(&self) -> Option<PathBuf> {
-        self.root.clone().filter(|_| self.restrict_root)
+    /// Returns the folder the AI's file access is confined to, `Ok(None)`
+    /// when unrestricted. A restriction without a folder (a hand-edited
+    /// preferences file; the settings dialog cannot produce it) is an
+    /// error: `None` would mean unrestricted.
+    pub fn effective_root(&self) -> Result<Option<PathBuf>, String> {
+        match (self.restrict_root, &self.root) {
+            (false, _) => Ok(None),
+            (true, Some(root)) => Ok(Some(root.clone())),
+            (true, None) => Err(MISSING_ROOT.to_owned()),
+        }
     }
 }
 
@@ -135,12 +144,22 @@ mod tests {
             root: Some(PathBuf::from("/labels")),
             ..McpPrefs::default()
         };
-        assert_eq!(m.effective_root(), None);
+        assert_eq!(m.effective_root(), Ok(None));
         m.restrict_root = true;
-        assert_eq!(m.effective_root(), Some(PathBuf::from("/labels")));
+        assert_eq!(m.effective_root(), Ok(Some(PathBuf::from("/labels"))));
         // Older preferences without the new keys load with defaults.
         let old: McpPrefs = serde_json::from_str(r#"{"enabled":true,"port":7413}"#).unwrap();
         assert!(!old.restrict_root && old.root.is_none());
+    }
+
+    #[test]
+    fn restriction_without_folder_is_an_error() {
+        let m: McpPrefs = serde_json::from_str(r#"{"restrict_root":true}"#).unwrap();
+        assert_eq!(m.root, None);
+        assert_eq!(
+            m.effective_root(),
+            Err("[settings error]: Missing folder for restricted AI file access".to_owned())
+        );
     }
 
     #[test]

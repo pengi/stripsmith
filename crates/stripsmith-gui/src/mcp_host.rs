@@ -102,13 +102,26 @@ impl McpHost {
         prefs: &McpPrefs,
         printer: Option<String>,
     ) {
+        let root = match prefs.effective_root() {
+            Ok(root) => root,
+            // Fail closed: no root would serve unrestricted file access.
+            Err(reason) if prefs.enabled => {
+                self.refuse(reason);
+                return;
+            }
+            Err(_) => None,
+        };
         let want = ServerOptions {
             allow_print: prefs.allow_print,
             printer: prefs.allow_print.then_some(printer).flatten(),
-            root: prefs.effective_root(),
+            root,
             host_editor: true,
         };
         let port = prefs.enabled.then_some(prefs.port);
+        // A refused start leaves a failed state without a server.
+        if self.running.is_none() && port.is_none() && self.status() != HostStatus::Off {
+            self.stop();
+        }
         match (&mut self.running, port) {
             (Some(run), Some(port)) if run.port == port => {
                 if run.applied != want {
@@ -127,6 +140,16 @@ impl McpHost {
                     self.start(ctx, ws, port, want);
                 }
             }
+        }
+    }
+
+    /// Stops the server and shows `reason`; a repeated call with the same
+    /// reason changes nothing.
+    fn refuse(&mut self, reason: String) {
+        let failed = HostStatus::Failed(reason);
+        if self.running.is_some() || self.status() != failed {
+            self.stop();
+            self.next_generation(failed);
         }
     }
 
@@ -283,5 +306,37 @@ mod tests {
             setup_command(&url_for(7413)),
             "claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp"
         );
+    }
+
+    #[test]
+    fn restriction_without_folder_refuses_to_serve() {
+        let ctx = egui::Context::default();
+        let ws: SharedWorkspace = Arc::new(Mutex::new(
+            stripsmith_app::Workspace::new(stripsmith_app::WorkspaceOptions {
+                system_fonts: false,
+                font_dirs: Vec::new(),
+            })
+            .unwrap(),
+        ));
+        let mut prefs = McpPrefs {
+            enabled: true,
+            restrict_root: true,
+            root: None,
+            ..McpPrefs::default()
+        };
+        let mut host = McpHost::default();
+        let failed = HostStatus::Failed(crate::prefs::MISSING_ROOT.to_owned());
+        for _ in 0..2 {
+            host.apply(&ctx, &ws, &prefs, None);
+            assert_eq!(host.status(), failed);
+            assert!(host.options().is_none(), "no server runs");
+        }
+        // Switching the endpoint off clears the failure.
+        prefs.enabled = false;
+        host.apply(&ctx, &ws, &prefs, None);
+        assert_eq!(host.status(), HostStatus::Off);
+        // The restriction alone does not matter while the endpoint is off.
+        host.apply(&ctx, &ws, &prefs, None);
+        assert_eq!(host.status(), HostStatus::Off);
     }
 }
