@@ -328,13 +328,59 @@ fn chain_printing_leaves_session_until_finish() {
     assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 2);
     let state = PrinterStore::unlocked(PRINTER).load().unwrap();
     assert!(state.session.is_none() && !state.chain_open);
+    let ok = h.state().editor.toasts.texts(Level::Ok);
     assert!(
-        h.state()
-            .printers
-            .message
-            .as_deref()
+        ok.iter()
+            .any(|t| t.starts_with("Session finished: 3 labels in 1 job, last label cut")),
+        "{ok:?}"
+    );
+    // One node: the toast. The popup keeps no result text beside its
+    // buttons.
+    h.get_by_label_contains("Session finished");
+}
+
+#[test]
+fn finish_failure_shows_notes_and_error_toasts() {
+    // A warning reason of the printer becomes a note before the finish
+    // page fails to write.
+    let Some(dir) = in_child(
+        "finish_failure_shows_notes_and_error_toasts",
+        "state=idle,tape=12:laminated:white:black,reasons=toner-low-warning",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    open_print_dialog(&mut h);
+    h.get_by_role_and_label(Role::RadioButton, "Enabled")
+        .click();
+    h.run();
+    print_and_wait(&mut h);
+    h.get_by_role_and_label(Role::Button, "Close").click();
+    h.run();
+    wait_for(&mut h, "session in status", |a| a.printers.session_open());
+    // The finish page cannot be written to a directory.
+    std::fs::remove_file(dump_path(&dir)).unwrap();
+    std::fs::create_dir(dump_path(&dir)).unwrap();
+    h.state_mut().editor.toasts.clear();
+    h.get_by_role_and_label(Role::Button, "Finish").click();
+    h.step();
+    wait_for(&mut h, "finish", |a| a.printers.task.is_none());
+    let t = toasts(&h);
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert_eq!(
+        t[0],
+        (
+            Level::Warning,
+            "[printer warning]: Printer reports toner low warning".to_owned()
+        )
+    );
+    assert_eq!(t[1].0, Level::Error, "{t:?}");
+    assert!(
+        PrinterStore::unlocked(PRINTER)
+            .load()
             .unwrap()
-            .starts_with("Session finished: 3 labels in 1 job, last label cut")
+            .session
+            .is_some()
     );
 }
 
@@ -531,6 +577,48 @@ fn confirm_tape_dialog_sets_loaded_tape() {
         .tape
         .unwrap();
     assert_eq!((tape.width_mm, tape.tape_color), (12.0, Color::White));
+}
+
+#[test]
+fn confirm_tape_failure_keeps_error_in_dialog_and_notes_as_toast() {
+    let Some(dir) = in_child(
+        "confirm_tape_failure_keeps_error_in_dialog_and_notes_as_toast",
+        "state=idle,width=12,reasons=toner-low-warning",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    h.get_by_label_contains("Printer: dump").click();
+    h.run();
+    h.get_by_label_contains("Confirm loaded tape").click();
+    h.run();
+    // The dialog locks the width; another one fails in the library.
+    h.state_mut()
+        .printers
+        .confirm
+        .as_mut()
+        .unwrap()
+        .spec
+        .width_mm = 9.0;
+    h.get_by_role_and_label(Role::Button, "Confirm").click();
+    h.step();
+    wait_for(&mut h, "confirmation", |a| {
+        a.printers
+            .confirm
+            .as_ref()
+            .is_some_and(|d| d.error.is_some())
+    });
+    let error = "[tape mismatch]: Expected 9 mm tape, loaded 12 mm";
+    let d = h.state().printers.confirm.as_ref().unwrap();
+    assert_eq!(d.error.as_deref(), Some(error));
+    assert_eq!(
+        toasts(&h),
+        [(
+            Level::Warning,
+            "[printer warning]: Printer reports toner low warning".to_owned()
+        )]
+    );
+    h.get_by_label(error);
 }
 
 #[test]

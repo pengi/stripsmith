@@ -3,7 +3,10 @@
 //! popup, the tape comparison with the template, and the print session.
 //!
 //! Printer operations (status, tape confirmation, finish) run off the UI
-//! thread: status through [`StatusWorker`], the others as [`Task`]s.
+//! thread: status through [`StatusWorker`], the others as [`Task`]s. Their
+//! results show as toasts: the result, one warning with the notes, and the
+//! error of a failure. Errors of the Add printer and Confirm loaded tape
+//! dialogs show in the dialog instead, which stays open.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,7 +25,7 @@ use crate::printer_dialogs::{AddPrinterDialog, ConfirmTapeDialog};
 use crate::state::Editor;
 use crate::status_worker::{StatusUpdate, StatusWorker};
 use crate::task::Task;
-use crate::toasts::{self, Toasts};
+use crate::toasts::{self, Message, Toasts};
 use crate::{tape_legend, theme};
 
 /// Severity of the pill colour.
@@ -314,10 +317,8 @@ pub struct PrinterPanel {
     pub status: Option<Arc<StatusUpdate>>,
     pub add: Option<AddPrinterDialog>,
     pub confirm: Option<ConfirmTapeDialog>,
-    /// Session or tape operation in progress; `Ok` carries its result text.
-    pub task: Option<Task<Result<String, String>>>,
-    /// Result text of the last operation.
-    pub message: Option<String>,
+    /// Session operation in progress; its result shows as toasts.
+    pub task: Option<Task<Vec<Message>>>,
     /// Click time of a "Tape from printer" request waiting for a status
     /// polled after it.
     pub tape_request: Option<Instant>,
@@ -341,7 +342,6 @@ impl PrinterPanel {
             add: None,
             confirm: None,
             task: None,
-            message: None,
             tape_request: None,
             summary: None,
         };
@@ -427,8 +427,8 @@ impl PrinterPanel {
         }
         if let Some(result) = self.task.as_ref().and_then(Task::poll) {
             self.task = None;
-            match result.and_then(|r| r) {
-                Ok(msg) => self.message = Some(msg),
+            match result {
+                Ok(messages) => toasts.extend(messages),
                 Err(e) => toasts.push(toasts::Level::Error, e),
             }
             self.refresh();
@@ -438,22 +438,23 @@ impl PrinterPanel {
         {
             self.add = None;
             self.reload_config();
-            self.message = Some(added.message);
+            toasts.extend(added.messages);
             self.select(Some(added.name));
         }
         let mut action = None;
         if let Some(d) = &mut self.confirm
             && let Some(result) = d.poll()
         {
-            match result {
-                Ok((msg, spec)) => {
+            toasts.extend(result.messages);
+            match result.tape {
+                Ok(spec) => {
                     if d.adapt_template {
                         action = Some(PanelAction::AdaptTemplate(spec));
                     }
                     self.confirm = None;
-                    self.message = Some(msg);
                     self.refresh();
                 }
+                // Dialog-scoped: the error shows in the dialog.
                 Err(e) => d.error = Some(e),
             }
         }
@@ -520,34 +521,34 @@ impl PrinterPanel {
         let Some(name) = self.selected.clone() else {
             return;
         };
-        self.message = None;
-        self.task = Some(Task::spawn(ctx, "Finishing session", move || {
-            stripsmith_app::finish(Some(&name), defer)
-                .map(|out| {
-                    let mut msg = format!(
+        self.task = Some(Task::spawn(
+            ctx,
+            "Finishing session",
+            move || match stripsmith_app::finish(Some(&name), defer) {
+                Ok(out) => {
+                    let s = &out.session;
+                    let plural = |n: u64| if n == 1 { "" } else { "s" };
+                    let mut text = format!(
                         "Session finished: {} label{} in {} job{}",
-                        out.session.labels_printed,
-                        if out.session.labels_printed == 1 {
-                            ""
-                        } else {
-                            "s"
-                        },
-                        out.session.jobs,
-                        if out.session.jobs == 1 { "" } else { "s" }
+                        s.labels_printed,
+                        plural(s.labels_printed),
+                        s.jobs,
+                        plural(s.jobs)
                     );
                     match out.action {
-                        FinishAction::FedAndCut => msg.push_str(", last label cut"),
-                        FinishAction::Deferred => msg.push_str(", last label stays in the printer"),
+                        FinishAction::FedAndCut => text.push_str(", last label cut"),
+                        FinishAction::Deferred => {
+                            text.push_str(", last label stays in the printer");
+                        }
                         FinishAction::Nothing => {}
                     }
-                    for w in &out.warnings {
-                        msg.push('\n');
-                        msg.push_str(&w.to_string());
-                    }
-                    msg
-                })
-                .map_err(|e| e.to_string())
-        }));
+                    std::iter::once(Message::new(toasts::Level::Ok, text))
+                        .chain(Message::warnings(&out.warnings))
+                        .collect()
+                }
+                Err(f) => Message::failure(&f),
+            },
+        ));
     }
 }
 
@@ -856,8 +857,6 @@ fn session_rows(ui: &mut Ui, ctx: &egui::Context, panel: &mut PrinterPanel, summ
             ui.spinner();
             ui.label(&t.label);
         });
-    } else if let Some(m) = &panel.message {
-        ui.add(egui::Label::new(RichText::new(m).small().color(p.text_weak)).wrap());
     }
 }
 

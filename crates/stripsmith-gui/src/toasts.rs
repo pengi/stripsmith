@@ -22,6 +22,7 @@ use eframe::egui::{
     RichText, Sense, Stroke, Ui, Vec2, WidgetInfo, vec2,
 };
 use egui_phosphor::regular as icon;
+use stripsmith_app::{AppError, Failure};
 
 use crate::theme;
 
@@ -102,6 +103,51 @@ impl Toast {
     }
 }
 
+/// Toast built away from the stack, e.g. by a background task, and pushed
+/// when the UI collects the result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub level: Level,
+    pub text: String,
+    pub link: Option<Link>,
+}
+
+impl Message {
+    pub fn new(level: Level, text: impl Into<String>) -> Self {
+        Self {
+            level,
+            text: text.into(),
+            link: None,
+        }
+    }
+
+    /// Returns one warning with `lines`, one per line; `None` without
+    /// lines.
+    pub fn warnings<T: ToString>(lines: impl IntoIterator<Item = T>) -> Option<Self> {
+        let lines: Vec<String> = lines.into_iter().map(|l| l.to_string()).collect();
+        (!lines.is_empty()).then(|| Self::new(Level::Warning, lines.join("\n")))
+    }
+
+    /// Returns the error toast of `e`, with the support request link of an
+    /// unsupported model.
+    pub fn error(e: &AppError) -> Self {
+        Self {
+            level: Level::Error,
+            text: e.to_string(),
+            link: e.issue_url().map(Link::issue),
+        }
+    }
+
+    /// Returns the toasts of `f`: one warning with its notes, if any, then
+    /// the error.
+    pub fn failure(f: &Failure) -> Vec<Self> {
+        Self::warnings(&f.notes)
+            .into_iter()
+            .chain([Self::error(&f.error)])
+            .collect()
+    }
+}
+
 /// The toast stack.
 #[derive(Debug, Default)]
 pub struct Toasts {
@@ -153,6 +199,13 @@ impl Toasts {
                 }
                 None => break,
             }
+        }
+    }
+
+    /// Adds the toasts of `messages`, in order.
+    pub fn extend(&mut self, messages: impl IntoIterator<Item = Message>) {
+        for m in messages {
+            self.push_with_link(m.level, m.text, m.link);
         }
     }
 
@@ -468,5 +521,35 @@ mod tests {
         t.tick(SHORT_LIFETIME, false);
         assert_eq!(t.texts(Level::Ok), Vec::<&str>::new());
         assert_eq!(t.visible().len(), 4);
+    }
+
+    #[test]
+    fn failure_is_one_warning_then_the_error_with_link() {
+        use stripsmith_app::{Note, UnsupportedModel, Warning};
+        let f = Failure {
+            error: AppError::UnsupportedModel(UnsupportedModel {
+                status_code: Some(0x7A),
+                make_and_model: None,
+            }),
+            notes: vec![
+                Note::Warning(Warning::new("printer", "Printer reports toner low")),
+                Note::Warning(Warning::new("tape", "Cannot detect tape width")),
+            ],
+        };
+        let m = Message::failure(&f);
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert_eq!(m[0].level, Level::Warning);
+        assert_eq!(
+            m[0].text,
+            "[printer warning]: Printer reports toner low\n\
+             [tape warning]: Cannot detect tape width"
+        );
+        assert_eq!(m[1].level, Level::Error);
+        assert_eq!(m[1].text, f.error.to_string());
+        assert_eq!(m[1].link, f.error.issue_url().map(Link::issue));
+
+        let plain: Failure = AppError::usage("Missing printer").into();
+        assert_eq!(Message::failure(&plain), [Message::error(&plain.error)]);
+        assert_eq!(Message::warnings(Vec::<String>::new()), None);
     }
 }

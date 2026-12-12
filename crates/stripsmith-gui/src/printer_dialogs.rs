@@ -17,6 +17,7 @@ use crate::printer_panel::PrinterPanel;
 use crate::products::{self, ProductsState};
 use crate::task::Task;
 use crate::theme;
+use crate::toasts::{Level, Message};
 
 /// Browse time of the "Discover" button.
 const DISCOVER_TIME: Duration = Duration::from_secs(3);
@@ -29,12 +30,13 @@ pub struct AddError {
     pub issue_url: Option<String>,
 }
 
-/// Printer added by the dialog: its name and the text for the panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Printer added by the dialog: its name and the toasts that report it.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Added {
     pub name: String,
-    /// `Added printer `p`: Brother PT-P750W (detected)` and the warnings.
-    pub message: String,
+    /// `Added printer `p`: Brother PT-P750W (detected)`, then the
+    /// warnings.
+    pub messages: Vec<Message>,
 }
 
 /// State of the "Add printer" dialog.
@@ -123,7 +125,9 @@ impl AddPrinterDialog {
         self.adding = Some(Task::spawn(ctx, "Adding printer", move || {
             stripsmith_app::add_printer(&name, &uri, &choice, make_default)
                 .map(|out| Added {
-                    message: added_text(&out),
+                    messages: std::iter::once(Message::new(Level::Ok, added_text(&out)))
+                        .chain(Message::warnings(&out.warnings))
+                        .collect(),
                     name: out.name,
                 })
                 .map_err(|e| AddError {
@@ -143,20 +147,14 @@ impl AddError {
     }
 }
 
-/// Returns `Added printer `p`: Brother PT-P750W (detected)` followed by the
-/// warnings, one per line.
+/// Returns `Added printer `p`: Brother PT-P750W (detected)`.
 pub fn added_text(out: &AddPrinterOutcome) -> String {
     let name = device_profile(&out.device).map_or(out.device.clone(), |p| p.name);
     let how = match &out.detected {
         Some(d) if d.device == out.device => "detected",
         _ => "not detected",
     };
-    let mut msg = format!("Added printer `{}`: {name} ({how})", out.name);
-    for w in &out.warnings {
-        msg.push('\n');
-        msg.push_str(&w.to_string());
-    }
-    msg
+    format!("Added printer `{}`: {name} ({how})", out.name)
 }
 
 /// Derives a configuration name from an mDNS instance name: portable
@@ -193,7 +191,17 @@ pub struct ConfirmTapeDialog {
     /// Opened by "Tape from printer": the confirmed tape also becomes the
     /// template's, with the printer's resolution.
     pub adapt_template: bool,
-    task: Option<Task<Result<(String, TapeSpec), String>>>,
+    task: Option<Task<Confirmed>>,
+}
+
+/// Finished tape confirmation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Confirmed {
+    /// Toasts for the panel: the result and the warnings on success, the
+    /// warnings collected before a failure.
+    pub messages: Vec<Message>,
+    /// The confirmed tape, or the error the dialog shows.
+    pub tape: Result<TapeSpec, String>,
 }
 
 impl ConfirmTapeDialog {
@@ -213,12 +221,14 @@ impl ConfirmTapeDialog {
         }
     }
 
-    /// Returns the result text and the confirmed tape of a finished
-    /// confirmation.
-    pub fn poll(&mut self) -> Option<Result<(String, TapeSpec), String>> {
+    /// Returns a finished confirmation.
+    pub fn poll(&mut self) -> Option<Confirmed> {
         let result = self.task.as_ref().and_then(Task::poll)?;
         self.task = None;
-        Some(result.and_then(|r| r))
+        Some(result.unwrap_or_else(|e| Confirmed {
+            messages: Vec::new(),
+            tape: Err(e),
+        }))
     }
 
     fn confirm(&mut self, ctx: &egui::Context) {
@@ -232,18 +242,25 @@ impl ConfirmTapeDialog {
             product: self.product.clone(),
         };
         let printer = self.printer.clone();
-        self.task = Some(Task::spawn(ctx, "Confirming tape", move || {
-            stripsmith_app::tape_set(Some(&printer), req)
-                .map(|out| {
-                    let mut msg = format!("Confirmed tape: {}", describe_tape(&out.tape));
-                    for w in &out.warnings {
-                        msg.push('\n');
-                        msg.push_str(&w.to_string());
+        self.task = Some(Task::spawn(
+            ctx,
+            "Confirming tape",
+            move || match stripsmith_app::tape_set(Some(&printer), req) {
+                Ok(out) => {
+                    let text = format!("Confirmed tape: {}", describe_tape(&out.tape));
+                    Confirmed {
+                        messages: std::iter::once(Message::new(Level::Ok, text))
+                            .chain(Message::warnings(&out.warnings))
+                            .collect(),
+                        tape: Ok(confirmed_spec(&out.tape)),
                     }
-                    (msg, confirmed_spec(&out.tape))
-                })
-                .map_err(|e| e.to_string())
-        }));
+                }
+                Err(f) => Confirmed {
+                    messages: Message::warnings(&f.notes).into_iter().collect(),
+                    tape: Err(f.error.to_string()),
+                },
+            },
+        ));
     }
 }
 
