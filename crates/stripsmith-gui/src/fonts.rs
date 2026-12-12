@@ -22,6 +22,7 @@ use stripsmith_render::{Embedding, FaceInfo, FontFamilyInfo, FontSource};
 
 use crate::state::lock_ws;
 use crate::theme;
+use crate::toasts::{Level, Message};
 
 /// Generic families with their display names, listed above the installed
 /// families.
@@ -65,8 +66,6 @@ pub struct FontsState {
     samples: HashMap<(String, u32), Option<Sample>>,
     /// Search text of the selector.
     pub search: String,
-    /// Result of the last embed action.
-    pub last_embed: Option<EmbedOutcome>,
     /// Pass number and samples left to render in it.
     budget: (u64, usize),
 }
@@ -533,8 +532,8 @@ fn size_text(bytes: usize) -> String {
 }
 
 /// Shows the template's fonts: families in use with their source, the
-/// embedded files, and the embed action with its last result. Returns
-/// whether the user asked to embed.
+/// embedded files, and the embed action. Returns whether the user asked
+/// to embed.
 pub(crate) fn template_section(
     ui: &mut Ui,
     fonts: &FontsState,
@@ -578,50 +577,48 @@ pub(crate) fn template_section(
         }
     }
     ui.add_space(4.0);
-    let clicked = ui
-        .button(format!("{}  Embed fonts in template", icon::PACKAGE))
+    ui.button(format!("{}  Embed fonts in template", icon::PACKAGE))
         .on_hover_text("Copies the font files of the faces in use into the template")
-        .clicked();
-    if let Some(out) = &fonts.last_embed {
-        let line = |ui: &mut Ui, text: String, color: Color32| {
-            ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
-        };
-        if out.embedded.is_empty() {
-            line(ui, "Nothing new to embed".to_owned(), p.text_weak);
-        } else {
-            line(
-                ui,
-                format!("Embedded: {}", out.embedded.join(", ")),
-                p.accent,
-            );
-        }
-        if !out.skipped_restricted.is_empty() {
-            line(
-                ui,
-                format!("Skipped, restricted: {}", out.skipped_restricted.join(", ")),
-                p.warn,
-            );
-        }
-        if !out.unresolved.is_empty() {
-            line(
-                ui,
-                format!("Not embedded: {}", out.unresolved.join(", ")),
-                p.text_weak,
-            );
-        }
-    }
-    clicked
+        .clicked()
 }
 
-/// Embeds the document's fonts, keeps the result for the template
-/// settings and lists fonts again, since embedded faces changed.
+/// Returns the toasts of an embed: the embedded files, or that nothing
+/// was new, then one warning with the faces left out.
+pub fn embed_messages(out: &EmbedOutcome) -> Vec<Message> {
+    let result = if out.embedded.is_empty() {
+        Message::new(Level::Info, "Nothing new to embed")
+    } else {
+        Message::new(Level::Ok, format!("Embedded: {}", out.embedded.join(", ")))
+    };
+    let restricted = (!out.skipped_restricted.is_empty()).then(|| {
+        Message::new(
+            Level::Warning,
+            format!("Skipped, restricted: {}", out.skipped_restricted.join(", ")),
+        )
+    });
+    // Generic families (sans-serif) never resolve to a file, so this is
+    // common and only informative.
+    let unresolved = (!out.unresolved.is_empty()).then(|| {
+        Message::new(
+            Level::Info,
+            format!("Not embedded: {}", out.unresolved.join(", ")),
+        )
+    });
+    std::iter::once(result)
+        .chain(restricted)
+        .chain(unresolved)
+        .collect()
+}
+
+/// Embeds the document's fonts, reports the result as toasts and lists
+/// fonts again, since embedded faces changed.
 pub fn embed(editor: &mut crate::state::Editor) {
     let result = editor.ws().embed_fonts(&editor.doc);
     editor.refresh();
     match result {
         Ok(out) => {
             editor.fonts.invalidate();
-            editor.fonts.last_embed = Some(out);
+            editor.toasts.extend(embed_messages(&out));
         }
         Err(e) => editor.report(e),
     }
@@ -668,5 +665,32 @@ mod tests {
         let names: Vec<&str> = w.iter().map(|(_, n)| n.as_str()).collect();
         assert_eq!(names, ["Regular", "Semibold", "Bold (missing)"]);
         assert_eq!(weight_choices(None, 400).len(), 9);
+    }
+
+    #[test]
+    fn embed_messages_by_outcome() {
+        let levels = |out: &EmbedOutcome| -> Vec<(Level, String)> {
+            embed_messages(out)
+                .into_iter()
+                .map(|m| (m.level, m.text))
+                .collect()
+        };
+        let mut out = EmbedOutcome {
+            embedded: vec!["A.ttf".into(), "B.ttf".into()],
+            skipped_restricted: Vec::new(),
+            unresolved: Vec::new(),
+        };
+        assert_eq!(levels(&out), [(Level::Ok, "Embedded: A.ttf, B.ttf".into())]);
+        out.embedded.clear();
+        out.skipped_restricted = vec!["Locked".into()];
+        out.unresolved = vec!["sans-serif".into(), "Gone".into()];
+        assert_eq!(
+            levels(&out),
+            [
+                (Level::Info, "Nothing new to embed".into()),
+                (Level::Warning, "Skipped, restricted: Locked".into()),
+                (Level::Info, "Not embedded: sans-serif, Gone".into()),
+            ]
+        );
     }
 }

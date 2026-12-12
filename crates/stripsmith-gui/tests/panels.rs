@@ -16,6 +16,7 @@ use stripsmith_app::Row;
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::data_panel::DataDialog;
 use stripsmith_gui::products::ProductsState;
+use stripsmith_gui::toasts::Level;
 use stripsmith_model::{
     Color, Command, ElementKind, Field, FontRef, MediaKind, Requirements, TapeChoices, TapeProduct,
     TapeSpec, builtin_products,
@@ -665,8 +666,10 @@ fn live_drag_renders_embedded_fonts_without_changing_document() {
         properties: serde_json::from_value(json!({"font": {"family": "DejaVu Sans"}})).unwrap(),
     }]));
     stripsmith_gui::fonts::embed(editor);
-    let outcome = h.state().editor.fonts.last_embed.clone().unwrap();
-    assert_eq!(outcome.embedded, ["DejaVuSans-Bold.ttf"]);
+    assert_eq!(
+        h.state().editor.toasts.texts(Level::Ok),
+        ["Embedded: DejaVuSans-Bold.ttf"]
+    );
     h.run();
     // The live gate compares the measured preview render time with
     // LIVE_LIMIT_MS; debug builds under parallel test load land on either

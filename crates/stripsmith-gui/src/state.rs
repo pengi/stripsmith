@@ -384,7 +384,6 @@ impl Editor {
         self.tool = Tool::Select;
         self.live.discard();
         self.fonts.invalidate();
-        self.fonts.last_embed = None;
     }
 
     /// Publishes the selection to the workspace when it changed since the
