@@ -690,18 +690,8 @@ pub fn show(
                 ui.label(RichText::new("Waiting for printer status; printing checks the tape").color(p.text_weak));
             }
             Some(c) => {
-                ui.horizontal_top(|ui| {
-                    let legend_width = 150.0;
-                    let left = (ui.available_width() - legend_width - 12.0).max(200.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(left);
-                        tape_check_text(ui, &p, c);
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(legend_width);
-                        tape_legend::show(ui, &c.checks);
-                    });
-                });
+                tape_check_text(ui, &p, c);
+                tape_legend::show(ui, &c.checks);
                 for w in &model_warnings {
                     ui.add(egui::Label::new(RichText::new(w.to_string()).small().color(p.warn)).wrap());
                 }

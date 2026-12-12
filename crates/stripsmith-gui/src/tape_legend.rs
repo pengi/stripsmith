@@ -1,15 +1,17 @@
-//! Tape check legend: one row each for print width, tape type, colour and
-//! printer resolution, with an icon, a short text and the details in the
-//! hover text. Shared by the print dialog, the printer popup and the
-//! inspector's warnings.
+//! Tape check legend: a row of icons, one each for print width, tape type,
+//! colour and printer resolution. An icon's glyph names the check, its
+//! colour and corner badge give the state, its accessible label is the
+//! short text and its hover text adds the details. Shared by the print
+//! dialog and the printer popup; the inspector's warnings use the same
+//! looks and texts.
 
-use eframe::egui::{self, Color32, RichText, Ui};
+use eframe::egui::{self, Color32, Ui};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{CheckState, TapeCheckRow, TapeChecks};
 
 use crate::theme::{self, Palette};
 
-/// Which check a legend row shows.
+/// Which check a legend icon shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     Width,
@@ -114,17 +116,63 @@ pub fn has_warning(c: &TapeChecks) -> bool {
     })
 }
 
-/// Shows the legend rows; each row's hover text holds its details.
+/// Returns the glyph that names a check.
+fn glyph(check: Check) -> &'static str {
+    match check {
+        Check::Width => icon::ARROWS_OUT_LINE_VERTICAL,
+        Check::Type => icon::TAG,
+        Check::Colour => icon::PALETTE,
+        Check::Resolution => icon::DOTS_NINE,
+    }
+}
+
+/// Returns the corner badge of a state, `None` for ok. The badge keeps a
+/// state readable without colour.
+fn badge(check: Check, state: CheckState) -> Option<&'static str> {
+    match state {
+        CheckState::Ok => None,
+        _ if blocks(check, state) => Some(icon::X),
+        CheckState::Wrong | CheckState::Unconfirmed => Some(icon::WARNING),
+        CheckState::NotChecked => Some(icon::MINUS),
+        CheckState::Unknown => Some(icon::QUESTION),
+    }
+}
+
+/// Shows the legend as a row of icons. Each icon is labelled with its
+/// short text; its hover text adds the details.
 pub fn show(ui: &mut Ui, c: &TapeChecks) {
     let p = theme::current(ui);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.0;
+    let size = egui::vec2(24.0, 22.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         for (check, row) in rows(c) {
-            let (glyph, color) = look(&p, check, row.state);
-            ui.add(egui::Label::new(
-                RichText::new(format!("{glyph}  {}", row_text(check, row.state))).color(color),
-            ))
-            .on_hover_text(&row.detail);
+            let (_, color) = look(&p, check, row.state);
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let text = row_text(check, row.state);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &text));
+            let detail = row.detail.clone();
+            ui.ctx()
+                .accesskit_node_builder(response.id, |n| n.set_description(detail));
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                painter.text(
+                    rect.center() + egui::vec2(-2.0, 0.0),
+                    egui::Align2::CENTER_CENTER,
+                    glyph(check),
+                    egui::FontId::proportional(17.0),
+                    color,
+                );
+                if let Some(b) = badge(check, row.state) {
+                    painter.text(
+                        rect.right_bottom() + egui::vec2(0.0, -1.0),
+                        egui::Align2::RIGHT_BOTTOM,
+                        b,
+                        egui::FontId::proportional(11.0),
+                        color,
+                    );
+                }
+            }
+            response.on_hover_text(row_line(check, row));
         }
     });
 }

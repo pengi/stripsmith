@@ -65,19 +65,31 @@ fn dump_path(dir: &Path) -> PathBuf {
 /// template of one text field and `rows` data rows, after the first
 /// status arrived.
 fn setup(dir: &Path, rows: usize) -> Harness<'static, StripsmithApp> {
+    setup_themed(dir, rows, ThemePreference::Light)
+}
+
+fn setup_themed(
+    dir: &Path,
+    rows: usize,
+    theme: ThemePreference,
+) -> Harness<'static, StripsmithApp> {
     let uri = PrinterUri::File {
         path: dump_path(dir),
     }
     .to_string();
     let detect = stripsmith_app::DeviceChoice::Detect { fallback: None };
     stripsmith_app::add_printer(PRINTER, &uri, &detect, true).unwrap();
-    app_with_rows(rows)
+    app_with_rows_themed(rows, theme)
 }
 
 /// Returns the app with the template and rows of [`setup`] for the
 /// printer already configured.
 fn app_with_rows(rows: usize) -> Harness<'static, StripsmithApp> {
-    let mut h = harness_printers(None, ThemePreference::Light);
+    app_with_rows_themed(rows, ThemePreference::Light)
+}
+
+fn app_with_rows_themed(rows: usize, theme: ThemePreference) -> Harness<'static, StripsmithApp> {
+    let mut h = harness_printers(None, theme);
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(vec![
         Command::AddField {
@@ -249,7 +261,7 @@ fn print_and_cut_sends_one_job() {
     h.get_by_label_contains("Half cut keeps the labels on one backing");
     h.get_by_label_contains("Default: disabled.");
     h.get_by_label_contains("Ready: 12 mm laminated");
-    for row in ["Width ok", "Type ok", "Colour ok"] {
+    for row in ["Width ok", "Type ok", "Colour ok", "Resolution ok"] {
         h.get_by_label_contains(row);
     }
     assert!(h.query_by_label("Print on loaded tape anyway").is_none());
@@ -757,6 +769,35 @@ fn snapshot_tape_warnings_light() {
     h.get_by_label("Tape warning").hover();
     h.run();
     snapshot(&mut h, "tape_warnings_light");
+}
+
+/// Snapshots the print dialog's tape check row: width and type ok, colour
+/// differs, resolution not matching the template.
+fn snapshot_tape_check_icons(name: &str, theme: ThemePreference) {
+    let Some(dir) = in_child(name, "state=idle,model=6F,tape=12:laminated:yellow:black") else {
+        return;
+    };
+    let mut h = setup_themed(&dir, 1, theme);
+    assert!(
+        h.state_mut()
+            .editor
+            .apply(vec![Command::SetDpi { dpi: 180 }])
+    );
+    open_print_dialog(&mut h);
+    for label in ["Width ok", "Type ok", "Wrong colour", "Other resolution"] {
+        h.get_by_label(label);
+    }
+    snapshot(&mut h, name);
+}
+
+#[test]
+fn snapshot_tape_check_icons_light() {
+    snapshot_tape_check_icons("snapshot_tape_check_icons_light", ThemePreference::Light);
+}
+
+#[test]
+fn snapshot_tape_check_icons_dark() {
+    snapshot_tape_check_icons("snapshot_tape_check_icons_dark", ThemePreference::Dark);
 }
 
 #[test]
