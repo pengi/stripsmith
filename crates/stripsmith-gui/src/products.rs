@@ -17,7 +17,7 @@ use stripsmith_model::{
     TypeChoice, widths_match, with_colours,
 };
 
-use crate::from_printer::{self, PrinterView, TapeLine};
+use crate::from_printer::{self, PrinterView};
 use crate::theme;
 
 /// Height of a list row, points.
@@ -926,9 +926,8 @@ pub(crate) struct SelectorOptions<'a> {
     pub salt: &'a str,
     /// Width the tape must keep.
     pub locked_width: Option<f64>,
-    /// Shows the "Tape from printer" button beside the product row and its
-    /// result line under it.
-    pub from_printer: Option<(&'a PrinterView, Option<&'a TapeLine>)>,
+    /// Shows the "Tape from printer" button beside the product row.
+    pub from_printer: Option<&'a PrinterView>,
     pub outlines: Outlines,
 }
 
@@ -1034,7 +1033,7 @@ pub(crate) fn tape_selector(
     let mut printer_clicked = false;
     let card = match from_printer {
         None => product_card(ui, ui.available_width(), &look, &hover),
-        Some((view, _)) => {
+        Some(view) => {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 let width = (ui.available_width() - CARD_HEIGHT - GAP).max(40.0);
@@ -1045,9 +1044,6 @@ pub(crate) fn tape_selector(
             .inner
         }
     };
-    if let Some((_, Some(line))) = from_printer {
-        from_printer::line(ui, line);
-    }
     let popup_id = Popup::default_response_id(&card);
     let opened = card.clicked() && !Popup::is_id_open(ui.ctx(), popup_id);
     let mut product = None;

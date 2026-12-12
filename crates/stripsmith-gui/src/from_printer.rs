@@ -1,18 +1,20 @@
 //! "Tape from printer" in the Target tape section: the printer state the
-//! inspector shows, the button beside the product row, the result line
-//! under it, the evaluation of the status that answers a click, and the
-//! warnings of the template against the loaded tape.
+//! inspector shows, the button beside the product row, the evaluation of
+//! the status that answers a click, and the warnings of the template
+//! against the loaded tape.
 //!
 //! The inspector sees no printers; the app writes a [`PrinterView`] into
 //! the inspector state each frame and acts on the request the button
-//! records (see `StripsmithApp`).
+//! records (see `StripsmithApp`). A tape that matches already shows as an
+//! info toast, a failure as an error toast; a change shows in the
+//! template itself, without a message.
 
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Ui, WidgetInfo, vec2};
+use eframe::egui::{self, Color32, CornerRadius, Sense, Ui, WidgetInfo, vec2};
 use egui_phosphor::regular as icon;
-use stripsmith_app::{AppError, PrinterTape, TapeCheckRow, TapeChecks, printer_tape};
-use stripsmith_model::{DeviceProfile, TapeSpec, Template};
+use stripsmith_app::{PrinterTape, TapeCheckRow, TapeChecks, printer_tape};
+use stripsmith_model::{DeviceProfile, TapeSpec};
 
 use crate::printer_panel::{self, PrinterPanel};
 use crate::products::Outlines;
@@ -155,44 +157,6 @@ impl PrinterView {
     }
 }
 
-/// Colour of a result line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineLevel {
-    Ok,
-    Warn,
-    Error,
-}
-
-/// Result line under the product row. It belongs to the template's tape
-/// and resolution at the time it was set; a change of either clears it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TapeLine {
-    pub level: LineLevel,
-    pub text: String,
-    /// Full message behind a shortened `text`.
-    pub hover: Option<String>,
-    tape: TapeSpec,
-    dpi: u32,
-}
-
-impl TapeLine {
-    /// Returns a line for template `t` as it is now.
-    pub fn new(level: LineLevel, text: String, hover: Option<String>, t: &Template) -> Self {
-        Self {
-            level,
-            text,
-            hover,
-            tape: t.tape.clone(),
-            dpi: t.dpi,
-        }
-    }
-
-    /// Returns whether the line still describes `t`.
-    pub fn is_current(&self, t: &Template) -> bool {
-        self.tape == t.tape && self.dpi == t.dpi
-    }
-}
-
 /// Shows the button in a square of `size` points; returns whether it was
 /// clicked while usable.
 pub(crate) fn button(ui: &mut Ui, view: &PrinterView, size: f32) -> bool {
@@ -250,27 +214,6 @@ pub(crate) fn button(ui: &mut Ui, view: &PrinterView, size: f32) -> bool {
     clicked && enabled
 }
 
-/// Shows a result line in small text.
-pub(crate) fn line(ui: &mut Ui, line: &TapeLine) {
-    let p = theme::current(ui);
-    let (glyph, color) = match line.level {
-        LineLevel::Ok => (icon::CHECK, p.ok),
-        LineLevel::Warn => (icon::WARNING, p.warn),
-        LineLevel::Error => (icon::WARNING_CIRCLE, p.error_text),
-    };
-    let label = ui.add(
-        egui::Label::new(
-            RichText::new(format!("{glyph} {}", line.text))
-                .small()
-                .color(color),
-        )
-        .wrap(),
-    );
-    if let Some(h) = &line.hover {
-        label.on_hover_text(h);
-    }
-}
-
 /// What a status answer means for a "Tape from printer" request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
@@ -282,8 +225,9 @@ pub enum Answer {
     /// The printer reports a width (or nothing) but no colours: the user
     /// confirms the tape first.
     Confirm(Option<f64>),
-    /// Nothing changes; `text` is the line, `hover` the full message.
-    Failed { text: String, hover: Option<String> },
+    /// Nothing changes; `text` is the error message, `issue` a support
+    /// request URL for an unsupported model.
+    Failed { text: String, issue: Option<String> },
 }
 
 /// Returns whether `update` answers a request for `printer` made at
@@ -300,7 +244,7 @@ pub fn answer(update: &StatusUpdate) -> Answer {
         Err(e) => {
             return Answer::Failed {
                 text: e.clone(),
-                hover: None,
+                issue: None,
             };
         }
     };
@@ -311,23 +255,10 @@ pub fn answer(update: &StatusUpdate) -> Answer {
         },
         Ok((_, PrinterTape::WidthOnly(w))) => Answer::Confirm(Some(w)),
         Ok((_, PrinterTape::Unknown)) => Answer::Confirm(None),
-        Err(e) => {
-            let full = e.to_string();
-            match &e {
-                // The probe failure repeats the headline at length.
-                AppError::PrinterUnavailable {
-                    headline,
-                    detail: Some(_),
-                } if headline.starts_with("Cannot reach") => Answer::Failed {
-                    text: format!("[printer error]: {headline}"),
-                    hover: Some(full),
-                },
-                _ => Answer::Failed {
-                    text: full,
-                    hover: None,
-                },
-            }
-        }
+        Err(e) => Answer::Failed {
+            text: e.to_string(),
+            issue: e.issue_url(),
+        },
     }
 }
 
@@ -461,7 +392,7 @@ mod tests {
             answer(&update(Some(probe), now)),
             Answer::Failed {
                 text: "[printer error]: Stopped printer `p`: cover open".into(),
-                hover: None
+                issue: None
             }
         );
     }

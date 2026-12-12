@@ -26,6 +26,7 @@ use stripsmith_gui::print_dialog::{ChainPrinting, JobResult, run_job};
 use stripsmith_gui::printer_panel::{TapeMatch, evaluate};
 use stripsmith_gui::products::Outlines;
 use stripsmith_gui::theme::palette;
+use stripsmith_gui::toasts::Level;
 use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, Frame, TapeSpec, TextProps};
 use stripsmith_printer::PrinterUri;
 
@@ -124,6 +125,16 @@ fn count_jobs(dump: &[u8]) -> usize {
     let mut marker = vec![0u8; 100];
     marker.extend([0x1b, b'@']);
     dump.windows(marker.len()).filter(|w| *w == marker).count()
+}
+
+/// Returns the level and text of each toast, the oldest first.
+fn toasts(h: &Harness<'_, StripsmithApp>) -> Vec<(Level, String)> {
+    h.state()
+        .editor
+        .toasts
+        .iter()
+        .map(|t| (t.level, t.text.clone()))
+        .collect()
 }
 
 fn summary(h: &Harness<'_, StripsmithApp>) -> stripsmith_gui::printer_panel::Summary {
@@ -611,9 +622,7 @@ fn from_printer_hover(h: &Harness<'_, StripsmithApp>) -> String {
 fn tape_from_printer(h: &mut Harness<'_, StripsmithApp>) {
     from_printer_button(h).click();
     h.step();
-    wait_for(h, "printer answer", |a| {
-        a.printers.tape_request.is_none() && a.editor.inspector.tape_line.is_some()
-    });
+    wait_for(h, "printer answer", |a| a.printers.tape_request.is_none());
 }
 
 /// Returns the template's tape and resolution.
@@ -851,17 +860,34 @@ fn tape_from_printer_sets_tape_and_dpi_in_one_step() {
         (TapeSpec::laminated(24.0, Color::Yellow, Color::Black), 360)
     );
     assert_eq!(undo_len(&h), undo + 1);
-    h.get_by_label_contains("Set to TZe-651, 360 dpi (from dump)");
+    // The change shows in the template; no message repeats it.
+    assert!(h.state().editor.toasts.is_empty(), "{:?}", toasts(&h));
+    assert!(h.query_by_label_contains("Set to").is_none());
+}
 
+#[test]
+fn tape_from_printer_already_matching_shows_info_toast() {
+    let Some(dir) = in_child(
+        "tape_from_printer_already_matching_shows_info_toast",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    let (before, undo) = (tape_and_dpi(&h), undo_len(&h));
     tape_from_printer(&mut h);
-    assert_eq!(undo_len(&h), undo + 1);
-    h.get_by_label_contains("Already matches the tape in dump");
-
-    // One undo step restores tape and resolution; the line goes with them.
-    h.state_mut().editor.undo();
-    h.run();
-    assert_eq!(tape_and_dpi(&h), before);
-    assert!(h.query_by_label_contains("Already matches").is_none());
+    h.run_steps(2);
+    assert_eq!((tape_and_dpi(&h), undo_len(&h)), (before, undo));
+    assert_eq!(
+        toasts(&h),
+        [(Level::Info, "Already matches the tape in dump".to_owned())]
+    );
+    // The toast alone carries the text: no line under the product row.
+    assert_eq!(
+        h.get_all_by_label_contains("Already matches the tape in dump")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -875,6 +901,13 @@ fn tape_from_printer_shows_error_and_changes_nothing() {
     let mut h = setup(&dir, 1);
     let (before, undo) = (tape_and_dpi(&h), undo_len(&h));
     tape_from_printer(&mut h);
+    h.run_steps(2);
+    let errors = h.state().editor.toasts.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("[printer error]: Cannot reach `dump`: "),
+        "{errors:?}"
+    );
     h.get_by_label_contains("[printer error]: Cannot reach `dump`");
     assert_eq!(tape_and_dpi(&h), before);
     assert_eq!(undo_len(&h), undo);
@@ -894,7 +927,9 @@ fn tape_from_printer_confirms_width_only_tape() {
     let d = h.state().printers.confirm.as_ref().expect("confirm dialog");
     assert!(d.adapt_template);
     assert_eq!(d.detected_width, Some(9.0));
-    h.get_by_label_contains("dump reports 9 mm, colours unknown: confirm the tape");
+    // The dialog says what to do; no toast or line repeats it.
+    assert!(h.state().editor.toasts.is_empty(), "{:?}", toasts(&h));
+    assert!(h.query_by_label_contains("confirm the tape").is_none());
     // The dialog is the source of the tape: no button of its own.
     assert_eq!(
         h.get_all_by_role_and_label(Role::Button, "Tape from printer")
@@ -911,7 +946,7 @@ fn tape_from_printer_confirms_width_only_tape() {
         (TapeSpec::laminated(9.0, Color::White, Color::Black), 180)
     );
     assert_eq!(undo_len(&h), undo + 1);
-    h.get_by_label_contains("Set to TZe-221, 180 dpi (from dump)");
+    assert!(h.query_by_label_contains("Set to").is_none());
     let confirmed = PrinterStore::unlocked(PRINTER)
         .load()
         .unwrap()

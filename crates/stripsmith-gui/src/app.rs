@@ -8,12 +8,11 @@ use std::time::Instant;
 use eframe::egui::{
     self, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, ThemePreference, ViewportCommand,
 };
-use stripsmith_app::{Workspace, WorkspaceOptions, describe_spec};
+use stripsmith_app::{Workspace, WorkspaceOptions};
 use stripsmith_model::{DeviceProfile, TapeSpec, adapt_to_printer};
-use stripsmith_printer::error::Mm;
 
 use crate::files::{self, Action, FileState, UNTITLED};
-use crate::from_printer::{self, Answer, LineLevel, PrinterView, TapeLine};
+use crate::from_printer::{self, Answer, PrinterView};
 use crate::mcp_host::McpHost;
 use crate::prefs::{self, McpPrefs, Prefs};
 use crate::print_dialog::PrintDialog;
@@ -21,6 +20,7 @@ use crate::printer_dialogs::ConfirmTapeDialog;
 use crate::printer_panel::{PanelAction, PrinterPanel};
 use crate::settings::SettingsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View};
+use crate::toasts::{Level, Link};
 use crate::{
     canvas, data_panel, fields, inspector, print_dialog, printer_dialogs, products, settings,
     theme, toolbar,
@@ -141,9 +141,10 @@ impl StripsmithApp {
     }
 
     /// Makes the selected printer's loaded `tape` the target tape and the
-    /// resolution of its `profile` the template's, as one undo step, and
-    /// reports the result under the product row. Without a profile only
-    /// the tape changes.
+    /// resolution of its `profile` the template's, as one undo step. A
+    /// template that matches already gets an info toast; a change shows in
+    /// the inspector and the status pill, without a message. Without a
+    /// profile only the tape changes.
     fn use_printer_tape(&mut self, tape: &TapeSpec, profile: Option<&DeviceProfile>) {
         let name = self.printers.selected.clone().unwrap_or_default();
         let scale = self.editor.inspector.scale_on_width_change;
@@ -153,27 +154,16 @@ impl StripsmithApp {
             self.editor.apply(vec![cmd]);
             return;
         };
-        let text = match adapt_to_printer(t, tape, profile, scale) {
-            None => format!("Already matches the tape in {name}"),
+        match adapt_to_printer(t, tape, profile, scale) {
+            None => self
+                .editor
+                .toasts
+                .push(Level::Info, format!("Already matches the tape in {name}")),
+            // A failure shows as an error toast.
             Some(cmd) => {
-                // A failure shows as an error toast.
-                if !self.editor.apply(vec![cmd]) {
-                    return;
-                }
-                let what = self
-                    .editor
-                    .products
-                    .first_match(tape)
-                    .unwrap_or_else(|| describe_spec(tape));
-                format!("Set to {what}, {} dpi (from {name})", profile.dpi())
+                self.editor.apply(vec![cmd]);
             }
-        };
-        self.editor.inspector.tape_line = Some(TapeLine::new(
-            LineLevel::Ok,
-            text,
-            None,
-            self.editor.template(),
-        ));
+        }
     }
 
     /// Starts or cancels the "Tape from printer" request the inspector
@@ -184,7 +174,6 @@ impl StripsmithApp {
             && self.printers.tape_request.take().is_none()
         {
             self.printers.tape_request = Some(Instant::now());
-            self.editor.inspector.tape_line = None;
             self.printers.refresh();
         }
         let (Some(since), Some(name), Some(update)) = (
@@ -198,26 +187,19 @@ impl StripsmithApp {
             return;
         }
         self.printers.tape_request = None;
-        let line = |level, text, hover, t| Some(TapeLine::new(level, text, hover, t));
         match from_printer::answer(&update) {
             Answer::Apply { tape, profile } => self.use_printer_tape(&tape, Some(&profile)),
+            // The dialog says what is missing; no toast repeats it.
             Answer::Confirm(width) => {
                 let t = self.editor.template();
-                let mut dialog = ConfirmTapeDialog::new(name.clone(), width, &t.tape);
+                let mut dialog = ConfirmTapeDialog::new(name, width, &t.tape);
                 dialog.adapt_template = true;
                 self.printers.confirm = Some(dialog);
-                let text = match width {
-                    Some(w) => format!(
-                        "{name} reports {} mm, colours unknown: confirm the tape",
-                        Mm(w)
-                    ),
-                    None => format!("{name} reports no tape: confirm the tape"),
-                };
-                self.editor.inspector.tape_line = line(LineLevel::Warn, text, None, t);
             }
-            Answer::Failed { text, hover } => {
-                let t = self.editor.template();
-                self.editor.inspector.tape_line = line(LineLevel::Error, text, hover, t);
+            Answer::Failed { text, issue } => {
+                self.editor
+                    .toasts
+                    .push_with_link(Level::Error, text, issue.map(Link::issue));
             }
         }
     }

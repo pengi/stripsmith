@@ -22,7 +22,7 @@ use crate::actions::{self, EditAction};
 use crate::canvas::PreviewCache;
 use crate::fields::{self, RenamePrompt};
 use crate::fonts::{self, FontsState};
-use crate::from_printer::{PrinterView, TapeLine};
+use crate::from_printer::PrinterView;
 use crate::issues;
 use crate::products::{self, ProductsState};
 use crate::properties;
@@ -64,9 +64,6 @@ pub struct InspectorState {
     pub printer: PrinterView,
     /// The user clicked "Tape from printer"; the app takes the request.
     pub tape_from_printer: bool,
-    /// Result of the last "Tape from printer" request, until the tape or
-    /// resolution changes.
-    pub tape_line: Option<TapeLine>,
 }
 
 impl Default for InspectorState {
@@ -77,7 +74,6 @@ impl Default for InspectorState {
             scale_on_width_change: true,
             printer: PrinterView::default(),
             tape_from_printer: false,
-            tape_line: None,
         }
     }
 }
@@ -568,19 +564,11 @@ fn template_section(
     // The editor's profile is the reference pin table of the template's
     // resolution, which every printer of that resolution shares.
     let target = format!("{} dpi printers", t.dpi);
-    if form
-        .state
-        .tape_line
-        .as_ref()
-        .is_some_and(|l| !l.is_current(t))
-    {
-        form.state.tape_line = None;
-    }
     let opts = products::SelectorOptions {
         target: &target,
         salt: "inspector",
         locked_width: None,
-        from_printer: Some((&form.state.printer, form.state.tape_line.as_ref())),
+        from_printer: Some(&form.state.printer),
         outlines: warnings.outlines,
     };
     let selection = products::tape_selector(ui, form.products, &t.tape, profile, &opts);
