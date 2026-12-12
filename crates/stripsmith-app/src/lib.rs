@@ -37,7 +37,7 @@ pub use config::{
 };
 pub use data::{Row, parse_sets, read_rows, rows_to_csv, select_rows, write_csv};
 pub use discover::{DiscoveredPrinter, discover};
-pub use error::{AppError, Result};
+pub use error::{AppError, Failure, Result};
 pub use issue::{Issue, Note, Warning, has_errors, row_tag};
 pub use load::{
     Loaded, load_template, missing_assets, new_template, profile_for, read_font_dirs, renderer,

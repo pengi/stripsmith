@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use stripsmith_app::{
-    AppError, Config, DetectedModel, DetectedTape, DeviceChoice, FinishAction, ModelSource,
-    PrintInput, PrintOptions, TapeSetRequest, Warning, describe_spec, describe_tape, load_template,
-    parse_sets, read_rows, renderer, select_rows, state_name,
+    AppError, Config, DetectedModel, DetectedTape, DeviceChoice, Failure, FinishAction,
+    ModelSource, PrintInput, PrintOptions, TapeSetRequest, Warning, describe_spec, describe_tape,
+    load_template, parse_sets, read_rows, renderer, select_rows, state_name,
 };
 use stripsmith_model::{Color, MediaKind, ProfileWarning, Severity, device_profile};
 use stripsmith_printer::ProbeSource;
@@ -27,6 +27,15 @@ fn print_warnings(warnings: &[Warning]) {
     for w in warnings {
         eprintln!("{w}");
     }
+}
+
+/// Prints the notes collected before a failure, so they reach stderr ahead
+/// of the error, and returns the error.
+fn report_failure(f: Failure) -> AppError {
+    for note in &f.notes {
+        eprintln!("{note}");
+    }
+    f.error
 }
 
 // ---- printers ----------------------------------------------------------
@@ -247,7 +256,7 @@ pub fn tape(ctx: &Ctx, cmd: TapeCmd) -> Result<(), AppError> {
                 template_tape,
                 product,
             };
-            let out = stripsmith_app::tape_set(ctx.printer, req)?;
+            let out = stripsmith_app::tape_set(ctx.printer, req).map_err(report_failure)?;
             print_warnings(&out.warnings);
             println!("confirmed tape: {}", describe_tape(&out.tape));
             Ok(())
@@ -276,7 +285,7 @@ pub fn tapes(cmd: TapesCmd) -> Result<(), AppError> {
 // ---- start / finish ----------------------------------------------------
 
 pub fn start(ctx: &Ctx) -> Result<(), AppError> {
-    let out = stripsmith_app::start(ctx.printer)?;
+    let out = stripsmith_app::start(ctx.printer).map_err(report_failure)?;
     if let Some(s) = &out.already_active {
         println!(
             "session already active since {}, {} labels in {} jobs",
@@ -302,7 +311,7 @@ pub fn start(ctx: &Ctx) -> Result<(), AppError> {
 }
 
 pub fn finish(ctx: &Ctx, defer: bool) -> Result<(), AppError> {
-    let out = stripsmith_app::finish(ctx.printer, defer)?;
+    let out = stripsmith_app::finish(ctx.printer, defer).map_err(report_failure)?;
     print_warnings(&out.warnings);
     match out.action {
         FinishAction::FedAndCut => println!("cut last label; blank lead-in stays in printer"),
@@ -347,7 +356,8 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool, finish: bool) -> Result<bo
             missing_assets: loaded.missing_assets,
             rows,
         })
-    })?;
+    })
+    .map_err(report_failure)?;
     for note in &out.notes {
         eprintln!("{note}");
     }

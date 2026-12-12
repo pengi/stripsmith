@@ -25,7 +25,7 @@ use stripsmith_render::{
 
 use crate::check::{ValidateOutcome, check_template_rows};
 use crate::data::Row;
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Failure, Result};
 use crate::issue::Issue;
 use crate::load::{missing_assets, new_template, read_font_dirs, template_profile};
 use crate::printing::{self, PrintInput, PrintOptions, PrintOutcome};
@@ -986,7 +986,7 @@ impl Workspace {
         printer: Option<&str>,
         rows: &[Row],
         opts: &PrintOptions,
-    ) -> Result<PrintOutcome> {
+    ) -> std::result::Result<PrintOutcome, Failure> {
         let idx = self.index(id)?;
         let doc = &self.docs[idx].1;
         let extra = &self.extra_fonts;
@@ -1025,7 +1025,11 @@ pub struct PrintSnapshot {
 impl PrintSnapshot {
     /// Prints the snapshot like [`Workspace::print`], with a renderer of
     /// its own (loading installed fonts takes a moment).
-    pub fn print(self, printer: Option<&str>, opts: &PrintOptions) -> Result<PrintOutcome> {
+    pub fn print(
+        self,
+        printer: Option<&str>,
+        opts: &PrintOptions,
+    ) -> std::result::Result<PrintOutcome, Failure> {
         let mut renderer = Renderer::new(RendererOptions {
             system_fonts: self.system_fonts,
         });

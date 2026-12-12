@@ -1,5 +1,6 @@
 //! Error type of the application layer; messages follow `[error code]: Headline`.
 
+use crate::issue::{Note, Warning};
 use stripsmith_bundle::BundleError;
 use stripsmith_model::ModelError;
 use stripsmith_render::RenderError;
@@ -67,6 +68,58 @@ pub enum AppError {
 
 /// Result type of the application layer.
 pub type Result<T, E = AppError> = std::result::Result<T, E>;
+
+/// Failure of an operation that collects notes while it runs: the error
+/// together with the warnings and issues gathered before it. Dereferences
+/// to the error and converts into it.
+#[derive(Debug)]
+pub struct Failure {
+    pub error: AppError,
+    /// Notes in the order they arose.
+    pub notes: Vec<Note>,
+}
+
+impl Failure {
+    pub(crate) fn new(error: AppError, notes: Vec<Note>) -> Self {
+        Self { error, notes }
+    }
+
+    pub(crate) fn from_warnings(error: AppError, warnings: Vec<Warning>) -> Self {
+        Self::new(error, warnings.into_iter().map(Note::Warning).collect())
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+impl std::ops::Deref for Failure {
+    type Target = AppError;
+
+    fn deref(&self) -> &AppError {
+        &self.error
+    }
+}
+
+impl From<Failure> for AppError {
+    fn from(f: Failure) -> Self {
+        f.error
+    }
+}
+
+impl From<AppError> for Failure {
+    fn from(error: AppError) -> Self {
+        Self::new(error, Vec::new())
+    }
+}
 
 impl AppError {
     /// Returns whether the error is a refusal because of the loaded tape,

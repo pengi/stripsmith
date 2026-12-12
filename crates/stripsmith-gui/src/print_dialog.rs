@@ -265,14 +265,20 @@ pub fn run_job(
     match chain {
         ChainPrinting::Enabled => match stripsmith_app::start(Some(printer)) {
             Ok(out) => start_notes(&out, &mut notes),
-            Err(e) => return fail(notes, e),
+            Err(e) => {
+                notes.extend(e.notes.iter().map(ToString::to_string));
+                return fail(notes, e.error);
+            }
         },
         ChainPrinting::Disabled if session_open => opts.finish = true,
         ChainPrinting::Disabled => opts.auto = true,
     }
     let out = match snapshot.print(Some(printer), &opts) {
         Ok(out) => out,
-        Err(e) => return fail(notes, e),
+        Err(e) => {
+            notes.extend(e.notes.iter().map(ToString::to_string));
+            return fail(notes, e.error);
+        }
     };
     notes.extend(out.notes.iter().map(ToString::to_string));
     if out.job.is_none() {

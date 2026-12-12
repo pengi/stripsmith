@@ -31,6 +31,13 @@ impl From<AppError> for ToolError {
     }
 }
 
+/// Drops the notes of the failure: tool errors carry the error text only.
+impl From<stripsmith_app::Failure> for ToolError {
+    fn from(f: stripsmith_app::Failure) -> Self {
+        Self::App(f.error)
+    }
+}
+
 pub type Res<T> = Result<T, ToolError>;
 
 /// Returns the `is_error` result carrying `error`'s text; an unsupported

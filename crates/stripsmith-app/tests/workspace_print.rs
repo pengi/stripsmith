@@ -8,7 +8,9 @@ use std::path::Path;
 use std::process::Command as Process;
 
 use serde_json::json;
-use stripsmith_app::{FinishAction, PrintOptions, Workspace, WorkspaceOptions, finish, start};
+use stripsmith_app::{
+    FinishAction, Note, PrintOptions, Workspace, WorkspaceOptions, finish, start,
+};
 use stripsmith_model::{Command, ElementKind, Frame, RectProps, pt_p750w};
 use stripsmith_printer::brother::job::encode_finish;
 use stripsmith_printer::{JobOptions, PrinterUri};
@@ -371,4 +373,35 @@ fn finish_option_prints_and_ends_session_without_finish_page() {
     assert!(!state.chain_open && state.chain_tape_width_mm.is_none());
     let err = finish(printer, false).unwrap_err().to_string();
     assert!(err.starts_with("[session error]: Missing session"), "{err}");
+}
+
+#[test]
+fn notes_before_a_failure_are_kept() {
+    // The model warning arises before unconfirmed colours refuse the job.
+    let Some(dump) = tape_child("notes_before_a_failure_are_kept", "model=76,width=12") else {
+        return;
+    };
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
+    let printer = Some(uri.as_str());
+    let mut ws = Workspace::new(WorkspaceOptions {
+        system_fonts: false,
+        font_dirs: Vec::new(),
+    })
+    .unwrap();
+    let id = rect_document(&mut ws, 12.0);
+    let auto = PrintOptions {
+        auto: true,
+        ..PrintOptions::default()
+    };
+    let failure = ws.print(&id, printer, &[], &auto).unwrap_err();
+    assert!(failure.is_overridable(), "{failure}");
+    assert!(
+        failure.notes.iter().any(|n| matches!(
+            n,
+            Note::Warning(w) if w.code == "printer" && w.message.starts_with("Detected Brother PT-P710BT")
+        )),
+        "{:?}",
+        failure.notes
+    );
+    assert!(!dump.exists(), "nothing sent");
 }

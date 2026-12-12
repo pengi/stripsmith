@@ -966,3 +966,22 @@ fn other_resolution_warns_and_prints() {
         stderr(&o)
     );
 }
+
+#[test]
+fn warnings_before_a_failure_reach_stderr() {
+    let e = Env::new();
+    e.add_printer();
+    let tpl = sample();
+    // The model warning arises before the unconfirmed colours refuse the job.
+    let probe = Some("model=76,width=12");
+    assert_eq!(code(&e.run_with(probe, &["start"])), 0);
+    let o = e.run_with(probe, &["print", s(&tpl)]);
+    assert_eq!(code(&o), 1);
+    assert_eq!(
+        stderr(&o).trim(),
+        "[printer warning]: Detected Brother PT-P710BT, configured Brother PT-P750W: printing uses detected model\n\
+         [tape mismatch]: Unconfirmed tape colours for 12 mm tape: \
+         run `stripsmith tape set` or allow mismatch"
+    );
+    assert!(e.dump_bytes().is_empty());
+}

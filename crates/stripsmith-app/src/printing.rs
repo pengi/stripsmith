@@ -19,7 +19,7 @@ use stripsmith_printer::{
 use stripsmith_render::{RenderedLabel, Renderer, Resources};
 
 use crate::data::Row;
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Failure, Result};
 use crate::issue::{Issue, Note, Warning, row_tag};
 use crate::model::{
     DetectedModel, UnsupportedModel, detect_model, effective_profile, mismatch_warning,
@@ -405,15 +405,29 @@ pub fn find_product(code: &str) -> Result<TapeProduct> {
 
 /// Stores the loaded tape for the printer. Refuses a width that differs
 /// from the detected one.
-pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOutcome> {
+pub fn tape_set(
+    printer: Option<&str>,
+    req: TapeSetRequest,
+) -> std::result::Result<TapeSetOutcome, Failure> {
+    let mut warnings = Vec::new();
+    match tape_set_into(printer, req, &mut warnings) {
+        Ok(tape) => Ok(TapeSetOutcome { tape, warnings }),
+        Err(e) => Err(Failure::from_warnings(e, warnings)),
+    }
+}
+
+fn tape_set_into(
+    printer: Option<&str>,
+    req: TapeSetRequest,
+    warnings: &mut Vec<Warning>,
+) -> Result<ConfirmedTape> {
     let product = req.product.as_deref().map(find_product).transpose()?;
     let target = resolve(printer, None)?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
     let mut driver = open(&target)?;
-    let mut warnings = Vec::new();
     let requested_width = req.width_mm.or(product.as_ref().map(|p| p.width_mm));
-    let status = match probe_ready(&mut driver, &mut warnings) {
+    let status = match probe_ready(&mut driver, warnings) {
         Ok(status) => status,
         // The width of a stopped printer is unknown; storing a fallback
         // would confirm a tape nobody read.
@@ -479,7 +493,7 @@ pub fn tape_set(printer: Option<&str>, req: TapeSetRequest) -> Result<TapeSetOut
         warnings.extend(conflict_warning(d, &state));
     }
     store.save(&state)?;
-    Ok(TapeSetOutcome { tape, warnings })
+    Ok(tape)
 }
 
 // ---- start / finish ----------------------------------------------------
@@ -512,7 +526,19 @@ pub struct StartOutcome {
 }
 
 /// Opens a print session. An active session stays as it is.
-pub fn start(printer: Option<&str>) -> Result<StartOutcome> {
+pub fn start(printer: Option<&str>) -> std::result::Result<StartOutcome, Failure> {
+    let mut warnings = Vec::new();
+    match start_into(printer, &mut warnings) {
+        Ok(mut out) => {
+            out.warnings = warnings;
+            Ok(out)
+        }
+        Err(e) => Err(Failure::from_warnings(e, warnings)),
+    }
+}
+
+/// Runs [`start`]; the warnings go to `warnings`, not to the outcome.
+fn start_into(printer: Option<&str>, warnings: &mut Vec<Warning>) -> Result<StartOutcome> {
     let target = resolve(printer, None)?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
@@ -528,12 +554,12 @@ pub fn start(printer: Option<&str>) -> Result<StartOutcome> {
         return Ok(out);
     }
     let mut driver = open(&target)?;
-    let status = probe_model(&mut driver, &mut out.warnings)?;
-    let detected = detected_width(status.as_ref(), &mut out.warnings);
-    check_chain_swap(&mut state, status.as_ref(), &mut out.warnings);
+    let status = probe_model(&mut driver, warnings)?;
+    let detected = detected_width(status.as_ref(), warnings);
+    check_chain_swap(&mut state, status.as_ref(), warnings);
     let detected_tape = status.as_ref().and_then(|s| s.loaded_tape.clone());
     if let Some(t) = &detected_tape {
-        out.warnings.extend(conflict_warning(t, &state));
+        warnings.extend(conflict_warning(t, &state));
     }
     out.detected = match detected_tape {
         Some(t) => Some(DetectedTape::Detected(t)),
@@ -578,7 +604,23 @@ pub struct FinishOutcome {
 /// Ends the session. Without `defer`, cuts a label left by a chained job
 /// with a chained blank page that stays in the printer as lead-in; no chain
 /// is open afterwards.
-pub fn finish(printer: Option<&str>, defer: bool) -> Result<FinishOutcome> {
+pub fn finish(printer: Option<&str>, defer: bool) -> std::result::Result<FinishOutcome, Failure> {
+    let mut warnings = Vec::new();
+    match finish_into(printer, defer, &mut warnings) {
+        Ok(mut out) => {
+            out.warnings = warnings;
+            Ok(out)
+        }
+        Err(e) => Err(Failure::from_warnings(e, warnings)),
+    }
+}
+
+/// Runs [`finish`]; the warnings go to `warnings`, not to the outcome.
+fn finish_into(
+    printer: Option<&str>,
+    defer: bool,
+    warnings: &mut Vec<Warning>,
+) -> Result<FinishOutcome> {
     let target = resolve(printer, None)?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
@@ -586,13 +628,12 @@ pub fn finish(printer: Option<&str>, defer: bool) -> Result<FinishOutcome> {
         .session
         .clone()
         .ok_or_else(|| session_missing(&target.name))?;
-    let mut warnings = Vec::new();
     let mut action = FinishAction::Nothing;
     if state.chain_open && !defer {
         let mut driver = open(&target)?;
-        let status = probe_model(&mut driver, &mut warnings)?;
-        detected_width(status.as_ref(), &mut warnings);
-        check_chain_swap(&mut state, status.as_ref(), &mut warnings);
+        let status = probe_model(&mut driver, warnings)?;
+        detected_width(status.as_ref(), warnings);
+        check_chain_swap(&mut state, status.as_ref(), warnings);
         if let (true, Some(width)) = (state.chain_open, state.chain_tape_width_mm) {
             let mut opts = JobOptions::new(width);
             // The media of the chained job selects the geometry (tube or
@@ -623,7 +664,7 @@ pub fn finish(printer: Option<&str>, defer: bool) -> Result<FinishOutcome> {
         printer: target.name,
         session,
         action,
-        warnings,
+        warnings: Vec::new(),
     })
 }
 
@@ -1202,12 +1243,30 @@ pub fn job_warnings(profile: &DeviceProfile, loaded: &LoadedTape, half_cut: bool
 ///
 /// `input` runs after the session check and before the printer probe, so a
 /// missing session is reported before any template or data error.
+///
+/// A failure carries the notes gathered before it.
 pub fn print<'a>(
     printer: Option<&str>,
     opts: &PrintOptions,
     renderer: &mut Renderer,
     input: impl FnOnce() -> Result<PrintInput<'a>>,
-) -> Result<PrintOutcome> {
+) -> std::result::Result<PrintOutcome, Failure> {
+    let mut notes = Vec::new();
+    match print_into(printer, opts, renderer, input, &mut notes) {
+        Ok(job) => Ok(PrintOutcome { notes, job }),
+        Err(e) => Err(Failure::new(e, notes)),
+    }
+}
+
+/// Runs [`print`]; the notes go to `notes` as they arise, so they survive
+/// an error.
+fn print_into<'a>(
+    printer: Option<&str>,
+    opts: &PrintOptions,
+    renderer: &mut Renderer,
+    input: impl FnOnce() -> Result<PrintInput<'a>>,
+    notes: &mut Vec<Note>,
+) -> Result<Option<PrintedJob>> {
     let target = resolve(printer, opts.device.as_deref())?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
@@ -1228,17 +1287,16 @@ pub fn print<'a>(
         _ => {}
     }
     let mut driver = open(&target)?;
-    let mut notes = Vec::new();
     let Some(p) = prepare(
         input()?,
         &mut driver,
         &state,
         opts.allow_tape_mismatch,
         renderer,
-        &mut notes,
+        notes,
     )?
     else {
-        return Ok(PrintOutcome { notes, job: None });
+        return Ok(None);
     };
     let mut warnings = Vec::new();
     check_chain_swap(&mut state, p.status.as_ref(), &mut warnings);
@@ -1281,10 +1339,18 @@ pub fn print<'a>(
         // (HS 23.6 mm for a 24 mm template).
         tape_width_mm: p.loaded.width_mm,
     };
+    push_warnings(notes, warnings);
     // A failed send returns before the save: the chain and the session stay
     // as they were, so a retry or `finish` still sees the waiting label.
     let report = driver.print(&labels, &job)?;
-    warnings.extend(report.warnings.iter().map(|w| Warning::new("printer", w)));
+    push_warnings(
+        notes,
+        report
+            .warnings
+            .iter()
+            .map(|w| Warning::new("printer", w))
+            .collect(),
+    );
     if feed_and_cut {
         // The job pushed out any label left by an earlier chain and cut
         // after its own last label.
@@ -1305,21 +1371,17 @@ pub fn print<'a>(
     } else {
         None
     };
-    push_warnings(&mut notes, warnings);
     store.save(&state)?;
-    Ok(PrintOutcome {
-        notes,
-        job: Some(PrintedJob {
-            finished: feed_and_cut,
-            labels: report.pages,
-            tape_width_mm: p.loaded.width_mm,
-            completion: match report.completion {
-                stripsmith_printer::Completion::Confirmed => Completion::Confirmed,
-                stripsmith_printer::Completion::Unconfirmed => Completion::Unconfirmed,
-            },
-            ended_session,
-        }),
-    })
+    Ok(Some(PrintedJob {
+        finished: feed_and_cut,
+        labels: report.pages,
+        tape_width_mm: p.loaded.width_mm,
+        completion: match report.completion {
+            stripsmith_printer::Completion::Confirmed => Completion::Confirmed,
+            stripsmith_printer::Completion::Unconfirmed => Completion::Unconfirmed,
+        },
+        ended_session,
+    }))
 }
 
 #[cfg(test)]
