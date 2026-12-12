@@ -397,7 +397,13 @@ impl eframe::App for StripsmithApp {
         fields::show_rename_prompt(&ctx, &mut self.editor);
         printer_dialogs::show(&ctx, &mut self.printers, &mut self.editor.products);
         print_dialog::show(&ctx, &mut self.editor, &mut self.printers, &mut self.print);
-        settings::show(&ctx, &mut self.settings, &mut self.mcp_prefs, &mcp_status);
+        settings::show(
+            &ctx,
+            &mut self.settings,
+            &mut self.mcp_prefs,
+            &mcp_status,
+            &mut self.editor.toasts,
+        );
         self.tape_from_printer();
         self.editor.publish_selection();
         self.track_recent();

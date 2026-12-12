@@ -10,6 +10,7 @@ use crate::files::{dialog_frame, secondary_button};
 use crate::mcp_host::{HostStatus, setup_command, url_for};
 use crate::prefs::McpPrefs;
 use crate::theme;
+use crate::toasts::{Level, Toasts};
 
 /// Asks for a folder, starting in the given one; tests replace the native
 /// dialog.
@@ -24,11 +25,12 @@ pub fn pick_folder_dialog(start: Option<&Path>) -> Option<PathBuf> {
     dialog.pick_folder()
 }
 
+/// Info toast after copying the setup command.
+pub const COPIED: &str = "Copied setup command";
+
 /// State of the settings dialog.
 pub struct SettingsState {
     pub open: bool,
-    /// The setup command was copied; shows a confirmation.
-    copied: bool,
     pub folder_picker: FolderPicker,
 }
 
@@ -36,7 +38,6 @@ impl Default for SettingsState {
     fn default() -> Self {
         Self {
             open: false,
-            copied: false,
             folder_picker: Box::new(pick_folder_dialog),
         }
     }
@@ -94,12 +95,19 @@ fn shown_url(status: &HostStatus, prefs: &McpPrefs) -> String {
     }
 }
 
+/// Copies the setup command for `url` and confirms it with a toast.
+fn copy_setup_command(ctx: &egui::Context, toasts: &mut Toasts, url: &str) {
+    ctx.copy_text(setup_command(url));
+    toasts.push(Level::Info, COPIED);
+}
+
 /// Shows the settings dialog when open.
 pub fn show(
     ctx: &egui::Context,
     state: &mut SettingsState,
     mcp: &mut McpPrefs,
     status: &HostStatus,
+    toasts: &mut Toasts,
 ) {
     if !state.open {
         return;
@@ -149,18 +157,12 @@ pub fn show(
                     .desired_width(f32::INFINITY)
                     .interactive(false),
             );
-            ui.horizontal(|ui| {
-                if ui
-                    .button(format!("{}  Copy setup command", icon::COPY))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(setup_command(&url));
-                    state.copied = true;
-                }
-                if state.copied {
-                    ui.label(RichText::new("Copied").color(p.ok));
-                }
-            });
+            if ui
+                .button(format!("{}  Copy setup command", icon::COPY))
+                .clicked()
+            {
+                copy_setup_command(ui.ctx(), toasts, &url);
+            }
             ui.add(
                 egui::Label::new(
                     RichText::new(
@@ -179,13 +181,18 @@ pub fn show(
         });
     if close || modal.should_close() {
         state.open = false;
-        state.copied = false;
     }
 }
 
 /// Shows the MCP indicator of the status bar while the endpoint is on;
 /// its menu copies the setup command or opens the settings.
-pub fn indicator(ui: &mut Ui, state: &mut SettingsState, mcp: &McpPrefs, status: &HostStatus) {
+pub fn indicator(
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    mcp: &McpPrefs,
+    status: &HostStatus,
+    toasts: &mut Toasts,
+) {
     if *status == HostStatus::Off {
         return;
     }
@@ -223,7 +230,7 @@ pub fn indicator(ui: &mut Ui, state: &mut SettingsState, mcp: &McpPrefs, status:
             .on_hover_text(setup_command(&url))
             .clicked()
         {
-            ui.ctx().copy_text(setup_command(&url));
+            copy_setup_command(ui.ctx(), toasts, &url);
             ui.close();
         }
         if ui.button(format!("{}  Settings…", icon::GEAR)).clicked() {

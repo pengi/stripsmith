@@ -8,6 +8,7 @@ use std::time::Duration;
 use common::*;
 use eframe::egui::ThemePreference;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ContentBlock};
@@ -17,6 +18,8 @@ use serde_json::{Value, json};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::mcp_host::HostStatus;
 use stripsmith_gui::prefs::McpPrefs;
+use stripsmith_gui::settings::COPIED;
+use stripsmith_gui::toasts::Level;
 
 /// Starts the endpoint on an ephemeral port and returns its URL.
 fn start(h: &mut Harness<'_, StripsmithApp>, allow_print: bool) -> String {
@@ -152,5 +155,33 @@ fn ai_edits_arrive_in_the_editor() {
     h.state_mut().mcp_prefs.enabled = false;
     h.step();
     assert_eq!(h.state().mcp.status(), HostStatus::Off);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
+fn copy_setup_command_confirms_with_toast() {
+    let mut h = harness_with(None, ThemePreference::Light);
+    start(&mut h, false);
+    h.run();
+    // The status bar indicator's menu.
+    h.get_by_label_contains("MCP").click();
+    h.run();
+    h.get_by_label_contains("Copy setup command").click();
+    h.run();
+    assert_eq!(h.state().editor.toasts.texts(Level::Info), [COPIED]);
+
+    // The settings dialog copies the same way, without a label of its own.
+    h.state_mut().editor.toasts.clear();
+    h.state_mut().settings.open = true;
+    h.run();
+    h.get_by_label_contains("Copy setup command").click();
+    h.run();
+    assert!(h.state().settings.open, "the dialog stays open");
+    assert_eq!(h.state().editor.toasts.texts(Level::Info), [COPIED]);
+    assert!(h.query_by_label("Copied").is_none());
+    h.get_by_label(COPIED);
+
+    h.state_mut().mcp_prefs.enabled = false;
+    h.step();
     std::thread::sleep(Duration::from_millis(50));
 }

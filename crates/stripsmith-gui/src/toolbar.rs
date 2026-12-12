@@ -282,7 +282,7 @@ pub fn status(
         )));
         issues::status_button(ui, editor);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            settings::indicator(ui, settings_state, mcp, mcp_status);
+            settings::indicator(ui, settings_state, mcp, mcp_status, &mut editor.toasts);
             let n = editor.selection.len();
             if n > 0 {
                 ui.label(weak(format!("{n} selected")));
