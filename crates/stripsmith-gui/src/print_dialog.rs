@@ -4,6 +4,11 @@
 //! Nothing is sent before the user presses Print. The job prints a
 //! snapshot of the document (`Workspace::print_snapshot`), so the shared
 //! workspace stays unlocked while the printer is contacted.
+//!
+//! The job's result shows as toasts: a printed job as an ok toast, and the
+//! dialog closes; a refused or failed job as an error toast, and the
+//! dialog stays open with its tape check. The job's warnings and issues
+//! show as one warning toast either way.
 
 use eframe::egui::{
     self, Color32, ColorImage, Id, Modal, RichText, Stroke, TextureHandle, TextureOptions, Ui,
@@ -11,8 +16,8 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    Completion, PrintOptions, PrintOutcome, PrintSnapshot, PrinterStore, Row, StartOutcome,
-    TapeCheck, job_warnings, tape_check,
+    Completion, PrintOptions, PrintOutcome, PrintSnapshot, PrinterStore, Row, TapeCheck,
+    job_warnings, tape_check,
 };
 use stripsmith_model::{Severity, Template};
 use stripsmith_printer::error::Mm;
@@ -24,13 +29,17 @@ use crate::printer_dialogs::error_with_link;
 use crate::printer_panel::PrinterPanel;
 use crate::state::Editor;
 use crate::task::Task;
-use crate::toasts::{Level, Toasts};
+use crate::toasts::{Level, Link, Message, Toasts};
 use crate::{tape_legend, theme};
 
 /// Labels drawn in the preview strip; longer batches show the first ones.
 const PREVIEW_LIMIT: usize = 24;
 /// Height of a label in the preview strip, points.
 const PREVIEW_HEIGHT: f32 = 46.0;
+
+/// Error toast of a job the checks refused; the dialog's tape check
+/// shows the reasons.
+pub const REFUSED: &str = "[print error]: Refused by tape check, nothing printed";
 
 /// Rows the job prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +73,8 @@ pub enum ChainPrinting {
 /// Outcome of a print job.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobResult {
-    /// Printed; summary in the CLI's words.
+    /// Printed; summary in the CLI's words, with the session the job
+    /// started or ended.
     Printed(String),
     /// Issues refused the job; nothing was sent.
     Refused,
@@ -106,8 +116,6 @@ pub struct PrintDialog {
     /// Cleared on each opening.
     pub allow_mismatch: bool,
     job: Option<Task<JobReport>>,
-    /// Report of the last job.
-    pub report: Option<JobReport>,
     preview: Option<Preview>,
     /// Row count at the last opening; a change resets the range.
     rows_seen: usize,
@@ -124,7 +132,6 @@ impl Default for PrintDialog {
             chain: ChainPrinting::Disabled,
             allow_mismatch: false,
             job: None,
-            report: None,
             preview: None,
             rows_seen: 0,
         }
@@ -135,7 +142,6 @@ impl PrintDialog {
     /// Opens the dialog; preselects chain printing when a session is open.
     pub fn show_dialog(&mut self, session_open: bool, rows: usize) {
         self.open = true;
-        self.report = None;
         self.allow_mismatch = false;
         if session_open {
             self.chain = ChainPrinting::Enabled;
@@ -152,7 +158,8 @@ impl PrintDialog {
         self.job.is_some()
     }
 
-    /// Collects a finished job. Returns whether one finished.
+    /// Collects a finished job and shows its result as toasts; a printed
+    /// job closes the dialog. Returns whether one finished.
     pub fn poll(&mut self, toasts: &mut Toasts) -> bool {
         let Some(result) = self.job.as_ref().and_then(Task::poll) else {
             return false;
@@ -163,10 +170,22 @@ impl PrintDialog {
             result: JobResult::Failed(e),
             issue_url: None,
         });
-        if let JobResult::Failed(e) = &report.result {
-            toasts.push(Level::Error, e.clone());
+        let notes = Message::warnings(&report.notes);
+        match report.result {
+            JobResult::Printed(text) => {
+                toasts.push(Level::Ok, text);
+                toasts.extend(notes);
+                self.open = false;
+            }
+            JobResult::Refused => {
+                toasts.extend(notes);
+                toasts.push(Level::Error, REFUSED);
+            }
+            JobResult::Failed(e) => {
+                toasts.extend(notes);
+                toasts.push_with_link(Level::Error, e, report.issue_url.map(Link::issue));
+            }
         }
-        self.report = Some(report);
         true
     }
 
@@ -227,13 +246,6 @@ fn printed_text(out: &PrintOutcome, keep: bool) -> String {
     s
 }
 
-fn start_notes(out: &StartOutcome, notes: &mut Vec<String>) {
-    notes.extend(out.warnings.iter().map(ToString::to_string));
-    if out.already_active.is_none() {
-        notes.push(format!("Session started on printer `{}`", out.printer));
-    }
-}
-
 /// Runs the job: chain printing enabled opens a session if needed and
 /// prints chained; disabled prints one job ending with feed and cut, and
 /// inside an open session that job also ends the session, so no blank
@@ -247,6 +259,7 @@ pub fn run_job(
     allow_mismatch: bool,
 ) -> JobReport {
     let mut notes = Vec::new();
+    let mut started = false;
     let fail = |notes: Vec<String>, e: stripsmith_app::AppError| JobReport {
         notes,
         result: JobResult::Failed(e.to_string()),
@@ -265,7 +278,10 @@ pub fn run_job(
     };
     match chain {
         ChainPrinting::Enabled => match stripsmith_app::start(Some(printer)) {
-            Ok(out) => start_notes(&out, &mut notes),
+            Ok(out) => {
+                notes.extend(out.warnings.iter().map(ToString::to_string));
+                started = out.already_active.is_none();
+            }
             Err(e) => {
                 notes.extend(e.notes.iter().map(ToString::to_string));
                 return fail(notes, e.error);
@@ -290,6 +306,9 @@ pub fn run_job(
         };
     }
     let mut text = printed_text(&out, chain == ChainPrinting::Enabled);
+    if started {
+        text.push_str("; session started");
+    }
     if let Some(s) = out.job.as_ref().and_then(|j| j.ended_session.as_ref()) {
         text.push_str(&format!(
             "; session finished, {} labels in {} jobs",
@@ -331,7 +350,6 @@ fn start_job(
     let n = snapshot.rows.len();
     let chain = d.chain;
     let allow = d.allow_mismatch;
-    d.report = None;
     d.job = Some(Task::spawn(
         ctx,
         format!("Printing {n} label{}", if n == 1 { "" } else { "s" }),
@@ -713,25 +731,6 @@ pub fn show(
                 ui.label(format!("{}…", job.label));
             });
         }
-        if let Some(r) = &d.report {
-            ui.add_space(6.0);
-            theme::section_heading(ui, "Result");
-            match &r.result {
-                JobResult::Printed(t) => {
-                    ui.add(egui::Label::new(RichText::new(format!("{}  {t}", icon::CHECK_CIRCLE)).color(p.ok)).wrap());
-                }
-                JobResult::Refused => {
-                    ui.label(RichText::new("Refused, nothing printed: fix the issues below").color(p.error_text));
-                }
-                JobResult::Failed(e) => {
-                    error_with_link(ui, e, r.issue_url.as_deref());
-                }
-            }
-            for n in &r.notes {
-                ui.add(egui::Label::new(RichText::new(n).small().color(p.text_weak)).wrap());
-            }
-        }
-
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             let can_print = panel.selected.is_some()

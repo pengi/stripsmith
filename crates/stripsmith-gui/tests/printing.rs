@@ -10,6 +10,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
+use std::sync::Arc;
 use std::time::Instant;
 
 use common::*;
@@ -22,13 +23,14 @@ use serde_json::json;
 use stripsmith_app::{PrinterStore, Row};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::from_printer::Warnings;
-use stripsmith_gui::print_dialog::{ChainPrinting, JobResult, run_job};
+use stripsmith_gui::print_dialog::{ChainPrinting, JobResult, REFUSED, run_job};
 use stripsmith_gui::printer_panel::{TapeMatch, evaluate};
 use stripsmith_gui::products::Outlines;
+use stripsmith_gui::status_worker::StatusUpdate;
 use stripsmith_gui::theme::palette;
 use stripsmith_gui::toasts::Level;
 use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, Frame, TapeSpec, TextProps};
-use stripsmith_printer::PrinterUri;
+use stripsmith_printer::{PrinterState, PrinterUri, ProbeResult, ProbeSource};
 
 const CHILD: &str = "STRIPSMITH_GUI_TEST_CHILD";
 const PRINTER: &str = "dump";
@@ -182,7 +184,7 @@ fn last_job_start(dump: &[u8]) -> usize {
 fn print_and_wait(h: &mut Harness<'_, StripsmithApp>) {
     h.get_by_role_and_label(Role::Button, "Print").click();
     h.step();
-    wait_for(h, "print job", |a| a.print.report.is_some());
+    wait_for(h, "print job", |a| !a.print.busy());
 }
 
 #[test]
@@ -278,14 +280,14 @@ fn print_and_cut_sends_one_job() {
     assert!(h.query_by_label("Print on loaded tape anyway").is_none());
     assert!(!dump_path(&dir).exists(), "nothing sent before Print");
     print_and_wait(&mut h);
-    let report = h.state().print.report.clone().unwrap();
+    // A printed job closes the dialog; the result shows as a toast.
     assert_eq!(
-        report.result,
-        JobResult::Printed(
-            "Printed 3 labels on 12 mm tape, then fed and cut (completion unconfirmed)".into()
-        ),
-        "{report:?}"
+        h.state().editor.toasts.texts(Level::Ok),
+        ["Printed 3 labels on 12 mm tape, then fed and cut (completion unconfirmed)"]
     );
+    assert!(!h.state().print.open);
+    h.run();
+    h.get_by_label_contains("Printed 3 labels");
     // The last page feeds and cuts: no finish job follows.
     assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 1);
     let state = PrinterStore::unlocked(PRINTER).load().unwrap();
@@ -306,18 +308,19 @@ fn chain_printing_leaves_session_until_finish() {
         .click();
     h.run();
     print_and_wait(&mut h);
-    let report = h.state().print.report.clone().unwrap();
-    assert!(
-        matches!(&report.result, JobResult::Printed(t) if t.contains("last label stays in the printer")),
-        "{report:?}"
+    assert_eq!(
+        h.state().editor.toasts.texts(Level::Ok),
+        [
+            "Printed 3 labels on 12 mm tape, last label stays in the printer \
+          (completion unconfirmed); session started"
+        ]
     );
+    assert!(!h.state().print.open);
     assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 1);
     let state = PrinterStore::unlocked(PRINTER).load().unwrap();
     assert_eq!(state.session.as_ref().unwrap().labels_printed, 3);
     assert!(state.chain_open);
 
-    h.get_by_role_and_label(Role::Button, "Close").click();
-    h.run();
     wait_for(&mut h, "session in status", |a| a.printers.session_open());
     h.get_by_label_contains("Session open, 3 labels, last label in printer");
     h.get_by_role_and_label(Role::Button, "Finish").click();
@@ -355,8 +358,6 @@ fn finish_failure_shows_notes_and_error_toasts() {
         .click();
     h.run();
     print_and_wait(&mut h);
-    h.get_by_role_and_label(Role::Button, "Close").click();
-    h.run();
     wait_for(&mut h, "session in status", |a| a.printers.session_open());
     // The finish page cannot be written to a directory.
     std::fs::remove_file(dump_path(&dir)).unwrap();
@@ -398,8 +399,6 @@ fn chain_printing_disabled_in_session_ends_it_without_finish_page() {
         .click();
     h.run();
     print_and_wait(&mut h);
-    h.get_by_role_and_label(Role::Button, "Close").click();
-    h.run();
     wait_for(&mut h, "session in status", |a| a.printers.session_open());
 
     // An open session preselects chain printing; disabling it ends the
@@ -410,16 +409,14 @@ fn chain_printing_disabled_in_session_ends_it_without_finish_page() {
         .click();
     h.run();
     h.get_by_label_contains("The open session ends after this print.");
+    h.state_mut().editor.toasts.clear();
     print_and_wait(&mut h);
-    let report = h.state().print.report.clone().unwrap();
     assert_eq!(
-        report.result,
-        JobResult::Printed(
+        h.state().editor.toasts.texts(Level::Ok),
+        [
             "Printed 3 labels on 12 mm tape, then fed and cut (completion unconfirmed); \
              session finished, 6 labels in 2 jobs"
-                .into()
-        ),
-        "{report:?}"
+        ]
     );
     // Two print jobs, no finish page: the second job's last page ends
     // chain printing, its first pages chain.
@@ -473,6 +470,73 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
 }
 
 #[test]
+fn refused_print_keeps_dialog_open_with_error_toast() {
+    let Some(dir) = in_child(
+        "refused_print_keeps_dialog_open_with_error_toast",
+        "state=idle,tape=9:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    open_print_dialog(&mut h);
+    let opened = Instant::now();
+    wait_for(&mut h, "status after opening", |a| {
+        a.printers.status.as_ref().is_some_and(|s| s.at > opened)
+    });
+    // A stale status that shows the template's 12 mm tape: the dialog's
+    // check passes, the library's check of the 9 mm tape refuses.
+    let mut report = stripsmith_app::status(Some(PRINTER)).unwrap();
+    let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Ipp);
+    probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::White, Color::Black));
+    probe.loaded_width_mm = Some(12.0);
+    report.probe = Ok(Some(probe));
+    h.state_mut().printers.status = Some(Arc::new(StatusUpdate {
+        printer: PRINTER.to_owned(),
+        result: Ok(report),
+        at: Instant::now(),
+    }));
+    h.run_steps(2);
+    h.get_by_label_contains("Ready: 12 mm laminated");
+    print_and_wait(&mut h);
+    assert!(h.state().print.open, "the dialog stays open");
+    let t = toasts(&h);
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert_eq!(t[0].0, Level::Warning, "{t:?}");
+    assert!(
+        t[0].1
+            .contains("[validation error]: Expected tape width 12 mm"),
+        "{t:?}"
+    );
+    assert_eq!(t[1], (Level::Error, REFUSED.to_owned()));
+    assert!(h.query_by_label("Result").is_none());
+    assert!(!dump_path(&dir).exists(), "no bytes written");
+}
+
+#[test]
+fn failed_print_keeps_dialog_open_with_one_error_toast() {
+    let Some(dir) = in_child(
+        "failed_print_keeps_dialog_open_with_one_error_toast",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 1);
+    // The job cannot be written to a directory.
+    std::fs::create_dir(dump_path(&dir)).unwrap();
+    open_print_dialog(&mut h);
+    print_and_wait(&mut h);
+    assert!(h.state().print.open, "the dialog stays open");
+    // The notes, then one error toast.
+    let t = toasts(&h);
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert_eq!(t[0].0, Level::Warning, "{t:?}");
+    assert_eq!(t[1].0, Level::Error, "{t:?}");
+    assert!(t[1].1.starts_with("[io error]: Cannot open "), "{t:?}");
+    h.run();
+    h.get_by_label(&t[1].1);
+}
+
+#[test]
 fn colour_mismatch_prints_after_override() {
     let Some(dir) = in_child(
         "colour_mismatch_prints_after_override",
@@ -496,23 +560,21 @@ fn colour_mismatch_prints_after_override() {
     assert!(h.state().print.allow_mismatch);
     assert!(!print_disabled(&h), "the override enables Print");
     print_and_wait(&mut h);
-    let report = h.state().print.report.clone().unwrap();
+    assert!(!h.state().print.open);
+    // The notes show as one warning toast after the result.
+    let t = toasts(&h);
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert_eq!(t[0].0, Level::Ok, "{t:?}");
+    assert_eq!(t[1].0, Level::Warning, "{t:?}");
     assert!(
-        matches!(&report.result, JobResult::Printed(_)),
-        "{report:?}"
-    );
-    assert!(
-        report
-            .notes
-            .iter()
+        t[1].1
+            .lines()
             .any(|n| n.starts_with("[validation warning]: Expected white tape, loaded yellow")),
-        "{report:?}"
+        "{t:?}"
     );
     assert_eq!(count_jobs(&std::fs::read(dump_path(&dir)).unwrap()), 1);
 
     // Reopening clears the override.
-    h.get_by_role_and_label(Role::Button, "Close").click();
-    h.run();
     open_print_dialog(&mut h);
     assert!(!h.state().print.allow_mismatch);
     assert!(print_disabled(&h));
@@ -649,8 +711,7 @@ fn detected_model_disables_half_cut() {
             .is_disabled()
     );
     print_and_wait(&mut h);
-    let report = h.state().print.report.clone().unwrap();
-    assert!(matches!(report.result, JobResult::Printed(_)), "{report:?}");
+    assert_eq!(h.state().editor.toasts.texts(Level::Ok).len(), 1);
     let dump = std::fs::read(dump_path(&dir)).unwrap();
     assert!(advanced_modes(&dump).iter().all(|b| b & 0x04 == 0));
 }
