@@ -82,9 +82,9 @@ fn palette_creates_each_kind() {
         }
     }
     assert!(
-        h.state().editor.errors.is_empty(),
+        h.state().editor.toasts.errors().is_empty(),
         "{:?}",
-        h.state().editor.errors
+        h.state().editor.toasts.errors()
     );
     // The image tool's asset add is not an undo step: one undo removes the
     // line, five more the rest, back to the saved state apart from assets.
@@ -424,7 +424,11 @@ fn heat_shrink_media_switches_to_tube_widths() {
         tape.width_mm
     );
     assert!(editor.canvas.mapping.is_some(), "canvas laid out");
-    assert!(editor.errors.is_empty(), "{:?}", editor.errors);
+    assert!(
+        editor.toasts.errors().is_empty(),
+        "{:?}",
+        editor.toasts.errors()
+    );
     assert_eq!(undo_len(&h), 1);
     // The width list now offers the catalogue's tube sizes only.
     combo(&h, "Tape width").click();

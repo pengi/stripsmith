@@ -24,6 +24,7 @@ use crate::printer_dialogs::error_with_link;
 use crate::printer_panel::PrinterPanel;
 use crate::state::Editor;
 use crate::task::Task;
+use crate::toasts::{Level, Toasts};
 use crate::{tape_legend, theme};
 
 /// Labels drawn in the preview strip; longer batches show the first ones.
@@ -152,7 +153,7 @@ impl PrintDialog {
     }
 
     /// Collects a finished job. Returns whether one finished.
-    pub fn poll(&mut self, errors: &mut Vec<String>) -> bool {
+    pub fn poll(&mut self, toasts: &mut Toasts) -> bool {
         let Some(result) = self.job.as_ref().and_then(Task::poll) else {
             return false;
         };
@@ -163,7 +164,7 @@ impl PrintDialog {
             issue_url: None,
         });
         if let JobResult::Failed(e) = &report.result {
-            errors.push(e.clone());
+            toasts.push(Level::Error, e.clone());
         }
         self.report = Some(report);
         true

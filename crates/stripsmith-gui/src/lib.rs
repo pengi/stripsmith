@@ -16,8 +16,8 @@
 //! selection, status pill, session), [`printer_dialogs`] (add printer,
 //! confirm tape), [`status_worker`] (background status polling),
 //! [`print_dialog`] (print dialog and job), [`task`] (background
-//! operations), [`mcp_host`] (MCP endpoint) and [`settings`] (settings
-//! dialog, MCP indicator).
+//! operations), [`mcp_host`] (MCP endpoint), [`settings`] (settings
+//! dialog, MCP indicator) and [`toasts`] (results and errors).
 
 pub mod actions;
 pub mod app;
@@ -47,6 +47,7 @@ pub mod status_worker;
 pub mod tape_legend;
 pub mod task;
 pub mod theme;
+pub mod toasts;
 pub mod toolbar;
 pub mod tools;
 pub mod ui_font;

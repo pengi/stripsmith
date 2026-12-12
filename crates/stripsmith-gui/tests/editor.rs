@@ -15,7 +15,11 @@ fn sample_opens_and_renders() {
     let t = app.editor.template();
     assert_eq!(t.name, "Name tag");
     assert_eq!(t.elements.len(), 3);
-    assert!(app.editor.errors.is_empty(), "{:?}", app.editor.errors);
+    assert!(
+        app.editor.toasts.errors().is_empty(),
+        "{:?}",
+        app.editor.toasts.errors()
+    );
     assert_eq!(app.editor.preview.error, None);
     assert!(app.editor.preview.issues.is_empty());
     assert!(!app.editor.is_dirty());

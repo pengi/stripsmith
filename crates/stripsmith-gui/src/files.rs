@@ -121,7 +121,7 @@ pub fn bundle_root(path: &Path) -> PathBuf {
 }
 
 /// Opens a template in place of the current document. Returns whether it
-/// opened; failures go to the error banner.
+/// opened; failures show as error toasts.
 pub fn open_path(editor: &mut Editor, path: &Path) -> bool {
     let opened = editor.ws().open(&bundle_root(path));
     match opened {

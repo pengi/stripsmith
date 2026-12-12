@@ -22,6 +22,7 @@ use crate::printer_dialogs::{AddPrinterDialog, ConfirmTapeDialog};
 use crate::state::Editor;
 use crate::status_worker::{StatusUpdate, StatusWorker};
 use crate::task::Task;
+use crate::toasts::{self, Toasts};
 use crate::{tape_legend, theme};
 
 /// Severity of the pill colour.
@@ -411,7 +412,7 @@ impl PrinterPanel {
     /// adapts the poll interval to the window focus. Call once per frame.
     /// Returns the action of a finished tape confirmation that also adapts
     /// the template.
-    pub fn update(&mut self, ctx: &egui::Context, errors: &mut Vec<String>) -> Option<PanelAction> {
+    pub fn update(&mut self, ctx: &egui::Context, toasts: &mut Toasts) -> Option<PanelAction> {
         if !self.enabled {
             return None;
         }
@@ -428,7 +429,7 @@ impl PrinterPanel {
             self.task = None;
             match result.and_then(|r| r) {
                 Ok(msg) => self.message = Some(msg),
-                Err(e) => errors.push(e),
+                Err(e) => toasts.push(toasts::Level::Error, e),
             }
             self.refresh();
         }

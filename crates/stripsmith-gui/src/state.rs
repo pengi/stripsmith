@@ -1,5 +1,5 @@
 //! Editor state: the shared workspace with the open document, selection,
-//! view and error messages. Every template change goes through
+//! view and toasts. Every template change goes through
 //! [`Editor::apply`], so it lands in the document's undo history.
 //!
 //! The workspace is shared with the MCP endpoint (`Arc<Mutex<_>>`). The
@@ -24,6 +24,7 @@ use crate::inspector::InspectorState;
 use crate::live::LiveRender;
 use crate::prefs::ZoomMode;
 use crate::products::ProductsState;
+use crate::toasts::{Level, Toasts};
 use crate::tools::{self, Tool};
 
 /// Default tape width of new documents, mm.
@@ -166,8 +167,8 @@ pub struct Editor {
     /// Selection last published to the workspace.
     published: Vec<String>,
     pub view: View,
-    /// Messages of failed operations, shown in a dismissible banner.
-    pub errors: Vec<String>,
+    /// Results of actions and messages of failed operations.
+    pub toasts: Toasts,
     pub preview: PreviewCache,
     pub canvas: CanvasState,
     pub inspector: InspectorState,
@@ -202,7 +203,7 @@ impl Editor {
             selection: Vec::new(),
             published: Vec::new(),
             view: View::default(),
-            errors: Vec::new(),
+            toasts: Toasts::default(),
             preview: PreviewCache::default(),
             canvas: CanvasState::default(),
             inspector: InspectorState::default(),
@@ -288,7 +289,7 @@ impl Editor {
         self.cache.info.dirty
     }
 
-    /// Applies commands as one undo step; failures go to the error banner.
+    /// Applies commands as one undo step; failures show as error toasts.
     /// Returns whether the commands applied.
     pub fn apply(&mut self, commands: Vec<Command>) -> bool {
         self.apply_ids(commands).is_some()
@@ -344,9 +345,9 @@ impl Editor {
         }
     }
 
-    /// Adds an error message to the banner, unchanged.
+    /// Shows an error message as a toast, unchanged.
     pub fn report(&mut self, error: impl std::fmt::Display) {
-        self.errors.push(error.to_string());
+        self.toasts.push(Level::Error, error.to_string());
     }
 
     /// Replaces the open document with `doc` and resets selection, view

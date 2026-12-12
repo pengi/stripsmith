@@ -88,9 +88,9 @@ fn font_selection_is_one_undo_step() {
         "selector closed"
     );
     assert!(
-        h.state().editor.errors.is_empty(),
+        h.state().editor.toasts.errors().is_empty(),
         "{:?}",
-        h.state().editor.errors
+        h.state().editor.toasts.errors()
     );
 
     h.get_by_label("Undo (Ctrl+Z)").click();
@@ -188,9 +188,9 @@ fn product_pick_sets_tape_and_scales_with_layout() {
     assert_eq!(h.state().editor.template().tape.width_mm, 9.0);
     assert_eq!(undo_len(&h), steps);
     assert!(
-        h.state().editor.errors.is_empty(),
+        h.state().editor.toasts.errors().is_empty(),
         "{:?}",
-        h.state().editor.errors
+        h.state().editor.toasts.errors()
     );
 }
 
@@ -276,9 +276,9 @@ fn type_change_takes_closest_width_and_offered_colours() {
     assert_eq!(undo_len(&h), 3);
     assert!(h.query_by_label("Laminated").is_none(), "type list closed");
     assert!(
-        h.state().editor.errors.is_empty(),
+        h.state().editor.toasts.errors().is_empty(),
         "{:?}",
-        h.state().editor.errors
+        h.state().editor.toasts.errors()
     );
 
     // The width list holds the tube widths of the catalogue only.
@@ -563,7 +563,11 @@ fn three_rows() -> Harness<'static, StripsmithApp> {
 fn data_panel_imports_rows_and_previews_selection() {
     let mut h = three_rows();
     let editor = &h.state().editor;
-    assert!(editor.errors.is_empty(), "{:?}", editor.errors);
+    assert!(
+        editor.toasts.errors().is_empty(),
+        "{:?}",
+        editor.toasts.errors()
+    );
     assert_eq!(editor.data.rows.len(), 3);
     assert_eq!(editor.data.ignored, ["unused"]);
     assert_eq!(editor.data.selected, 0);

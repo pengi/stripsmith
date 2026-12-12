@@ -6,10 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, RichText, ThemePreference,
-    ViewportCommand,
+    self, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, ThemePreference, ViewportCommand,
 };
-use egui_phosphor::regular as icon;
 use stripsmith_app::{Workspace, WorkspaceOptions, describe_spec};
 use stripsmith_model::{DeviceProfile, TapeSpec, adapt_to_printer};
 use stripsmith_printer::error::Mm;
@@ -88,7 +86,9 @@ impl StripsmithApp {
             UNTITLED,
         );
         let mut editor = Editor::new(Arc::new(Mutex::new(workspace)), doc);
-        editor.errors = errors;
+        for e in errors {
+            editor.report(e);
+        }
         editor.zoom_mode = options.prefs.zoom;
         editor.view = View::for_mode(editor.zoom_mode);
         if let Some(path) = &options.path {
@@ -156,7 +156,7 @@ impl StripsmithApp {
         let text = match adapt_to_printer(t, tape, profile, scale) {
             None => format!("Already matches the tape in {name}"),
             Some(cmd) => {
-                // A failure lands in the error banner.
+                // A failure shows as an error toast.
                 if !self.editor.apply(vec![cmd]) {
                     return;
                 }
@@ -315,41 +315,6 @@ impl StripsmithApp {
     pub fn title(&self) -> &str {
         &self.title
     }
-
-    fn error_banner(&mut self, ui: &mut egui::Ui) {
-        if self.editor.errors.is_empty() {
-            return;
-        }
-        let p = theme::current(ui);
-        let mut dismiss = None;
-        Frame::new()
-            .fill(p.error_fill)
-            .inner_margin(Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                for (i, msg) in self.editor.errors.iter().enumerate() {
-                    ui.horizontal_top(|ui| {
-                        ui.label(RichText::new(icon::WARNING_CIRCLE).color(p.error_text));
-                        // Long messages (absolute paths) wrap instead of
-                        // widening the central panel.
-                        let text_width = (ui.available_width() - 28.0).max(40.0);
-                        ui.allocate_ui(egui::vec2(text_width, 0.0), |ui| {
-                            ui.add(egui::Label::new(RichText::new(msg).color(p.error_text)).wrap());
-                        });
-                        if ui
-                            .add(egui::Button::new(icon::X).frame(false))
-                            .on_hover_text("Dismiss")
-                            .clicked()
-                        {
-                            dismiss = Some(i);
-                        }
-                    });
-                }
-            });
-        if let Some(i) = dismiss {
-            self.editor.errors.remove(i);
-        }
-    }
 }
 
 impl eframe::App for StripsmithApp {
@@ -361,10 +326,10 @@ impl eframe::App for StripsmithApp {
         // The status bar and the inspector, drawn before the canvas, show
         // the issues and facts of this revision.
         canvas::refresh_preview(&ctx, &mut self.editor);
-        if let Some(action) = self.printers.update(&ctx, &mut self.editor.errors) {
+        if let Some(action) = self.printers.update(&ctx, &mut self.editor.toasts) {
             self.perform(action);
         }
-        if self.print.poll(&mut self.editor.errors) {
+        if self.print.poll(&mut self.editor.toasts) {
             self.printers.refresh();
         }
         self.mcp.apply(
@@ -439,10 +404,12 @@ impl eframe::App for StripsmithApp {
             .frame(bar.inner_margin(Margin::same(theme::PANEL_MARGIN)))
             .show(ui, |ui| inspector::show(ui, &mut self.editor));
         data_panel::show(ui, &mut self.editor);
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            self.error_banner(ui);
-            canvas::show(ui, &mut self.editor);
-        });
+        let canvas_rect = egui::CentralPanel::no_frame()
+            .show(ui, |ui| {
+                canvas::show(ui, &mut self.editor);
+            })
+            .response
+            .rect;
 
         files::show_dialogs(&ctx, &mut self.editor, &mut self.files);
         fields::show_rename_prompt(&ctx, &mut self.editor);
@@ -454,6 +421,8 @@ impl eframe::App for StripsmithApp {
         self.track_recent();
         self.editor.zoom_mode = self.editor.view.mode();
         self.update_title(&ctx);
+        // Last, so toasts pushed anywhere in this frame show in it.
+        self.editor.toasts.show(&ctx, canvas_rect);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
