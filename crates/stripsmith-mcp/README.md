@@ -46,19 +46,33 @@ Options:
 | `--printer NAME\|URI` | Default printer of the printer tools. |
 | `--root DIR` | Confines the paths of `open_template`, `save_template`, `list_templates` and `add_asset` to `DIR`; relative paths start there. |
 
-Units are mm. x runs along the tape, y across it.
+Units are mm. x runs along the tape, y across it, from the top-left of the printable area. An element in a free parent (the top level, a frame without `layout`) has a `position`; every element has a `size`.
 
 ## Tools
 
-Documents: `open_template {path}`, `new_template {tape_width_mm, name?}`,
+Documents: `open_template {path}`, `new_template {size, resolution?, name?}`,
 `save_template {doc, path?}`, `close_template {doc}`, `list_documents`,
 `list_templates {dir}`, `get_template {doc}`, `get_schema {which}`
 (`template` or `command`). `new_template`, `get_template` and
-`render_preview` report the printable area (`layout`: height in mm and
-dots, dpi, content length of a fixed-length label).
+`render_preview` report the printable area (`layout`: `printable_height`
+in mm, `printable_dots`, `resolution`, `content_length` of a fixed-length
+label). `size` is the tape size across the feed in mm; `resolution` is 180
+or 360 and defaults to the default printer's, else 180. The template's
+`media` object holds the tape (see
+[docs/template_format.md](../../docs/template_format.md#media)); only
+horizontal Brother P-touch tape renders and prints today.
 
-Editing: `apply_commands {doc, commands, label?, expected_revision?}` (one
-undo step, all or nothing). Each step carries the undo label `AI: <label>`
+Editing: `apply_commands {doc, commands, label?, expected_revision?, row?}`
+(one undo step, all or nothing). `get_schema command` lists the commands
+(see [docs/commands.md](../../docs/commands.md)): `add_element` with `size`
+and `position`, `set_position`, `set_size`, `move_element {dx, dy}`,
+`set_layout`, `move_to_parent`, `group_elements`, `ungroup`, `auto_layout`
+and, for the tape, `update_media`, `set_media` and `convert_media`. Values
+that depend on layout (`placements` of `set_layout`, `ungroup` and
+`group_elements`, `position` and `size` of `move_to_parent`, `bounds` of
+`auto_layout`) are optional: the server lays the label out for `row`
+(`{field: value}`; fields without a value use their default, else their
+name for a required field) and fills them in. Each step carries the undo label `AI: <label>`
 (the server adds the prefix, once), or `AI edit` without one;
 `expected_revision` refuses the change with `[conflict error]` when the
 document is at another revision. `undo {doc}`,
@@ -79,14 +93,15 @@ Tapes: `list_tape_products {search?}` lists cassettes by order code
 directory); read-only, no printer contact.
 
 Output: `render_preview {doc, data?, scale?, overlays?}` returns a PNG image
-(`overlays` outlines the printable area, the margins and the bounds of
-every element, also of elements that draw nothing)
-and a JSON block with `length_mm`, issues, `layout` and the resolved size of
+(`overlays` outlines the printable area, the margins and the resolved
+box of every element, also of elements that draw nothing)
+and a JSON block with `length` (mm), issues, `bounds` (`element_id` and
+`bounds {x, y, width, height}` in mm per element), `layout`, the resolved size of
 each text, barcode and QR element (`elements`); `validate {doc, data?,
 tape?}` returns `issues` and the element sizes per data row (`rows`);
 `measure_labels {doc, rows?}` resolves the layout of each data row without
-drawing and returns its `length_mm` and the resolved bounds of every element
-(`bounds`, absolute mm from the end of the leading margin and the top of the
+drawing and returns its `length` and the resolved boxes of every element
+(`bounds`: `element_id` and `bounds {x, y, width, height}`, absolute mm from the end of the leading margin and the top of the
 printable area), or `error` for a row that cannot render. Hugged text and
 QR codes, and auto-layout frames, change bounds and length per row.
 

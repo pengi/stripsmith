@@ -1,9 +1,5 @@
 # Template format
 
-> Draft for review (2026-12-13). The code on `feat/dynamic-layout` still
-> reads and writes the previous version 3 layout (`bounds`, `sizing`,
-> `_mm` names); the implementation follows this text once it is agreed.
-
 A template is a `.strip` ZIP file or a directory with the same layout.
 
 ```text
@@ -16,15 +12,15 @@ thumbnail.png    optional preview
 ```
 
 `manifest.json` holds `"format": "stripsmith-template"` and `format_version`.
-The current version is 3. The reader accepts versions 1 to 3 and rejects
-higher ones; older files are converted on load, and saving writes version 3.
-`stripsmith schema` prints the JSON Schema of the template.
+The current version is 3. The reader accepts version 3 only and refuses
+others; saving writes version 3. `stripsmith schema` prints the JSON Schema
+of the template.
 
 | Version | Change |
 |---------|--------|
 | 1 | The template names a printer model (`device`). |
 | 2 | The template states its resolution (`dpi`) instead. |
-| 3 | Element tree, `frame` kind, size rules and auto layout; names without units or abbreviations. |
+| 3 | Element tree, `frame` kind, size rules and auto layout; names without units or abbreviations; one `media` object. |
 
 ## Conventions
 
@@ -60,12 +56,13 @@ Absent keys take the default listed in the tables below.
 {
   "name": "Room label",
   "description": "",
-  "resolution": 180,
-  "tape": {"width": 24, "media": "laminated", "color": "white", "text_color": "black"},
-  "enforce": {"media": true, "color": true, "text_color": true},
-  "length": {"mode": "auto", "min": 20},
-  "margins": {"leading": 2, "trailing": 2},
-  "half_cut": true,
+  "media": {
+    "type": "tape",
+    "size": 24,
+    "printable": {"size": 18.06},
+    "length": {"mode": "auto", "min": 20},
+    "system": {"type": "brother_ptouch"}
+  },
   "fields": [],
   "elements": []
 }
@@ -75,29 +72,132 @@ Absent keys take the default listed in the tables below.
 |-----|---------|---------|
 | `name` | required | Display name. |
 | `description` | `""` | Free text. |
-| `resolution` | `180` | Resolution the label is designed for: `180` (PT-P750W, PT-H500, PT-E families) or `360` (PT-P900 family). Selects the printable area. |
-| `tape` | required | Tape the template is designed for, see below. |
-| `enforce` | all `true` | Tape attributes checked against the loaded cassette at print time: `media`, `color`, `text_color`. The tape width is always checked. |
-| `length` | `{"mode": "auto", "min": 0}` | Label length along the tape, margins included. A number is a fixed length. `{"mode": "auto", "min"}` is the margins plus the extent of the laid-out content, at least `min`. |
-| `margins` | `{"leading": 2, "trailing": 2}` | Blank tape before and after the content. |
-| `half_cut` | `true` | Half cut between labels of one job (laminated tape only). |
+| `media` | required | Tape or label the template is designed for, see below. |
 | `fields` | `[]` | Inputs that `{{ name }}` placeholders refer to. |
 | `elements` | `[]` | Top-level elements in draw order. |
 
+## Media
+
+`media` describes what the design is laid out on: its type, size,
+direction in the design view, resolution, material and printer system, and
+which of these are checked against the loaded media at print time.
+
+`width` and `height` always mean horizontal and vertical in the design
+view, as for frames. Tape is orientation-neutral: `size` runs across the
+feed and `length` along it.
+
+Only horizontal `tape` with system `brother_ptouch` renders and prints
+today. Other media parse, save and validate; validation reports them as
+unsupported (`unsupported_media`).
+
 ### Tape
+
+A continuous roll, cut to length per label.
+
+```json
+"media": {
+  "type": "tape",
+  "size": 24,
+  "printable": {"size": 18.06},
+  "length": {"mode": "auto", "min": 20},
+  "margins": {"leading": 2, "trailing": 2},
+  "orientation": "horizontal",
+  "resolution": 180,
+  "material": {"type": "laminated", "color": "white", "text_color": "black"},
+  "system": {"type": "brother_ptouch", "half_cut": true},
+  "enforce": {"size": true, "system": true,
+              "material": {"type": true, "color": true, "text_color": true}}
+}
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `type` | required | `"tape"`. |
+| `size` | required | Nominal tape size across the feed, e.g. `12`, `24`. |
+| `printable` | required | `{"size"}`: the printable band across the feed, centred on the tape. It is the design canvas across the tape. |
+| `length` | `{"mode": "auto", "min": 0}` | Label length along the feed, margins included. A number is a fixed length. `{"mode": "auto", "min"}` is the margins plus the extent of the laid-out content, at least `min`. |
+| `margins` | `{"leading": 2, "trailing": 2}` | Blank tape before and after the content along the feed. |
+| `orientation` | `"horizontal"` | Direction the tape runs in the design view, see [Coordinates](#coordinates). |
+| `resolution` | `180` | Dots per inch the design is tuned for. |
+| `material` | `{"type": "laminated", "color": "white", "text_color": "black"}` | See [Material](#material). |
+| `system` | absent | Printer system, see [System](#system). Absent: generic media. |
+| `enforce` | all `true` | See [Enforce](#enforce). |
+
+For `brother_ptouch`, `printable.size` is the printable height of the pin
+table of the tape size, material family (tape or heat-shrink tube) and
+resolution, rounded down to 0.01 mm: 9.87 mm for 12 mm tape and 18.06 mm
+for 24 mm tape at 180 dpi. Commands that change the tape size, material
+type, resolution or system fill it in from the table. Validation warns
+(`printable_size_mismatch`) when a stored value differs from the table by
+0.01 mm or more.
+
+### Label
+
+A fixed-size die-cut label or page.
+
+```json
+"media": {
+  "type": "label",
+  "width": 102,
+  "height": 152,
+  "margins": {"left": 2, "right": 2, "top": 2, "bottom": 2},
+  "corner_radius": 3,
+  "orientation": "vertical",
+  "resolution": 203,
+  "material": {"type": "paper", "color": "white", "text_color": "black"},
+  "enforce": {"size": true, "system": true,
+              "material": {"type": true, "color": true, "text_color": true}}
+}
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `type` | required | `"label"`. |
+| `width` | required | Horizontal size in the design view. |
+| `height` | required | Vertical size in the design view. |
+| `margins` | all `0` | Unprintable edges: `left`, `right`, `top`, `bottom`. |
+| `corner_radius` | `0` | Corner radius of the die-cut shape, for the preview. |
+| `orientation` | `"horizontal"` | Direction the label feeds in the design view. |
+| `resolution` | `180` | As for tape. |
+| `material` | as for tape | See [Material](#material). |
+| `system` | absent | See [System](#system). |
+| `enforce` | all `true` | See [Enforce](#enforce). |
+
+A label's length along the feed is its `width` (horizontal) or `height`
+(vertical). Validation requires positive sizes and margins smaller than
+the size.
+
+### Material
 
 | Key | Default | Values |
 |-----|---------|--------|
-| `width` | required | Nominal tape width, e.g. `12`, `24`. |
-| `media` | `"laminated"` | `laminated`, `non_laminated`, `fabric`, `flexible_id`, `satin`, `heat_shrink`, `heat_shrink_3to1`, or `{"other": "<vendor name>"}`. |
-| `color` | `"white"` | Tape colour, see below. |
-| `text_color` | `"black"` | Colour the cassette prints. |
+| `type` | `"laminated"` | `laminated`, `non_laminated`, `fabric`, `flexible_id`, `satin`, `heat_shrink` (tube 2:1), `heat_shrink_3to1`, `paper`, or `{"other": "<vendor name>"}`. |
+| `color` | `"white"` | Media colour, see below. |
+| `text_color` | `"black"` | Colour the printer produces. |
 
 Colours: `white`, `clear`, `black`, `red`, `blue`, `yellow`, `green`, `gold`,
 `silver`, `orange`, `pink`, `purple`, `brown`, `grey`, `navy`, `light_blue`,
 `lime_green`, `fluorescent_orange`, `fluorescent_yellow`, `fluorescent_green`,
 `fluorescent_pink`, `matte_white`, `matte_clear`, `matte_silver`,
 `satin_gold`, `satin_silver`, or `{"other": "<vendor name>"}`.
+
+### System
+
+An object with `type` and the settings of that system. One system exists:
+
+| `type` | Key | Default | Meaning |
+|--------|-----|---------|---------|
+| `brother_ptouch` | `half_cut` | `true` | Half cut between labels of one job (laminated tape only). |
+
+### Enforce
+
+Attributes checked against the loaded media at print time.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `size` | `true` | Media size. A Brother tape of another print width stays refused: the driver checks it. |
+| `system` | `true` | Printer system. With one system, no mismatch arises yet. |
+| `material` | all `true` | `type`, `color`, `text_color` of the material. A mismatch prints only when the print allows it. |
 
 ### Fields
 
@@ -114,10 +214,18 @@ Colours: `white`, `clear`, `black`, `red`, `blue`, `yellow`, `green`, `gold`,
 
 ## Coordinates
 
-`x` runs along the tape from the end of the leading margin, `y` across the
-tape from the top of the printable area. A child's position is relative to
-the top-left corner of its parent frame, so moving a frame moves its
-children.
+`x` runs to the right and `y` down in the design view, from the top-left
+corner of the printable canvas:
+
+| Media | Canvas | `x` = 0 | `y` = 0 |
+|-------|--------|---------|---------|
+| Horizontal tape | `length` minus margins wide, `printable.size` high | End of the leading margin | Top of the printable band |
+| Vertical tape | `printable.size` wide, `length` minus margins high | Left of the printable band | End of the leading margin |
+| Label | `width` and `height` minus the margins | Inside the left margin | Inside the top margin |
+
+A horizontal medium feeds left to right, a vertical one top to bottom. A
+child's position is relative to the top-left corner of its parent frame,
+so moving a frame moves its children.
 
 ## Elements
 
@@ -286,7 +394,7 @@ without outline.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| `direction` | required | `horizontal`: a row, left to right along the tape. `vertical`: a column, top to bottom. |
+| `direction` | required | `horizontal`: a row, left to right. `vertical`: a column, top to bottom. |
 | `gap` | `0` | Space between consecutive children along the direction. |
 | `padding` | all `0` | Space between the frame's box and its children: `left`, `right`, `top`, `bottom`. |
 | `justify` | `"start"` | Distribution along the direction: `start`, `center`, `end`, `space_between` (first child at the start, last at the end, equal space between; `gap` is the least space). Takes effect when the frame has space left. |
@@ -295,41 +403,14 @@ without outline.
 ## Rendering
 
 The renderer binds each data row and lays out the tree for that row, so
-hugged content changes sizes and positions per row. With an auto `length`
-the label length follows the laid-out content. `measure_labels` (MCP)
+hugged content changes sizes and positions per row. With an auto tape
+`length` the label length follows the laid-out content. `measure_labels` (MCP)
 returns the per-row length and the resolved box of every element,
 `{x, y, width, height}` in label coordinates, without drawing.
 
-## Conversion of older files
-
-Loading converts versions 1 and 2, and version 3 files written before this
-layout, in one pass:
-
-| Old | New |
-|-----|-----|
-| `device` (v1) | `resolution` of that printer family |
-| `dpi` | `resolution` |
-| `requirements.enforce_media`, `enforce_tape_color`, `enforce_text_color` | `enforce.media`, `enforce.color`, `enforce.text_color` |
-| `tape.width_mm`, `tape.tape_color` | `tape.width`, `tape.color` |
-| `length` `{"mode": "fixed", "mm"}`, `{"mode": "auto", "min_mm"}` | number, `{"mode": "auto", "min"}` |
-| `margins.leading_mm`, `trailing_mm` | `margins.leading`, `trailing` |
-| field `default`, `required` | `when_missing`: `{"default"}` when a default exists, else `"required"` or `"empty"` |
-| `frame` or `bounds` `{x, y, w, h, rotation}` | `position {x, y}` (only under a free parent), fixed `size` axes from `w`, `h`; `rotation` moves into the kind (dropped for frames and lines) |
-| `sizing` `{mode, min_mm, max_mm}` per axis | `size` rule per axis; `fill` outside an auto-layout parent becomes fixed |
-| kind `rect` | `frame` with `stroke {width}` (0.3 when absent) |
-| kind `group` | `frame` |
-| `stroke_mm`, `corner_radius_mm` | `stroke {width}` (absent when 0), `corner_radius` |
-| text `size` `{"mode": "points", "pt"}`, `{"mode": "fit_frame", "max_pt"}` | number, `{"mode": "fit_box", "max"}` |
-| text `align_h`, `align_v` | `align {horizontal, vertical}` |
-| qr `ecc`, `module_dots` (absent: fit) | `error_correction`, `module_size` (absent: `fit_box`) |
-| layout `gap_mm`, `padding.*_mm` | `gap`, `padding.*` |
-| `align: "baseline"` in a vertical layout | `start` |
-
-Ids such as `rect-3` or `group-2` stay as they are.
-
 ## Example
 
-A room label. The outer frame has a fixed height, the printable height of
+A room label. The outer frame has a fixed height, the printable size of
 24 mm tape at 180 dpi, and centres the text block vertically. The `Lines`
 column and the `Location` row hug their content, so the label length follows
 the longest line.
@@ -337,9 +418,13 @@ the longest line.
 ```json
 {
   "name": "Room label",
-  "resolution": 180,
-  "tape": {"width": 24},
-  "length": {"mode": "auto", "min": 20},
+  "media": {
+    "type": "tape",
+    "size": 24,
+    "printable": {"size": 18.06},
+    "length": {"mode": "auto", "min": 20},
+    "system": {"type": "brother_ptouch"}
+  },
   "fields": [{"name": "room"}, {"name": "rack"}, {"name": "shelf"}],
   "elements": [
     {
