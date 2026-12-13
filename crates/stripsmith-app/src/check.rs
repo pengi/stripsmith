@@ -2,7 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::Serialize;
-use stripsmith_model::{DeviceProfile, TapeSpec, Template, validate};
+use stripsmith_model::{Cassette, DeviceProfile, Template, validate};
 use stripsmith_render::{ElementFacts, Renderer, Resources};
 
 use crate::data::Row;
@@ -34,7 +34,7 @@ pub fn check_template(
     resources: &dyn Resources,
     missing_assets: &[String],
     rows: &[(usize, Row)],
-    loaded: Option<&TapeSpec>,
+    loaded: Option<&Cassette>,
 ) -> Vec<Issue> {
     check_template_rows(
         renderer,
@@ -57,7 +57,7 @@ pub fn check_template_rows(
     resources: &dyn Resources,
     missing_assets: &[String],
     rows: &[(usize, Row)],
-    loaded: Option<&TapeSpec>,
+    loaded: Option<&Cassette>,
 ) -> ValidateOutcome {
     let mut out = ValidateOutcome {
         issues: validate(template, profile, loaded)

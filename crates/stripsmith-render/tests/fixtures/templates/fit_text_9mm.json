@@ -1,18 +1,11 @@
 {
   "name": "Fit to frame",
-  "tape": { "width_mm": 9.0, "media": "laminated", "tape_color": "clear", "text_color": "black" },
-  "length": { "mode": "fixed", "mm": 110.0 },
-  "margins": { "leading_mm": 3.0, "trailing_mm": 3.0 },
+  "media": {"type": "tape", "size": 9.0, "printable": {"size": 7.05}, "length": 110.0, "margins": {"leading": 3.0, "trailing": 3.0}, "material": {"type": "laminated", "color": "clear", "text_color": "black"}, "system": {"type": "brother_ptouch"}},
   "elements": [
-    { "id": "text-1", "bounds": { "x": 0, "y": 0, "w": 20, "h": 7 },
-      "kind": { "type": "text", "content": "Big", "size": { "mode": "fit_frame", "max_pt": 72 }, "align_h": "center" } },
-    { "id": "text-2", "bounds": { "x": 21, "y": 0, "w": 25, "h": 7 },
-      "kind": { "type": "text", "content": "A much longer text fitted by width", "size": { "mode": "fit_frame", "max_pt": 72 } } },
-    { "id": "text-3", "bounds": { "x": 47, "y": 0, "w": 20, "h": 7 },
-      "kind": { "type": "text", "content": "Three\nlines of\ntext", "size": { "mode": "fit_frame", "max_pt": 72 }, "align_h": "right", "line_spacing": 1.0 } },
-    { "id": "text-4", "bounds": { "x": 68, "y": 0, "w": 15, "h": 7 },
-      "kind": { "type": "text", "content": "Capped", "font": { "family": "sans-serif", "weight": 400, "italic": false }, "size": { "mode": "fit_frame", "max_pt": 8 }, "align_h": "left", "align_v": "bottom" } },
-    { "id": "text-5", "bounds": { "x": 84, "y": 0, "w": 20, "h": 7 },
-      "kind": { "type": "text", "content": "Overflowing", "size": { "mode": "points", "pt": 20 } } }
+    {"id": "text-1", "position": {"x": 0, "y": 0}, "size": {"width": 20, "height": 7}, "kind": {"type": "text", "content": "Big", "size": {"mode": "fit_box", "max": 72}, "align": {"horizontal": "center"}}},
+    {"id": "text-2", "position": {"x": 21, "y": 0}, "size": {"width": 25, "height": 7}, "kind": {"type": "text", "content": "A much longer text fitted by width", "size": {"mode": "fit_box", "max": 72}}},
+    {"id": "text-3", "position": {"x": 47, "y": 0}, "size": {"width": 20, "height": 7}, "kind": {"type": "text", "content": "Three\nlines of\ntext", "size": {"mode": "fit_box", "max": 72}, "align": {"horizontal": "right"}, "line_spacing": 1.0}},
+    {"id": "text-4", "position": {"x": 68, "y": 0}, "size": {"width": 15, "height": 7}, "kind": {"type": "text", "content": "Capped", "font": {"family": "sans-serif", "weight": 400, "italic": false}, "size": {"mode": "fit_box", "max": 8}, "align": {"horizontal": "left", "vertical": "bottom"}}},
+    {"id": "text-5", "position": {"x": 84, "y": 0}, "size": {"width": 20, "height": 7}, "kind": {"type": "text", "content": "Overflowing", "size": 20}}
   ]
 }

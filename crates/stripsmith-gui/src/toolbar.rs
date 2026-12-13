@@ -11,7 +11,7 @@ use crate::mcp_host::HostStatus;
 use crate::prefs::McpPrefs;
 use crate::printer_panel::{self, PanelAction, PrinterPanel};
 use crate::settings::{self, SettingsState};
-use crate::state::Editor;
+use crate::state::{Editor, template_cassette};
 use crate::theme::{self, IconButton};
 use crate::tools::Tool;
 
@@ -305,11 +305,9 @@ pub fn status(
         ui.label(
             RichText::new(format!("{}  {}{dirty}", icon::FILE, editor.display_name())).size(12.0),
         );
-        ui.label(weak(format!(
-            "{}  {}",
-            icon::SCROLL,
-            editor.template().tape
-        )));
+        let media = template_cassette(editor.template())
+            .map_or_else(|| "Unsupported media".to_owned(), |c| c.to_string());
+        ui.label(weak(format!("{}  {media}", icon::SCROLL)));
         ui.label(weak(format!(
             "{}  {:.1} mm",
             icon::RULER,

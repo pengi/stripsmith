@@ -1,165 +1,174 @@
-//! Resolved layout of the shown data row: element bounds after hug, fill
+//! Resolved layout of the shown data row: element boxes after hug, fill
 //! and auto layout, and the label length, as the preview render drew them.
-//! Also the rules that say which parts of the bounds the layout decides.
+//! Also the rules that say which parts of a box the layout decides.
 
 use std::collections::HashMap;
 
-use stripsmith_model::{Bounds, DeviceProfile, Element, SizeMode, Template};
-use stripsmith_render::RenderedLabel;
+use stripsmith_app::ElementBounds;
+use stripsmith_model::{Axis, Bounds, ElementRef, Node, SizeRule, Template};
 
-/// Resolved bounds closer than this to the stored tree, mm, count as the
-/// stored bounds: the round trip through dots leaves floating-point tails.
-const SAME_MM: f64 = 1e-4;
-
-/// Rounds to 1e-6 mm, removing the tails of the dot conversion.
-fn micro(v: f64) -> f64 {
-    (v * 1e6).round() / 1e6
-}
-
-/// Label length and element bounds of one rendered data row, in the
-/// coordinates of [`stripsmith_model::Node::absolute`].
+/// Label length and element boxes of one rendered data row, in label
+/// coordinates.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Resolved {
     /// Total length, margins included.
     pub length_mm: f64,
-    /// Bounds by element id; those within [`SAME_MM`] of the stored tree
-    /// are the stored bounds exactly.
+    /// Boxes by element id.
     bounds: HashMap<String, Bounds>,
 }
 
 impl Resolved {
-    /// Returns the layout `label` was drawn with; `template` is the
-    /// template before binding, whose tree the render keeps.
-    pub fn from_render(
-        template: &Template,
-        label: &RenderedLabel,
-        profile: &DeviceProfile,
-    ) -> Self {
-        let leading = label.geometry.leading_mm;
-        let dots: HashMap<&str, _> = label
-            .bounds
-            .iter()
-            .map(|f| (f.element_id.as_str(), f))
-            .collect();
-        let mut bounds = HashMap::new();
-        for n in template.walk() {
-            let Some(d) = dots.get(n.element.id.as_str()) else {
-                continue;
-            };
-            let (x0, x1) = (profile.x_dots_to_mm(d.x0), profile.x_dots_to_mm(d.x1));
-            let (y0, y1) = (profile.y_dots_to_mm(d.y0), profile.y_dots_to_mm(d.y1));
-            let f = Bounds {
-                x: micro(x0 - leading),
-                y: micro(y0),
-                w: micro(x1 - x0),
-                h: micro(y1 - y0),
-                rotation: n.absolute.rotation,
-            };
-            let a = n.absolute;
-            let same = [(f.x, a.x), (f.y, a.y), (f.w, a.w), (f.h, a.h)]
-                .iter()
-                .all(|(r, s)| (r - s).abs() < SAME_MM);
-            bounds.insert(n.element.id.clone(), if same { a } else { f });
-        }
+    /// Returns the layout of a render `length_mm` long with the element
+    /// boxes `bounds`.
+    pub fn new(length_mm: f64, bounds: &[ElementBounds]) -> Self {
         Self {
-            length_mm: label.length_mm,
-            bounds,
+            length_mm,
+            bounds: bounds
+                .iter()
+                .map(|b| (b.element_id.clone(), b.bounds))
+                .collect(),
         }
     }
 
-    /// Returns the resolved bounds of element `id`; `None` for elements the
-    /// render did not place (non-finite bounds) or that it did not know.
+    /// Returns the resolved box of element `id`; `None` for elements the
+    /// render did not place (non-finite boxes) or that it did not know.
     pub fn bounds(&self, id: &str) -> Option<Bounds> {
         self.bounds.get(id).copied()
     }
 }
 
-/// Parts of an element's bounds the layout decides.
+/// Returns the box of element `id` in label coordinates as the stored tree
+/// gives it without layout: a free chain of positions and sizes that hold
+/// without layout. `None` where only the layout knows it.
+pub fn stored_bounds(t: &Template, id: &str) -> Option<Bounds> {
+    let n = t.walk().find(|n| n.element.id() == id)?;
+    let p = n.absolute?;
+    let e = n.element;
+    Some(Bounds::new(
+        p.x,
+        p.y,
+        e.known_size(Axis::X)?,
+        e.known_size(Axis::Y)?,
+    ))
+}
+
+/// Mode of a size rule, as menus and chips name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeMode {
+    Fixed,
+    Hug,
+    Fill,
+}
+
+impl SizeMode {
+    /// Returns the mode of `rule`.
+    pub fn of(rule: SizeRule) -> Self {
+        match rule {
+            SizeRule::Fixed(_) => SizeMode::Fixed,
+            SizeRule::Hug(_) => SizeMode::Hug,
+            SizeRule::Fill(_) => SizeMode::Fill,
+        }
+    }
+}
+
+/// Returns the axis of an index: 0 width (x), 1 height (y).
+pub fn axis(index: usize) -> Axis {
+    if index == 0 { Axis::X } else { Axis::Y }
+}
+
+/// Parts of an element's box the layout decides.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Placement {
     /// Id and display name of the auto-layout parent that places the
-    /// element; its stored x and y are hints.
+    /// element.
     pub placed_by: Option<(String, String)>,
-    /// Mode that sets the width and the height, `None`
-    /// for an axis that keeps the stored size.
+    /// Mode that sets the width and the height, `None` for an axis that
+    /// keeps a size of its own.
     pub sized: [Option<SizeMode>; 2],
 }
 
 impl Placement {
-    /// Returns whether the layout decides anything of the bounds.
+    /// Returns whether the layout decides anything of the box.
     pub fn is_free(&self) -> bool {
         self.placed_by.is_none() && self.sized == [None, None]
     }
 }
 
-/// Returns the element's name, else its id.
-pub fn display_name(e: &Element) -> &str {
-    e.name.as_deref().unwrap_or(&e.id)
+/// Returns the node's name, else its id.
+pub fn display_name(n: &Node) -> &str {
+    n.name.as_deref().unwrap_or(&n.id)
 }
 
-/// Returns which parts of element `id`'s bounds the layout decides, as
-/// the renderer resolves them: hug takes effect on kinds with a natural
-/// size, fill only inside an auto-layout parent.
+/// Returns which parts of element `id`'s box the layout decides, as the
+/// renderer resolves them: hug takes effect on kinds with a natural size;
+/// fill exists only inside an auto-layout parent.
 pub fn placement(t: &Template, id: &str) -> Placement {
     let Some(e) = t.element(id) else {
         return Placement::default();
     };
-    let parent = t.parent_of(id).ok().flatten();
-    let auto_parent = parent.filter(|p| p.auto_layout().is_some());
-    let axis = |mode: SizeMode| match mode {
-        SizeMode::Hug if e.has_natural_size() => Some(SizeMode::Hug),
-        SizeMode::Fill if auto_parent.is_some() => Some(SizeMode::Fill),
-        _ => None,
+    let placed_by = match e {
+        ElementRef::Auto(_) => t
+            .parent_of(id)
+            .ok()
+            .flatten()
+            .map(|p| (p.id.clone(), display_name(p).to_owned())),
+        ElementRef::Free(_) => None,
     };
-    Placement {
-        placed_by: auto_parent.map(|p| (p.id.clone(), display_name(p).to_owned())),
-        sized: [axis(e.sizing.width.mode), axis(e.sizing.height.mode)],
-    }
+    let natural = e.node().has_natural_size();
+    let sized = [0, 1].map(|i| match SizeMode::of(e.size_rule(axis(i))) {
+        SizeMode::Hug if natural => Some(SizeMode::Hug),
+        SizeMode::Fill => Some(SizeMode::Fill),
+        _ => None,
+    });
+    Placement { placed_by, sized }
 }
 
 /// Returns whether an auto-layout parent places element `id`.
 pub fn is_placed_by_layout(t: &Template, id: &str) -> bool {
-    t.parent_of(id)
-        .ok()
-        .flatten()
-        .is_some_and(|p| p.auto_layout().is_some())
+    matches!(t.element(id), Some(ElementRef::Auto(_)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{AutoLayout, ElementKind, FontSize, FrameProps, Sizing, TextProps};
+    use stripsmith_model::{
+        Arrangement, AutoChild, AutoLayout, ElementKind, FontSize, FrameProps, FreeChild, FreeRule,
+        Point, Size, TextProps,
+    };
 
     #[test]
     fn placement_follows_kind_and_parent() {
-        let mut t = stripsmith_app::new_template("t", 12.0, 180);
-        let mut text = Element::new(
-            "text-1",
-            Bounds::new(0.0, 0.0, 5.0, 3.0),
-            ElementKind::Text(TextProps {
-                size: FontSize::Points { pt: 10.0 },
-                ..TextProps::default()
-            }),
-        );
-        text.sizing = Sizing::hug();
-        let mut rect = Element::new(
-            "rect-1",
-            Bounds::new(0.0, 0.0, 5.0, 3.0),
-            ElementKind::Frame(FrameProps::rectangle()),
-        );
-        rect.sizing = Sizing::hug();
-        rect.sizing.height.mode = SizeMode::Fill;
-        let mut group = Element::new(
+        let mut t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
+        let text = AutoChild {
+            size: Size::both(SizeRule::hug()),
+            node: Node::new(
+                "text-1",
+                ElementKind::Text(TextProps {
+                    size: FontSize::Fixed(10.0),
+                    ..TextProps::default()
+                }),
+            ),
+        };
+        let rect = AutoChild {
+            size: Size {
+                width: SizeRule::hug(),
+                height: SizeRule::fill(),
+            },
+            node: Node::new("rect-1", ElementKind::Frame(FrameProps::rectangle())),
+        };
+        let mut group = Node::new(
             "group-1",
-            Bounds::new(0.0, 0.0, 10.0, 3.0),
-            ElementKind::Frame(FrameProps {
-                layout: Some(AutoLayout::default()),
-                ..FrameProps::default()
-            }),
+            ElementKind::Frame(FrameProps::container(Arrangement::Auto {
+                layout: AutoLayout::default(),
+                children: vec![text, rect],
+            })),
         );
         group.name = Some("Row".into());
-        group.children = vec![text, rect];
-        t.elements.push(group);
+        t.elements.push(FreeChild {
+            position: Point::default(),
+            size: Size::<FreeRule>::fixed(10.0, 3.0),
+            node: group,
+        });
 
         let p = placement(&t, "text-1");
         assert_eq!(p.placed_by, Some(("group-1".into(), "Row".into())));
@@ -169,5 +178,10 @@ mod tests {
         assert!(placement(&t, "group-1").is_free());
         assert!(is_placed_by_layout(&t, "rect-1"));
         assert!(!is_placed_by_layout(&t, "group-1"));
+        assert_eq!(
+            stored_bounds(&t, "group-1"),
+            Some(Bounds::new(0.0, 0.0, 10.0, 3.0))
+        );
+        assert_eq!(stored_bounds(&t, "text-1"), None);
     }
 }

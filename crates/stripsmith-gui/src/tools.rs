@@ -5,7 +5,7 @@ use std::path::Path;
 
 use stripsmith_model::{
     BarcodeProps, Bounds, Command, ElementKind, FrameProps, ImageProps, LineDirection, LineProps,
-    QrProps, TextProps,
+    QrProps, Size, SizeRule, TextProps,
 };
 
 use crate::state::{Editor, round_mm};
@@ -185,7 +185,8 @@ pub fn create(editor: &mut Editor, tool: Tool, bounds: Bounds, direction: LineDi
     };
     let cmd = Command::AddElement {
         kind,
-        bounds,
+        size: Size::<SizeRule>::fixed(bounds.width, bounds.height),
+        position: Some(bounds.position()),
         name: None,
         id: None,
         index: None,
@@ -280,10 +281,10 @@ mod tests {
     fn drag_bounds_from_points() {
         assert!(drag_bounds(Tool::Rect, (1.0, 1.0), (1.5, 1.2)).is_none());
         let (f, _) = drag_bounds(Tool::Rect, (10.0, 5.0), (4.0, 1.0)).unwrap();
-        assert_eq!((f.x, f.y, f.w, f.h), (4.0, 1.0, 6.0, 4.0));
+        assert_eq!((f.x, f.y, f.width, f.height), (4.0, 1.0, 6.0, 4.0));
         let (f, d) = drag_bounds(Tool::Line, (2.0, 3.0), (12.0, 4.0)).unwrap();
         assert_eq!(d, LineDirection::Horizontal);
-        assert_eq!((f.x, f.y, f.w, f.h), (2.0, 2.5, 10.0, 1.0));
+        assert_eq!((f.x, f.y, f.width, f.height), (2.0, 2.5, 10.0, 1.0));
         let (_, d) = drag_bounds(Tool::Line, (2.0, 3.0), (2.5, 8.0)).unwrap();
         assert_eq!(d, LineDirection::Vertical);
         let (_, d) = drag_bounds(Tool::Line, (0.0, 8.0), (6.0, 2.0)).unwrap();
@@ -293,9 +294,9 @@ mod tests {
     #[test]
     fn default_bounds_stays_printable() {
         let f = default_bounds(Tool::Qr, -3.0, 8.0, 9.9);
-        assert_eq!((f.x, f.y, f.w, f.h), (0.0, 0.0, 9.9, 9.9));
+        assert_eq!((f.x, f.y, f.width, f.height), (0.0, 0.0, 9.9, 9.9));
         let f = default_bounds(Tool::Image, 1.0, 8.0, 15.8);
-        assert_eq!((f.x, f.y, f.w, f.h), (1.0, 5.8, 10.0, 10.0));
+        assert_eq!((f.x, f.y, f.width, f.height), (1.0, 5.8, 10.0, 10.0));
         let f = default_bounds(Tool::Text, 4.04, 2.0, 9.0);
         assert_eq!((f.x, f.y), (4.0, 2.0));
     }

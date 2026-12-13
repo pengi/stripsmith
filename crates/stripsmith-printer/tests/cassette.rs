@@ -1,7 +1,7 @@
 //! Status blocks read over SNMP from a PT-P750W with three cassettes
 //! (plan.md "Cassette detection over SNMP"), and damaged blocks.
 
-use stripsmith_model::{Color, MediaKind, TapeSpec, device_profile};
+use stripsmith_model::{Cassette, Color, Material, MaterialType, device_profile};
 use stripsmith_printer::brother::status::{MediaType, Status};
 use stripsmith_printer::probe::snmp::{self, Response, Value};
 use stripsmith_printer::{PrinterState, ProbeResult, ProbeSource};
@@ -35,12 +35,18 @@ fn block_response(value: Value) -> Response {
     }
 }
 
-fn tube(width_mm: f64) -> TapeSpec {
-    TapeSpec {
-        width_mm,
-        media: MediaKind::HeatShrink,
-        tape_color: Color::White,
-        text_color: Color::Black,
+fn tube(width_mm: f64) -> Cassette {
+    tube_of(MaterialType::HeatShrink, width_mm)
+}
+
+fn tube_of(r#type: MaterialType, size: f64) -> Cassette {
+    Cassette {
+        size,
+        material: Material {
+            r#type,
+            color: Color::White,
+            text_color: Color::Black,
+        },
     }
 }
 
@@ -51,7 +57,7 @@ fn tze_241() {
     let r = idle_ipp(Some("roll_current_18x0mm"), Some(18.0)).with_cassette(Some(s));
     assert_eq!(
         r.loaded_tape,
-        Some(TapeSpec::laminated(18.0, Color::White, Color::Black))
+        Some(Cassette::laminated(18.0, Color::White, Color::Black))
     );
     assert_eq!(r.loaded_width_mm, Some(18.0));
     assert_eq!(
@@ -67,7 +73,7 @@ fn tze_621() {
     let r = idle_ipp(Some("roll_current_9x0mm"), Some(9.0)).with_cassette(Some(s));
     assert_eq!(
         r.loaded_tape,
-        Some(TapeSpec::laminated(9.0, Color::Yellow, Color::Black))
+        Some(Cassette::laminated(9.0, Color::Yellow, Color::Black))
     );
 }
 
@@ -160,8 +166,11 @@ fn malformed_blocks() {
         .with_cassette(Some(Status::decode(&b).unwrap()))
         .loaded_tape
         .unwrap();
-    assert_eq!(t.tape_color, Color::Other("tape colour 77h".into()));
-    assert_eq!(t.media, MediaKind::Other("media type 05h".into()));
+    assert_eq!(t.material.color, Color::Other("tape colour 77h".into()));
+    assert_eq!(
+        t.material.r#type,
+        MaterialType::Other("media type 05h".into())
+    );
 }
 
 /// A block whose model code the tables lack is read with the configured
@@ -205,9 +214,6 @@ fn e560bt_tube() {
     let r = idle_ipp(None, None).with_cassette(Some(s));
     assert_eq!(
         r.loaded_tape,
-        Some(TapeSpec {
-            media: MediaKind::HeatShrink3To1,
-            ..tube(5.2)
-        })
+        Some(tube_of(MaterialType::HeatShrink3To1, 5.2))
     );
 }

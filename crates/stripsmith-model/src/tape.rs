@@ -3,8 +3,6 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::profile::DeviceProfile;
-
 /// Widths closer than this count as equal; catalogue widths such as 3.5 mm
 /// arrive from JSON and from printer status as slightly different floats.
 pub const WIDTH_TOLERANCE_MM: f64 = 0.05;
@@ -14,55 +12,91 @@ pub fn widths_match(a_mm: f64, b_mm: f64) -> bool {
     (a_mm - b_mm).abs() < WIDTH_TOLERANCE_MM
 }
 
-/// Tape cassette: nominal width, media and colours.
+/// Tape cassette: nominal size and material. A printer reports the loaded
+/// cassette this way; catalogue products and the target of a tape template
+/// are described the same way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TapeSpec {
-    /// Nominal tape width in mm (e.g. 12.0).
-    pub width_mm: f64,
-    /// Tape material.
+pub struct Cassette {
+    /// Nominal tape size across the feed in mm (e.g. 12).
+    pub size: f64,
     #[serde(default)]
-    pub media: MediaKind,
-    /// Background colour of the tape.
-    #[serde(default = "Color::white")]
-    pub tape_color: Color,
-    /// Colour the printer produces (ink of the cassette).
-    #[serde(default = "Color::black")]
-    pub text_color: Color,
+    pub material: Material,
 }
 
-impl Default for TapeSpec {
+impl Default for Cassette {
     fn default() -> Self {
         Self::laminated(12.0, Color::White, Color::Black)
     }
 }
 
-impl TapeSpec {
-    /// Returns a laminated tape spec.
-    pub fn laminated(width_mm: f64, tape_color: Color, text_color: Color) -> Self {
+impl Cassette {
+    /// Returns a laminated cassette of tape colour `color` and text colour
+    /// `text_color`.
+    pub fn laminated(size: f64, color: Color, text_color: Color) -> Self {
         Self {
-            width_mm,
-            media: MediaKind::Laminated,
-            tape_color,
-            text_color,
+            size,
+            material: Material {
+                r#type: MaterialType::Laminated,
+                color,
+                text_color,
+            },
         }
+    }
+
+    /// Returns the geometry family of the material.
+    pub fn family(&self) -> TapeFamily {
+        self.material.r#type.family()
+    }
+
+    /// Returns whether both hold the same tape: sizes within rounding,
+    /// material equal.
+    pub fn same(&self, other: &Cassette) -> bool {
+        widths_match(self.size, other.size) && self.material == other.material
     }
 }
 
-impl fmt::Display for TapeSpec {
+impl fmt::Display for Cassette {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = &self.material;
         write!(
             f,
             "{} mm {}, {} on {}",
-            self.width_mm, self.media, self.text_color, self.tape_color
+            self.size, m.r#type, m.text_color, m.color
         )
     }
 }
 
-/// Tape material. The mapping from printer status codes lives in the driver.
+/// Material of the media and the colours it prints in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Material {
+    /// Material type.
+    #[serde(default)]
+    pub r#type: MaterialType,
+    /// Background colour of the media.
+    #[serde(default = "Color::white")]
+    pub color: Color,
+    /// Colour the printer produces (ink of the cassette).
+    #[serde(default = "Color::black")]
+    pub text_color: Color,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            r#type: MaterialType::default(),
+            color: Color::White,
+            text_color: Color::Black,
+        }
+    }
+}
+
+/// Material type of the media. The mapping from printer status codes lives
+/// in the driver.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum MediaKind {
+pub enum MaterialType {
     #[default]
     Laminated,
     NonLaminated,
@@ -74,24 +108,26 @@ pub enum MediaKind {
     HeatShrink3To1,
     FlexibleId,
     Satin,
-    /// Media without a variant here, by its vendor name.
+    /// Paper labels and pages.
+    Paper,
+    /// Material without a variant here, by its vendor name.
     Other(String),
 }
 
-impl MediaKind {
+impl MaterialType {
     /// Returns whether the printer can half cut this media.
     pub fn supports_half_cut(&self) -> bool {
         // TODO(hardware): verify whether FlexibleId and Satin (laminated TZe
         // variants) accept half cut.
-        matches!(self, MediaKind::Laminated)
+        matches!(self, MaterialType::Laminated)
     }
 
     /// Returns the geometry family of the media: tubes have their own
     /// width tables, every other media uses the tape table.
     pub fn family(&self) -> TapeFamily {
         match self {
-            MediaKind::HeatShrink => TapeFamily::HeatShrink2To1,
-            MediaKind::HeatShrink3To1 => TapeFamily::HeatShrink3To1,
+            MaterialType::HeatShrink => TapeFamily::HeatShrink2To1,
+            MaterialType::HeatShrink3To1 => TapeFamily::HeatShrink3To1,
             _ => TapeFamily::Tape,
         }
     }
@@ -129,17 +165,18 @@ impl fmt::Display for TapeFamily {
     }
 }
 
-impl fmt::Display for MediaKind {
+impl fmt::Display for MaterialType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
-            MediaKind::Laminated => "laminated",
-            MediaKind::NonLaminated => "non-laminated",
-            MediaKind::Fabric => "fabric",
-            MediaKind::HeatShrink => "heat-shrink 2:1",
-            MediaKind::HeatShrink3To1 => "heat-shrink 3:1",
-            MediaKind::FlexibleId => "flexible ID",
-            MediaKind::Satin => "satin",
-            MediaKind::Other(name) => name,
+            MaterialType::Laminated => "laminated",
+            MaterialType::NonLaminated => "non-laminated",
+            MaterialType::Fabric => "fabric",
+            MaterialType::HeatShrink => "heat-shrink 2:1",
+            MaterialType::HeatShrink3To1 => "heat-shrink 3:1",
+            MaterialType::FlexibleId => "flexible ID",
+            MaterialType::Satin => "satin",
+            MaterialType::Paper => "paper",
+            MaterialType::Other(name) => name,
         };
         f.write_str(s)
     }
@@ -267,46 +304,21 @@ impl fmt::Display for Color {
     }
 }
 
-/// Tape attributes a template enforces against the loaded tape. Width is
-/// always enforced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Requirements {
-    #[serde(default = "yes")]
-    pub enforce_media: bool,
-    #[serde(default = "yes")]
-    pub enforce_tape_color: bool,
-    #[serde(default = "yes")]
-    pub enforce_text_color: bool,
-}
-
-fn yes() -> bool {
-    true
-}
-
-impl Default for Requirements {
-    fn default() -> Self {
-        Self {
-            enforce_media: true,
-            enforce_tape_color: true,
-            enforce_text_color: true,
-        }
-    }
-}
-
-/// One attribute in which the loaded tape differs from the target.
+/// One attribute in which the loaded cassette differs from the target.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "attribute", rename_all = "snake_case")]
 pub enum TapeMismatch {
-    Width {
-        expected_mm: f64,
-        loaded_mm: f64,
+    /// Another print width: the size or the material family differs in the
+    /// pin table.
+    Size {
+        expected: f64,
+        loaded: f64,
     },
-    Media {
-        expected: MediaKind,
-        loaded: MediaKind,
+    MaterialType {
+        expected: MaterialType,
+        loaded: MaterialType,
     },
-    TapeColor {
+    Color {
         expected: Color,
         loaded: Color,
     },
@@ -319,17 +331,13 @@ pub enum TapeMismatch {
 impl fmt::Display for TapeMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TapeMismatch::Width {
-                expected_mm,
-                loaded_mm,
-            } => write!(
-                f,
-                "Expected tape width {expected_mm} mm, loaded {loaded_mm} mm"
-            ),
-            TapeMismatch::Media { expected, loaded } => {
-                write!(f, "Expected {expected} media, loaded {loaded}")
+            TapeMismatch::Size { expected, loaded } => {
+                write!(f, "Expected tape size {expected} mm, loaded {loaded} mm")
             }
-            TapeMismatch::TapeColor { expected, loaded } => {
+            TapeMismatch::MaterialType { expected, loaded } => {
+                write!(f, "Expected {expected} material, loaded {loaded}")
+            }
+            TapeMismatch::Color { expected, loaded } => {
                 write!(f, "Expected {expected} tape, loaded {loaded}")
             }
             TapeMismatch::TextColor { expected, loaded } => {
@@ -342,67 +350,9 @@ impl fmt::Display for TapeMismatch {
 impl TapeMismatch {
     /// Returns whether a print may proceed on the loaded tape when the user
     /// accepts the difference. Another print width misplaces the content,
-    /// so it never may; media and colours only change the look.
+    /// so it never may; material and colours only change the look.
     pub fn is_overridable(&self) -> bool {
-        !matches!(self, TapeMismatch::Width { .. })
-    }
-}
-
-impl Requirements {
-    /// Returns the attributes in which `loaded` differs from `target` on
-    /// `profile`: the print width always (see
-    /// [`DeviceProfile::same_print_width`]), media and colours when
-    /// enforced. A tube with the print width of a flat tape differs only
-    /// in media.
-    pub fn mismatches(
-        &self,
-        profile: &DeviceProfile,
-        target: &TapeSpec,
-        loaded: &TapeSpec,
-    ) -> Vec<TapeMismatch> {
-        let mut out = Vec::new();
-        if !profile.same_print_width(target, loaded) {
-            out.push(TapeMismatch::Width {
-                expected_mm: target.width_mm,
-                loaded_mm: loaded.width_mm,
-            });
-        }
-        if self.enforce_media && target.media != loaded.media {
-            out.push(TapeMismatch::Media {
-                expected: target.media.clone(),
-                loaded: loaded.media.clone(),
-            });
-        }
-        if self.enforce_tape_color && target.tape_color != loaded.tape_color {
-            out.push(TapeMismatch::TapeColor {
-                expected: target.tape_color.clone(),
-                loaded: loaded.tape_color.clone(),
-            });
-        }
-        if self.enforce_text_color && target.text_color != loaded.text_color {
-            out.push(TapeMismatch::TextColor {
-                expected: target.text_color.clone(),
-                loaded: loaded.text_color.clone(),
-            });
-        }
-        out
-    }
-
-    /// Describes the tape to switch to, naming only enforced attributes.
-    pub fn describe_target(&self, target: &TapeSpec) -> String {
-        let mut s = format!("{} mm", target.width_mm);
-        if self.enforce_media {
-            s.push_str(&format!(" {}", target.media));
-        }
-        match (self.enforce_text_color, self.enforce_tape_color) {
-            (true, true) => {
-                s.push_str(&format!(", {} on {}", target.text_color, target.tape_color))
-            }
-            (true, false) => s.push_str(&format!(", {} text", target.text_color)),
-            (false, true) => s.push_str(&format!(", {} tape", target.tape_color)),
-            (false, false) => {}
-        }
-        s
+        !matches!(self, TapeMismatch::Size { .. })
     }
 }
 
@@ -411,90 +361,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mismatches_respect_flags() {
-        let target = TapeSpec::laminated(12.0, Color::White, Color::Black);
-        let loaded = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
-        let p = crate::pt_p750w();
-        let strict = Requirements::default();
-        assert_eq!(strict.mismatches(&p, &target, &loaded).len(), 1);
-        let relaxed = Requirements {
-            enforce_tape_color: false,
-            ..Requirements::default()
-        };
-        assert!(relaxed.mismatches(&p, &target, &loaded).is_empty());
-        let wide = TapeSpec::laminated(24.0, Color::White, Color::Black);
-        assert!(matches!(
-            relaxed.mismatches(&p, &target, &wide)[0],
-            TapeMismatch::Width { .. }
-        ));
-    }
-
-    #[test]
-    fn mismatch_levels() {
-        let p = crate::pt_p750w();
-        let target = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
-        let strict = Requirements::default();
-        let relaxed = Requirements {
-            enforce_media: false,
-            enforce_tape_color: false,
-            enforce_text_color: false,
-        };
-        let overridable = |r: &Requirements, target: &TapeSpec, loaded: &TapeSpec| {
-            r.mismatches(&p, target, loaded)
-                .iter()
-                .map(TapeMismatch::is_overridable)
-                .collect::<Vec<_>>()
-        };
-
-        // Media and colours: overridable, and only when enforced.
-        let fabric = TapeSpec {
-            media: MediaKind::Fabric,
-            ..TapeSpec::laminated(12.0, Color::White, Color::Red)
-        };
-        assert_eq!(overridable(&strict, &target, &fabric), [true, true, true]);
-        assert!(relaxed.mismatches(&p, &target, &fabric).is_empty());
-        assert_eq!(
-            strict.mismatches(&p, &target, &fabric)[1].to_string(),
-            "Expected yellow tape, loaded white"
-        );
-
-        // Print width: refused, whatever the flags.
-        let narrow = TapeSpec::laminated(9.0, Color::Yellow, Color::Black);
-        assert_eq!(overridable(&relaxed, &target, &narrow), [false]);
-
-        // HS 17.7 mm prints 106 pins, 18 mm tape 112: another print width.
-        let tube = |media, width| TapeSpec {
-            media,
-            ..TapeSpec::laminated(width, Color::White, Color::Black)
-        };
-        let t18 = TapeSpec::laminated(18.0, Color::White, Color::Black);
-        assert!(matches!(
-            relaxed.mismatches(&p, &t18, &tube(MediaKind::HeatShrink, 17.7))[..],
-            [TapeMismatch::Width { .. }]
-        ));
-        // HS 2:1 23.6 mm and 24 mm tape share pins 0..128: only the media
-        // differs, and only when enforced.
-        let t24 = TapeSpec::laminated(24.0, Color::White, Color::Black);
-        let hs24 = tube(MediaKind::HeatShrink, 23.6);
-        assert!(relaxed.mismatches(&p, &t24, &hs24).is_empty());
-        assert_eq!(overridable(&strict, &t24, &hs24), [true]);
-        // HS 3:1 11.2 mm prints like 9 mm tape.
-        let t9 = TapeSpec::laminated(9.0, Color::White, Color::Black);
-        assert!(
-            relaxed
-                .mismatches(&p, &t9, &tube(MediaKind::HeatShrink3To1, 11.2))
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn colour_serialization() {
         assert_eq!(
             serde_json::to_string(&Color::LightBlue).unwrap(),
             "\"light_blue\""
         );
         assert_eq!(
-            serde_json::to_string(&MediaKind::HeatShrink3To1).unwrap(),
+            serde_json::to_string(&MaterialType::HeatShrink3To1).unwrap(),
             "\"heat_shrink_3to1\""
         );
         let other: Color = serde_json::from_str(r#"{"other":"mint"}"#).unwrap();
@@ -524,14 +397,17 @@ mod tests {
 
     #[test]
     fn media_families() {
-        assert_eq!(MediaKind::Laminated.family(), TapeFamily::Tape);
-        assert_eq!(MediaKind::Other("x".into()).family(), TapeFamily::Tape);
-        assert_eq!(MediaKind::HeatShrink.family(), TapeFamily::HeatShrink2To1);
+        assert_eq!(MaterialType::Laminated.family(), TapeFamily::Tape);
+        assert_eq!(MaterialType::Other("x".into()).family(), TapeFamily::Tape);
         assert_eq!(
-            MediaKind::HeatShrink3To1.family(),
+            MaterialType::HeatShrink.family(),
+            TapeFamily::HeatShrink2To1
+        );
+        assert_eq!(
+            MaterialType::HeatShrink3To1.family(),
             TapeFamily::HeatShrink3To1
         );
-        assert!(MediaKind::HeatShrink3To1.is_heat_shrink());
-        assert!(!MediaKind::NonLaminated.is_heat_shrink());
+        assert!(MaterialType::HeatShrink3To1.is_heat_shrink());
+        assert!(!MaterialType::NonLaminated.is_heat_shrink());
     }
 }

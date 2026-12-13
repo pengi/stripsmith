@@ -11,6 +11,10 @@ pub enum RenderError {
     /// Placeholder binding failed.
     #[error(transparent)]
     Bind(#[from] ModelError),
+    /// Media the render path does not support: labels, vertical tape,
+    /// tape without the `brother_ptouch` system.
+    #[error(transparent)]
+    Media(ModelError),
     #[error("[render error]: Unsupported tape width {width_mm} mm for device `{device}`")]
     UnsupportedTapeWidth { width_mm: f64, device: String },
     #[error("[render error]: Invalid label length {length_mm} mm, expected positive length")]

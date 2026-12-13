@@ -156,7 +156,7 @@ impl BrotherPt {
             warnings.push(format!("Printer reports {}", describe_reasons(&warn)));
         }
         if let Some(loaded) = &status.loaded_tape {
-            let (expected, loaded) = (job_family(opts), loaded.media.family());
+            let (expected, loaded) = (job_family(opts), loaded.family());
             if expected != loaded {
                 return Err(Error::FamilyMismatch { expected, loaded });
             }

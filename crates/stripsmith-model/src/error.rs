@@ -14,12 +14,20 @@ pub enum ModelError {
     EmptyElementId,
     #[error("[model error]: Expected frame, got `{0}`")]
     NotAFrame(String),
-    #[error("[model error]: Invalid children of `{0}`, expected frame")]
-    ChildrenOutsideFrame(String),
     #[error("[model error]: Cannot change kind of frame `{0}` with children: ungroup first")]
     FrameHasChildren(String),
-    #[error("[model error]: Invalid rotation of frame `{0}`, expected r0")]
-    FrameRotation(String),
+    #[error("[model error]: Cannot change children of `{0}` through its kind")]
+    ChildrenInKind(String),
+    #[error("[model error]: Cannot switch layout of `{0}` through its kind: use set_layout")]
+    LayoutInKind(String),
+    #[error("[model error]: Missing position of `{0}`, expected in free parent")]
+    MissingPosition(String),
+    #[error("[model error]: Invalid position of `{0}`, parent has auto layout")]
+    AutoPlaced(String),
+    #[error("[model error]: Invalid fill size of `{0}`, parent without auto layout")]
+    FillOutsideLayout(String),
+    #[error("[model error]: Missing bounds of `{0}`, size depends on layout")]
+    MissingBounds(String),
     #[error("[model error]: Missing element ids, expected at least one")]
     EmptySelection,
     #[error("[model error]: Expected sibling elements for group")]
@@ -42,10 +50,16 @@ pub enum ModelError {
     InvalidProperties { target: String, reason: String },
     #[error("[model error]: Invalid {what}: {reason}")]
     InvalidValue { what: String, reason: String },
-    #[error("[model error]: Unsupported resolution {dpi} dpi, expected {expected}")]
-    UnsupportedResolution { dpi: u32, expected: String },
-    #[error("[model error]: Unsupported tape width {width_mm} mm at {dpi} dpi")]
-    UnsupportedTapeWidth { width_mm: f64, dpi: u32 },
+    #[error("[model error]: Unsupported resolution {resolution} dpi, expected {expected}")]
+    UnsupportedResolution { resolution: u32, expected: String },
+    #[error("[model error]: Unsupported tape size {size} mm at {resolution} dpi")]
+    UnsupportedTapeSize { size: f64, resolution: u32 },
+    #[error("[media error]: Unsupported media `{0}`, expected `tape`")]
+    UnsupportedMedia(&'static str),
+    #[error("[media error]: Unsupported orientation `{0}`, expected `horizontal`")]
+    UnsupportedOrientation(&'static str),
+    #[error("[media error]: Missing media system, expected `brother_ptouch`")]
+    MissingSystem,
     #[error("[model error]: Cannot apply batch step {step}: {source}")]
     BatchStep {
         step: usize,

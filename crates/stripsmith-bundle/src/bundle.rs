@@ -4,8 +4,8 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use stripsmith_model::{DEFAULT_DPI, ElementKind, Template, device_profile};
+use serde_json::Value;
+use stripsmith_model::{ElementKind, Template};
 
 use crate::error::{BundleError, Result};
 use crate::io::{self, Entries, Limits};
@@ -14,12 +14,9 @@ use crate::io::{self, Entries, Limits};
 pub const MIMETYPE: &str = "application/vnd.stripsmith.template+zip";
 /// Value of `manifest.json` field `format`.
 pub const FORMAT_NAME: &str = "stripsmith-template";
-/// Highest `format_version` this crate reads and the one it writes.
-///
-/// - 1: the template names a printer model (`device`, a profile id).
-/// - 2: the template states its resolution (`dpi`) instead.
-/// - 3: element tree (`children`), `frame` kind in place of `rect`,
-///   `sizing`, element geometry `bounds`.
+/// The `format_version` this crate reads and writes: element tree, `frame`
+/// kind, size rules and auto layout, names without units. Earlier versions
+/// are not read.
 pub const FORMAT_VERSION: u32 = 3;
 
 const MANIFEST: &str = "manifest.json";
@@ -222,7 +219,7 @@ impl Bundle {
     fn referenced_assets(&self) -> Vec<(String, bool)> {
         self.template
             .walk()
-            .filter_map(|n| match &n.element.kind {
+            .filter_map(|n| match n.element.kind() {
                 ElementKind::Image(i) => Some((
                     i.asset.clone(),
                     i.asset.contains("{{") || i.asset.contains("{%"),
@@ -251,10 +248,7 @@ impl Bundle {
             .ok_or_else(|| {
                 BundleError::MissingEntry(format!("{MANIFEST} field `format_version`"))
             })?;
-        if version == 0 {
-            return Err(BundleError::InvalidVersion(version));
-        }
-        if version > u64::from(FORMAT_VERSION) {
+        if version != u64::from(FORMAT_VERSION) {
             return Err(BundleError::UnsupportedVersion {
                 found: version,
                 supported: FORMAT_VERSION,
@@ -269,11 +263,8 @@ impl Bundle {
         let raw = entries
             .remove(&manifest.main)
             .ok_or_else(|| BundleError::MissingEntry(manifest.main.clone()))?;
-        let value: Value =
-            serde_json::from_slice(&raw).map_err(|e| BundleError::json(&manifest.main, e))?;
-        let value = migrate(value, manifest.format_version)?;
         let template: Template =
-            serde_json::from_value(value).map_err(|e| BundleError::json(&manifest.main, e))?;
+            serde_json::from_slice(&raw).map_err(|e| BundleError::json(&manifest.main, e))?;
 
         let mut bundle = Self::new(template);
         bundle.manifest = manifest;
@@ -321,112 +312,10 @@ fn to_pretty(entry: &str, value: &impl Serialize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Upgrades a template JSON value from format version `from` to the current
-/// version, one version step at a time.
-pub fn migrate(mut value: Value, from: u32) -> Result<Value> {
-    match from {
-        0 => return Err(BundleError::InvalidVersion(0)),
-        n if n > FORMAT_VERSION => {
-            return Err(BundleError::UnsupportedVersion {
-                found: u64::from(n),
-                supported: FORMAT_VERSION,
-            });
-        }
-        _ => {}
-    }
-    if from < 2 {
-        device_to_dpi(&mut value);
-    }
-    // Version 2 → 3: a flat element list is a valid tree. The element
-    // renames below apply to every version, because files saved during the
-    // development of version 3 already carry version 3 with the old names.
-    for_each_element(&mut value, &mut |e| {
-        frame_to_bounds(e);
-        rect_and_group_to_frame(e);
-    });
-    Ok(value)
-}
-
-/// Calls `f` on every element object of a template value, in `elements`
-/// and, recursively, in each element's `children`.
-fn for_each_element(template: &mut Value, f: &mut impl FnMut(&mut Map<String, Value>)) {
-    fn walk(list: Option<&mut Value>, f: &mut impl FnMut(&mut Map<String, Value>)) {
-        let Some(Value::Array(items)) = list else {
-            return;
-        };
-        for item in items {
-            if let Value::Object(e) = item {
-                f(e);
-                walk(e.get_mut("children"), f);
-            }
-        }
-    }
-    walk(template.get_mut("elements"), f);
-}
-
-/// Renames the element geometry key `frame` to `bounds`, unless `bounds`
-/// is already present.
-fn frame_to_bounds(e: &mut Map<String, Value>) {
-    if !e.contains_key("bounds")
-        && let Some(bounds) = e.remove("frame")
-    {
-        e.insert("bounds".to_owned(), bounds);
-    }
-}
-
-/// Version 1 → 2: replaces the printer model `device` with the normal-mode
-/// resolution of that model. An absent or unknown model gets
-/// [`DEFAULT_DPI`], the resolution of every model version 1 supported.
-fn device_to_dpi(value: &mut Value) {
-    let Value::Object(obj) = value else {
-        return;
-    };
-    let dpi = obj
-        .remove("device")
-        .as_ref()
-        .and_then(Value::as_str)
-        .and_then(device_profile)
-        .map_or(DEFAULT_DPI, |p| p.dpi());
-    obj.entry("dpi").or_insert_with(|| Value::from(dpi));
-}
-
-/// Merges the kinds `rect` and `group` into `frame`, keeping ids. A rect
-/// keeps its look: its default outline of 0.3 mm becomes explicit, since a
-/// frame's default is none, and its rotation, which never changed how a
-/// rect drew and which a frame does not allow, becomes `r0`.
-fn rect_and_group_to_frame(e: &mut Map<String, Value>) {
-    let Some(Value::Object(kind)) = e.get_mut("kind") else {
-        return;
-    };
-    let rect = match kind.get("type").and_then(Value::as_str) {
-        Some("group") => false,
-        Some("rect") => true,
-        _ => return,
-    };
-    kind.insert("type".to_owned(), Value::from("frame"));
-    if !rect {
-        return;
-    }
-    kind.entry("stroke_mm").or_insert_with(|| Value::from(0.3));
-    if let Some(Value::Object(bounds)) = e.get_mut("bounds")
-        && bounds.get("rotation").is_some_and(|r| r != "r0")
-    {
-        bounds.insert("rotation".to_owned(), Value::from("r0"));
-    }
-}
-
 /// Loads a bare `.json` template file without a bundle around it. A bare
-/// file carries no format version: a `device` field marks version 1.
+/// file carries no format version; it parses as the current one.
 pub fn load_template_json(path: impl AsRef<Path>) -> Result<Template> {
     let path = path.as_ref();
     let raw = fs::read(path).map_err(|e| BundleError::io(path, e))?;
-    let name = path.display().to_string();
-    let value: Value = serde_json::from_slice(&raw).map_err(|e| BundleError::json(&name, e))?;
-    let version = if value.get("device").is_some() {
-        1
-    } else {
-        FORMAT_VERSION
-    };
-    let value = migrate(value, version)?;
-    serde_json::from_value(value).map_err(|e| BundleError::json(&name, e))
+    serde_json::from_slice(&raw).map_err(|e| BundleError::json(path.display().to_string(), e))
 }

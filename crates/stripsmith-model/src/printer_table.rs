@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::media::{MediaEntry, MediaSeries};
+use crate::media_table::{MediaEntry, MediaSeries};
 use crate::profile::{
     DeviceProfile, DotLimits, DotRange, PrinterFamily, ProfileWarning, RasterCommand,
     RasterProtocol, StatusByteKind, TapeWidth, TubeWidth, dots_to_mm, supported_tapes,
@@ -556,7 +556,7 @@ pub(crate) fn builtin_profiles() -> Result<Vec<DeviceProfile>, String> {
     build_profiles(
         parse_models(MODELS_CSV)?,
         &parse_widths(WIDTHS_CSV)?,
-        crate::media::media_table(),
+        crate::media_table::media_table(),
     )
 }
 
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(models().len(), data_lines(MODELS_CSV));
         assert_eq!(widths().len(), data_lines(WIDTHS_CSV));
         assert_eq!(media().len(), data_lines(MEDIA_CSV));
-        assert_eq!(crate::media::media_table(), media());
+        assert_eq!(crate::media_table::media_table(), media());
         let profiles = builtin_profiles().unwrap();
         assert_eq!(profiles.len(), 13);
         let families: HashSet<_> = profiles.iter().map(|p| p.family).collect();
@@ -744,10 +744,18 @@ mod tests {
         }
         let p910 = profile("PT-P910BT");
         assert!(p910.tube_widths.is_empty());
-        assert!(p910.catalogue.iter().all(|t| !t.media.is_heat_shrink()));
+        assert!(
+            p910.catalogue
+                .iter()
+                .all(|t| !t.material.r#type.is_heat_shrink())
+        );
         assert_eq!(p910.tape_widths.len(), 7);
         let p950 = profile("PT-P950NW");
-        assert!(p950.catalogue.iter().any(|t| t.media.is_heat_shrink()));
+        assert!(
+            p950.catalogue
+                .iter()
+                .any(|t| t.material.r#type.is_heat_shrink())
+        );
     }
 
     #[test]

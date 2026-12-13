@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Id, Modal, RichText, ViewportCommand};
-use stripsmith_model::{DEFAULT_DPI, device_profiles, resolutions};
+use stripsmith_model::{DEFAULT_RESOLUTION, device_profiles, resolutions};
 
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor};
 use crate::theme;
@@ -67,7 +67,11 @@ pub fn request(ctx: &egui::Context, editor: &mut Editor, files: &mut FileState, 
 fn perform(ctx: &egui::Context, editor: &mut Editor, files: &mut FileState, action: Action) {
     match action {
         Action::New => {
-            let width = editor.template().tape.width_mm;
+            let width = editor
+                .template()
+                .media
+                .as_tape()
+                .map_or(0.0, |tape| tape.size);
             files.new_dialog = Some(NewDialog {
                 name: UNTITLED.to_owned(),
                 width_mm: if width > 0.0 {
@@ -75,7 +79,7 @@ fn perform(ctx: &egui::Context, editor: &mut Editor, files: &mut FileState, acti
                 } else {
                     DEFAULT_TAPE_WIDTH_MM
                 },
-                dpi: files.printer_dpi.unwrap_or(DEFAULT_DPI),
+                dpi: files.printer_dpi.unwrap_or(DEFAULT_RESOLUTION),
             });
         }
         Action::Open => {
@@ -217,8 +221,11 @@ pub fn create(editor: &mut Editor, dialog: &NewDialog) {
     } else {
         dialog.name.trim()
     };
-    let id = editor.ws().new_document(dialog.width_mm, dialog.dpi, name);
-    editor.switch_to(id);
+    let created = editor.ws().new_document(dialog.width_mm, dialog.dpi, name);
+    match created {
+        Ok(id) => editor.switch_to(id),
+        Err(e) => editor.report(e),
+    }
 }
 
 pub(crate) fn dialog_frame(ctx: &egui::Context) -> egui::Frame {

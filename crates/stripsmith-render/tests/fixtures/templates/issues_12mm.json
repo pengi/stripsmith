@@ -1,17 +1,11 @@
 {
   "name": "Issues",
-  "tape": { "width_mm": 12.0, "media": "laminated", "tape_color": "black", "text_color": "white" },
-  "length": { "mode": "auto", "min_mm": 0.0 },
-  "margins": { "leading_mm": 2.0, "trailing_mm": 2.0 },
-  "fields": [ { "name": "code", "default": "40063813339X" } ],
+  "media": {"type": "tape", "size": 12.0, "printable": {"size": 9.87}, "length": {"mode": "auto", "min": 0.0}, "margins": {"leading": 2.0, "trailing": 2.0}, "material": {"type": "laminated", "color": "black", "text_color": "white"}, "system": {"type": "brother_ptouch"}},
+  "fields": [{"name": "code", "when_missing": {"default": "40063813339X"}}],
   "elements": [
-    { "id": "barcode-1", "bounds": { "x": 0, "y": 0, "w": 30, "h": 9.8 },
-      "kind": { "type": "barcode", "symbology": "ean13", "data": "{{ code }}", "show_text": true } },
-    { "id": "image-1", "bounds": { "x": 31, "y": 0, "w": 9.8, "h": 9.8 },
-      "kind": { "type": "image", "asset": "assets/missing.png" } },
-    { "id": "barcode-2", "bounds": { "x": 42, "y": 0, "w": 10, "h": 9.8 },
-      "kind": { "type": "barcode", "symbology": "code128", "data": "TOO-LONG-FOR-FRAME", "show_text": false } },
-    { "id": "text-1", "bounds": { "x": 53, "y": 0, "w": 20, "h": 9.8 },
-      "kind": { "type": "text", "content": "Fallback", "font": { "family": "No Such Font", "weight": 400, "italic": false }, "size": { "mode": "fit_frame", "max_pt": 72 } } }
+    {"id": "barcode-1", "position": {"x": 0, "y": 0}, "size": {"width": 30, "height": 9.8}, "kind": {"type": "barcode", "data": "{{ code }}", "symbology": "ean13", "show_text": true}},
+    {"id": "image-1", "position": {"x": 31, "y": 0}, "size": {"width": 9.8, "height": 9.8}, "kind": {"type": "image", "asset": "assets/missing.png"}},
+    {"id": "barcode-2", "position": {"x": 42, "y": 0}, "size": {"width": 10, "height": 9.8}, "kind": {"type": "barcode", "data": "TOO-LONG-FOR-FRAME", "symbology": "code128", "show_text": false}},
+    {"id": "text-1", "position": {"x": 53, "y": 0}, "size": {"width": 20, "height": 9.8}, "kind": {"type": "text", "content": "Fallback", "font": {"family": "No Such Font", "weight": 400, "italic": false}, "size": {"mode": "fit_box", "max": 72}}}
   ]
 }

@@ -18,8 +18,8 @@ use stripsmith_gui::data_panel::DataDialog;
 use stripsmith_gui::products::ProductsState;
 use stripsmith_gui::toasts::Level;
 use stripsmith_model::{
-    Color, Command, ElementKind, Field, FontRef, MediaKind, Requirements, TapeChoices, TapeProduct,
-    TapeSpec, builtin_products,
+    Cassette, Color, Command, ElementKind, EnforceMaterial, Field, FontRef, Material, MaterialType,
+    TapeChoices, TapeProduct, builtin_products,
 };
 
 /// Directory of the bundled UI fonts; tests use Inter as a second family.
@@ -28,7 +28,14 @@ fn ui_fonts_dir() -> PathBuf {
 }
 
 fn text_font(h: &Harness<'_, StripsmithApp>) -> FontRef {
-    match &h.state().editor.template().element("text-1").unwrap().kind {
+    match h
+        .state()
+        .editor
+        .template()
+        .element("text-1")
+        .unwrap()
+        .kind()
+    {
         ElementKind::Text(t) => t.font.clone(),
         _ => panic!("text-1 is text"),
     }
@@ -124,14 +131,14 @@ fn products() -> ProductsState {
         TapeProduct::new(
             "TEST-9",
             9.0,
-            MediaKind::Laminated,
+            MaterialType::Laminated,
             Color::Yellow,
             Color::Black,
         ),
         TapeProduct::new(
             "TEST-36",
             36.0,
-            MediaKind::Laminated,
+            MaterialType::Laminated,
             Color::White,
             Color::Black,
         ),
@@ -167,26 +174,26 @@ fn product_pick_sets_tape_and_scales_with_layout() {
 
     // "Scale layout" is on by default: the layout follows the 9 mm tape.
     pick_product(&mut h, "TEST-9");
-    let tape = h.state().editor.template().tape.clone();
-    assert_eq!(tape.width_mm, 9.0);
-    assert_eq!(tape.tape_color, Color::Yellow);
-    assert!(bounds_of(&h, "text-1").h < bounds.h, "scaled");
+    let picked = tape(&h);
+    assert_eq!(picked.size, 9.0);
+    assert_eq!(picked.material.color, Color::Yellow);
+    assert!(bounds_of(&h, "text-1").height < bounds.height, "scaled");
     assert_eq!(undo_len(&h), 1);
     h.get_by_label("Undo (Ctrl+Z)").click();
     h.run();
-    assert_eq!(h.state().editor.template().tape.width_mm, 12.0);
+    assert_eq!(tape(&h).size, 12.0);
     assert_eq!(bounds_of(&h, "text-1"), bounds);
 
     h.get_by_label("Scale layout").click();
     h.run();
     pick_product(&mut h, "TEST-9");
-    assert_eq!(h.state().editor.template().tape.width_mm, 9.0);
+    assert_eq!(tape(&h).size, 9.0);
     assert_eq!(bounds_of(&h, "text-1"), bounds, "set tape only");
 
     // The P750W prints no 36 mm tape: shown, but not selectable.
     let steps = undo_len(&h);
     pick_product(&mut h, "TEST-36");
-    assert_eq!(h.state().editor.template().tape.width_mm, 9.0);
+    assert_eq!(tape(&h).size, 9.0);
     assert_eq!(undo_len(&h), steps);
     assert!(
         h.state().editor.toasts.errors().is_empty(),
@@ -195,8 +202,19 @@ fn product_pick_sets_tape_and_scales_with_layout() {
     );
 }
 
-fn tape(h: &Harness<'_, StripsmithApp>) -> TapeSpec {
-    h.state().editor.template().tape.clone()
+fn tape(h: &Harness<'_, StripsmithApp>) -> Cassette {
+    tape_of(h).cassette()
+}
+
+fn cassette(size: f64, r#type: MaterialType, color: Color, text_color: Color) -> Cassette {
+    Cassette {
+        size,
+        material: Material {
+            r#type,
+            color,
+            text_color,
+        },
+    }
 }
 
 /// Returns the tape selector's dropdown `label`; "Tape colour" also names
@@ -242,12 +260,7 @@ fn type_change_takes_closest_width_and_offered_colours() {
     h.run();
     h.get_by_label("Black on Yellow").click();
     h.run();
-    let lam = |w, tape| TapeSpec {
-        width_mm: w,
-        media: MediaKind::Laminated,
-        tape_color: tape,
-        text_color: Color::Black,
-    };
+    let lam = |w, tape| cassette(w, MaterialType::Laminated, tape, Color::Black);
     assert_eq!(tape(&h), lam(12.0, Color::Yellow));
     assert_eq!(shown(&h, "Tape product"), "TZe-631");
 
@@ -255,10 +268,7 @@ fn type_change_takes_closest_width_and_offered_colours() {
     choose(&mut h, "Tape type", "Flexible ID");
     assert_eq!(
         tape(&h),
-        TapeSpec {
-            media: MediaKind::FlexibleId,
-            ..lam(12.0, Color::Yellow)
-        }
+        cassette(12.0, MaterialType::FlexibleId, Color::Yellow, Color::Black)
     );
     assert_eq!(shown(&h, "Tape type"), "Flex ID");
     assert_eq!(shown(&h, "Tape product"), "TZe-FX631");
@@ -267,10 +277,7 @@ fn type_change_takes_closest_width_and_offered_colours() {
     choose(&mut h, "Tape type", "Heat-shrink 2:1");
     assert_eq!(
         tape(&h),
-        TapeSpec {
-            media: MediaKind::HeatShrink,
-            ..lam(11.7, Color::White)
-        }
+        cassette(11.7, MaterialType::HeatShrink, Color::White, Color::Black)
     );
     assert_eq!(shown(&h, "Tape width"), "11.7 mm");
     // Each pick is one undo step; the selector closes after it.
@@ -299,7 +306,7 @@ fn colour_list_holds_colours_of_type_and_width() {
     let mut h = harness(ThemePreference::Light);
     let all = builtin_products();
     let choices = TapeChoices::new(&all, None, "x");
-    let pairs = |spec: &TapeSpec| -> Vec<String> {
+    let pairs = |spec: &Cassette| -> Vec<String> {
         choices
             .colours(spec)
             .iter()
@@ -310,7 +317,7 @@ fn colour_list_holds_colours_of_type_and_width() {
     // Fabric at 12 mm: one pair, no search field.
     choose(&mut h, "Tape type", "Fabric");
     let fabric = tape(&h);
-    assert_eq!(fabric.media, MediaKind::Fabric);
+    assert_eq!(fabric.material.r#type, MaterialType::Fabric);
     dropdown(&h, "Tape colour").click();
     h.run();
     assert!(h.query_by_label("Search colours").is_none());
@@ -391,12 +398,7 @@ fn product_row_opens_full_search() {
     h.run();
     assert_eq!(
         tape(&h),
-        TapeSpec {
-            width_mm: 12.0,
-            media: MediaKind::FlexibleId,
-            tape_color: Color::Yellow,
-            text_color: Color::Black,
-        }
+        cassette(12.0, MaterialType::FlexibleId, Color::Yellow, Color::Black)
     );
     assert_eq!(
         [
@@ -424,7 +426,10 @@ fn custom_colours_show_colour_combos() {
     h.get_by_label("Green").click();
     h.run();
     let t = tape(&h);
-    assert_eq!((t.text_color, t.tape_color), (Color::Green, Color::White));
+    assert_eq!(
+        (t.material.text_color, t.material.color),
+        (Color::Green, Color::White)
+    );
     assert_eq!(shown(&h, "Tape product"), "Custom tape");
 
     // Off the catalogue the combos stay, even with the toggle off.
@@ -451,8 +456,8 @@ fn checkbox<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kitte
     h.get_by_role_and_label(Role::CheckBox, label)
 }
 
-fn requirements(h: &Harness<'_, StripsmithApp>) -> Requirements {
-    h.state().editor.template().requirements
+fn requirements(h: &Harness<'_, StripsmithApp>) -> EnforceMaterial {
+    h.state().editor.template().media.enforce().material
 }
 
 #[test]
@@ -477,22 +482,22 @@ fn tape_colour_checkbox_sets_both_colour_fields() {
     assert!(h.query_by_label("Text colour").is_none());
     checkbox(&h, "Tape type").click();
     h.run();
-    assert!(!requirements(&h).enforce_media);
+    assert!(!requirements(&h).r#type);
     assert_eq!(undo_len(&h), 1);
 
     checkbox(&h, "Tape colour").click();
     h.run();
     let r = requirements(&h);
-    assert!(!r.enforce_tape_color && !r.enforce_text_color);
+    assert!(!r.color && !r.text_color);
     assert_eq!(undo_len(&h), 2, "both fields in one step");
 
     // A file or MCP may enforce only one colour: neither state shows, and
     // a click enforces both.
-    assert!(h.state_mut().editor.apply(vec![Command::SetRequirements {
-        requirements: Requirements {
-            enforce_tape_color: true,
-            ..r
-        },
+    assert!(h.state_mut().editor.apply(vec![Command::UpdateMedia {
+        properties: json!({ "enforce": { "material": { "color": true } } })
+            .as_object()
+            .unwrap()
+            .clone(),
     }]));
     h.run();
     assert_eq!(
@@ -502,8 +507,8 @@ fn tape_colour_checkbox_sets_both_colour_fields() {
     checkbox(&h, "Tape colour").click();
     h.run();
     let r = requirements(&h);
-    assert!(r.enforce_tape_color && r.enforce_text_color);
-    assert!(!r.enforce_media, "type untouched");
+    assert!(r.color && r.text_color);
+    assert!(!r.r#type, "type untouched");
     assert_eq!(
         checkbox(&h, "Tape colour").accesskit_node().toggled(),
         Some(Toggled::True)

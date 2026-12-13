@@ -733,8 +733,11 @@ mod tests {
         let r = decode_response(&response(7, &varbinds(&block))).unwrap();
         let st = status_from_response(&r).unwrap();
         let tape = st.loaded_tape.unwrap();
-        assert_eq!(tape.width_mm, 17.7);
-        assert_eq!(tape.media, stripsmith_model::MediaKind::HeatShrink);
+        assert_eq!(tape.size, 17.7);
+        assert_eq!(
+            tape.material.r#type,
+            stripsmith_model::MaterialType::HeatShrink
+        );
         assert_eq!(st.loaded_width_mm, Some(17.7));
 
         // A malformed block leaves the rest of the probe intact.

@@ -14,7 +14,7 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CornerRadius, Sense, Ui, WidgetInfo, vec2};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{PrinterTape, TapeCheckRow, TapeChecks, printer_tape};
-use stripsmith_model::{DeviceProfile, TapeSpec};
+use stripsmith_model::{Cassette, DeviceProfile};
 
 use crate::printer_panel::{self, PrinterPanel};
 use crate::products::Outlines;
@@ -219,7 +219,7 @@ pub(crate) fn button(ui: &mut Ui, view: &PrinterView, size: f32) -> bool {
 pub enum Answer {
     /// Known tape: adapt the template to it and the printer's resolution.
     Apply {
-        tape: TapeSpec,
+        tape: Cassette,
         profile: Box<DeviceProfile>,
     },
     /// The printer reports a width (or nothing) but no colours: the user
@@ -371,7 +371,7 @@ mod tests {
     fn answers_by_reported_tape() {
         let now = Instant::now();
         let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
-        let tape = TapeSpec::laminated(9.0, Color::Yellow, Color::Black);
+        let tape = Cassette::laminated(9.0, Color::Yellow, Color::Black);
         probe.loaded_tape = Some(tape.clone());
         probe.loaded_width_mm = Some(9.0);
         let Answer::Apply { tape: got, profile } = answer(&update(Some(probe.clone()), now)) else {

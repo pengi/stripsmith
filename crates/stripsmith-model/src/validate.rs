@@ -5,17 +5,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::placeholders;
-use crate::element::{
-    Bounds, Element, ElementKind, FontSize, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE, Rotation,
-    SizeMode,
-};
-use crate::profile::{DeviceProfile, ceil_mm, floor_mm};
-use crate::tape::{TapeFamily, TapeSpec};
-use crate::template::{LabelLength, Template, is_valid_field_name};
+use crate::element::{ElementKind, FontSize, QR_MAX_QUIET_ZONE};
+use crate::error::ModelError;
+use crate::media::{LabelLength, LabelMedia, Media, TapeMedia};
+use crate::placement::{Axis, Bounds, ElementRef, Point, SizeRule};
+use crate::profile::{DeviceProfile, ceil_mm, floor_mm, resolutions};
+use crate::tape::{Cassette, TapeFamily};
+use crate::template::{Template, WhenMissing, is_valid_field_name};
 
 /// Slack for float comparisons against the printable area, in mm. Bounds
-/// produced by `convert_to_tape` land on the boundary up to rounding error.
+/// produced by `convert_media` land on the boundary up to rounding error.
 const EPS_MM: f64 = 1e-6;
+
+/// Largest difference between a stored printable size and the pin table
+/// value that passes: the table value rounded down to 0.01 mm, or unrounded.
+const PRINTABLE_TOLERANCE_MM: f64 = 0.01;
 
 /// Formats an upper limit in mm, rounded down to 0.01 mm like the reported
 /// printable height.
@@ -67,6 +71,16 @@ pub enum IssueCode {
     UnknownPlaceholder,
     RequiredFieldWithoutDefault,
     UnsupportedTapeWidth,
+    /// Media the render and print paths do not support yet: labels,
+    /// vertical orientation, media without `brother_ptouch` system, a
+    /// resolution no Brother pin table has.
+    UnsupportedMedia,
+    /// Invalid media dimensions: sizes not positive, margins not smaller
+    /// than the size.
+    InvalidMedia,
+    /// `printable.size` of `brother_ptouch` tape differs from the pin table
+    /// value of its size and resolution.
+    PrintableSizeMismatch,
     /// The printer's resolution differs from the template's; the label
     /// prints at the printer's resolution. Never blocks printing.
     ResolutionMismatch,
@@ -78,10 +92,8 @@ pub enum IssueCode {
     HalfCutUnsupported,
     LengthOutOfRange,
     MarginBelowMinimum,
-    /// Children on an element that is not a frame.
-    InvalidNesting,
-    /// Hug on a kind without natural size, or fill outside an auto-layout
-    /// parent: the axis acts as fixed.
+    /// Hug on an element without natural size: the axis acts as fixed at
+    /// its `min`, or 0.
     IneffectiveSizing,
 }
 
@@ -99,13 +111,15 @@ impl IssueCode {
             IssueCode::UnknownPlaceholder => "unknown_placeholder",
             IssueCode::RequiredFieldWithoutDefault => "required_field_without_default",
             IssueCode::UnsupportedTapeWidth => "unsupported_tape_width",
+            IssueCode::UnsupportedMedia => "unsupported_media",
+            IssueCode::InvalidMedia => "invalid_media",
+            IssueCode::PrintableSizeMismatch => "printable_size_mismatch",
             IssueCode::ResolutionMismatch => "resolution_mismatch",
             IssueCode::TapeMismatch => "tape_mismatch",
             IssueCode::TapeAttributeMismatch => "tape_attribute_mismatch",
             IssueCode::HalfCutUnsupported => "half_cut_unsupported",
             IssueCode::LengthOutOfRange => "length_out_of_range",
             IssueCode::MarginBelowMinimum => "margin_below_minimum",
-            IssueCode::InvalidNesting => "invalid_nesting",
             IssueCode::IneffectiveSizing => "ineffective_sizing",
         }
     }
@@ -172,30 +186,169 @@ impl Collector {
 }
 
 /// Checks a template against a device profile and, if given, the loaded
-/// tape. Returns errors (printing refused) and warnings.
+/// cassette. Returns errors (printing refused) and warnings.
 ///
 /// The profile is the printer's when printing, else the template's
-/// reference ([`Template::reference_profile`]). Geometry is checked against
-/// the profile's pin table, so content that fits at the template's
-/// resolution but not on the printer is an error.
-pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>) -> Vec<Issue> {
+/// reference ([`Template::reference_profile`]). Geometry of Brother tape is
+/// checked against the profile's pin table, so content that fits at the
+/// template's resolution but not on the printer is an error. Media that
+/// the print path does not support give one error and the checks of their
+/// own dimensions.
+pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&Cassette>) -> Vec<Issue> {
     let mut c = Collector(Vec::new());
+    let media = &t.media;
 
-    if t.dpi != profile.dpi() {
+    if media.resolution() != profile.dpi() {
         c.warning(
             IssueCode::ResolutionMismatch,
             None,
             format!(
                 "Template designed for {} dpi, printer prints at {} dpi",
-                t.dpi,
+                media.resolution(),
                 profile.dpi()
             ),
         );
     }
 
-    let width = profile.tape_for(&t.tape);
+    check_media(&mut c, media);
+    check_fields(&mut c, t);
+
+    let mut canvas = [Axis::X, Axis::Y].map(|axis| media.canvas(axis));
+    match media.brother_tape() {
+        Ok(tape) => {
+            if let Some(h) = check_brother_tape(&mut c, t, tape, profile, loaded) {
+                canvas[1] = Some(h);
+            }
+        }
+        Err(e) => c.error(IssueCode::UnsupportedMedia, None, headline(&e)),
+    }
+
+    let field_names: BTreeSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
+    let mut seen_ids = BTreeSet::new();
+    for n in t.walk() {
+        let e = n.element;
+        if !seen_ids.insert(e.id()) {
+            c.error(
+                IssueCode::DuplicateElementId,
+                Some(e.id()),
+                format!("Duplicate element id `{}`", e.id()),
+            );
+        }
+        check_geometry(&mut c, e, n.absolute, canvas[1], canvas[0]);
+        check_properties(&mut c, e);
+        check_hug(&mut c, e);
+        check_placeholders(&mut c, e, &field_names);
+    }
+
+    c.0
+}
+
+/// Returns the message of `e` without its bracketed prefix.
+fn headline(e: &ModelError) -> String {
+    let s = e.to_string();
+    match s.split_once("]: ") {
+        Some((_, h)) => h.to_owned(),
+        None => s,
+    }
+}
+
+/// Checks the media's own dimensions.
+fn check_media(c: &mut Collector, media: &Media) {
+    let mut bad = |what: &str, value: f64, expected: &str| {
+        c.error(
+            IssueCode::InvalidMedia,
+            None,
+            format!("Invalid media {what} {value} mm, expected {expected}"),
+        );
+    };
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let non_negative = |v: f64| v.is_finite() && v >= 0.0;
+    match media {
+        Media::Tape(t) => {
+            if !positive(t.size) {
+                bad("size", t.size, "positive");
+            }
+            let p = t.printable.size;
+            if !positive(p) {
+                bad("printable size", p, "positive");
+            } else if p > t.size + EPS_MM {
+                bad(
+                    "printable size",
+                    p,
+                    &format!("at most tape size {} mm", t.size),
+                );
+            }
+            for (edge, v) in [
+                ("leading margin", t.margins.leading),
+                ("trailing margin", t.margins.trailing),
+            ] {
+                if !non_negative(v) {
+                    bad(edge, v, "non-negative");
+                }
+            }
+        }
+        Media::Label(l) => check_label(c, l),
+    }
+}
+
+fn check_label(c: &mut Collector, l: &LabelMedia) {
+    let mut bad = |message: String| c.error(IssueCode::InvalidMedia, None, message);
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let non_negative = |v: f64| v.is_finite() && v >= 0.0;
+    for axis in [Axis::X, Axis::Y] {
+        let name = axis.size_name();
+        let size = l.outer(axis);
+        if !positive(size) {
+            bad(format!("Invalid media {name} {size} mm, expected positive"));
+        } else if !positive(l.inner(axis)) {
+            bad(format!(
+                "Invalid media margins across {name}: {} mm, expected less than {size} mm",
+                size - l.inner(axis)
+            ));
+        }
+    }
+    for v in l.margins.values() {
+        if !non_negative(v) {
+            bad(format!(
+                "Invalid media margin {v} mm, expected non-negative"
+            ));
+        }
+    }
+    if !non_negative(l.corner_radius) {
+        bad(format!(
+            "Invalid media corner radius {} mm, expected non-negative",
+            l.corner_radius
+        ));
+    }
+}
+
+/// Checks horizontal `brother_ptouch` tape against the profile and the
+/// loaded cassette. Returns the printable height of the profile's pin table,
+/// which bounds the content in place of the stored printable size.
+fn check_brother_tape(
+    c: &mut Collector,
+    t: &Template,
+    tape: &TapeMedia,
+    profile: &DeviceProfile,
+    loaded: Option<&Cassette>,
+) -> Option<f64> {
+    let resolution = tape.common.resolution;
+    let supported = resolutions();
+    if !supported.contains(&resolution) {
+        let list: Vec<String> = supported.iter().map(u32::to_string).collect();
+        c.error(
+            IssueCode::UnsupportedMedia,
+            None,
+            format!(
+                "Unsupported resolution {resolution} dpi, expected {}",
+                list.join(" or ")
+            ),
+        );
+    }
+    let cassette = tape.cassette();
+    let width = profile.tape_for(&cassette);
     if width.is_none() {
-        let what = match t.tape.media.family() {
+        let what = match cassette.family() {
             TapeFamily::Tape => "tape".to_owned(),
             family => family.to_string(),
         };
@@ -204,52 +357,30 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
             None,
             format!(
                 "Unsupported {what} width {} mm for {}",
-                t.tape.width_mm, profile.name
+                cassette.size, profile.name
             ),
         );
     }
 
-    check_fields(&mut c, t);
-    check_length(&mut c, t, profile);
-
-    let printable_h = profile.printable_height_for(&t.tape);
-    let content_len = t.fixed_content_length_mm();
-    let field_names: BTreeSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
-    let mut seen_ids = BTreeSet::new();
-    // `in_layout[d]`: an element at depth `d` has an auto-layout frame among
-    // its ancestors or is one itself.
-    let mut in_layout: Vec<bool> = Vec::new();
-    for n in t.walk() {
-        let e = n.element;
-        in_layout.truncate(n.depth);
-        let placed = n.depth > 0 && in_layout[n.depth - 1];
-        in_layout.push(placed || e.auto_layout().is_some());
-        if !seen_ids.insert(e.id.as_str()) {
-            c.error(
-                IssueCode::DuplicateElementId,
-                Some(&e.id),
-                format!("Duplicate element id `{}`", e.id),
-            );
-        }
-        let auto_parent = n
-            .parent
-            .and_then(|p| t.element(p))
-            .is_some_and(|p| p.auto_layout().is_some());
-        let geometry = Geometry {
-            placed,
-            hint_w: size_is_hint(e, e.sizing.width.mode, auto_parent),
-            hint_h: size_is_hint(e, e.sizing.height.mode, auto_parent),
-        };
-        check_geometry(&mut c, e, &n.absolute, geometry, printable_h, content_len);
-        check_properties(&mut c, e);
-        check_tree(&mut c, e, auto_parent);
-        check_placeholders(&mut c, e, &field_names);
+    if let Some(table) = tape.table_printable_size()
+        && (tape.printable.size - table).abs() >= PRINTABLE_TOLERANCE_MM
+    {
+        c.warning(
+            IssueCode::PrintableSizeMismatch,
+            None,
+            format!(
+                "Unexpected printable size {} mm for {} mm tape at {} dpi, expected {table:.2} mm",
+                tape.printable.size, tape.size, tape.common.resolution
+            ),
+        );
     }
+
+    check_length(c, t, tape, profile);
 
     if let Some(min) = width.map(|w| w.min_margin_mm) {
         for (edge, mm) in [
-            ("leading", t.margins.leading_mm),
-            ("trailing", t.margins.trailing_mm),
+            ("leading", tape.margins.leading),
+            ("trailing", tape.margins.trailing),
         ] {
             if mm + EPS_MM < min {
                 c.warning(
@@ -265,9 +396,10 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
         }
     }
 
+    let enforce = &tape.common.enforce;
     if let Some(loaded) = loaded {
-        let target = t.requirements.describe_target(&t.tape);
-        for m in t.requirements.mismatches(profile, &t.tape, loaded) {
+        let target = enforce.describe_target(&cassette);
+        for m in enforce.mismatches(profile, &cassette, loaded) {
             if m.is_overridable() {
                 // Prints only when the print allows tape mismatches.
                 c.warning(
@@ -285,32 +417,32 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
         }
     }
 
-    if t.half_cut {
-        let media = loaded.map_or(&t.tape.media, |l| &l.media);
+    if tape.half_cut() {
+        let material = loaded.map_or(&cassette.material.r#type, |l| &l.material.r#type);
         if !profile.supports_half_cut {
             c.warning(
                 IssueCode::HalfCutUnsupported,
                 None,
                 format!("Cannot half cut on {}: disable half cut", profile.name),
             );
-        } else if media.is_heat_shrink() {
+        } else if material.is_heat_shrink() {
             // Tubes take full cuts only (the driver refuses anything else);
             // printing falls back to full cuts.
             c.warning(
                 IssueCode::HalfCutUnsupported,
                 None,
-                format!("Cannot half cut {media} tube: full cut only, disable half cut"),
+                format!("Cannot half cut {material} tube: full cut only, disable half cut"),
             );
-        } else if !media.supports_half_cut() {
+        } else if !material.supports_half_cut() {
             c.warning(
                 IssueCode::HalfCutUnsupported,
                 None,
-                format!("Cannot half cut {media} media: disable half cut"),
+                format!("Cannot half cut {material} media: disable half cut"),
             );
         }
     }
 
-    c.0
+    profile.printable_height_for(&cassette)
 }
 
 fn check_fields(c: &mut Collector, t: &Template) {
@@ -330,7 +462,7 @@ fn check_fields(c: &mut Collector, t: &Template) {
                 format!("Duplicate field name `{}`", f.name),
             );
         }
-        if f.required && f.default.is_none() {
+        if f.when_missing == WhenMissing::Required {
             c.warning(
                 IssueCode::RequiredFieldWithoutDefault,
                 None,
@@ -343,89 +475,91 @@ fn check_fields(c: &mut Collector, t: &Template) {
     }
 }
 
-fn check_length(c: &mut Collector, t: &Template, profile: &DeviceProfile) {
-    let len = t.label_length_mm();
-    let (min, max) = (profile.min_length_mm, profile.max_length_for(&t.tape));
-    if !(len + EPS_MM >= min && len <= max + EPS_MM) {
-        c.error(
-            IssueCode::LengthOutOfRange,
-            None,
-            format!(
-                "Expected label length {} to {} mm, got {} mm",
-                lower(min),
-                upper(max),
-                past(len, if len < min { min } else { max })
-            ),
+fn check_length(c: &mut Collector, t: &Template, tape: &TapeMedia, profile: &DeviceProfile) {
+    // An auto length whose content extent depends on layout is checked by
+    // the renderer, which knows the laid-out extent.
+    if let Some(len) = t.label_length() {
+        let (min, max) = (
+            profile.min_length_mm,
+            profile.max_length_for(&tape.cassette()),
         );
+        if !(len + EPS_MM >= min && len <= max + EPS_MM) {
+            c.error(
+                IssueCode::LengthOutOfRange,
+                None,
+                format!(
+                    "Expected label length {} to {} mm, got {} mm",
+                    lower(min),
+                    upper(max),
+                    past(len, if len < min { min } else { max })
+                ),
+            );
+        }
     }
-    let LabelLength::Auto { min_mm } = t.length else {
+    let LabelLength::Auto { min } = tape.length else {
         return;
     };
-    if !(min_mm.is_finite() && min_mm >= 0.0) {
+    if !(min.is_finite() && min >= 0.0) {
         c.error(
             IssueCode::InvalidProperty,
             None,
             format!(
                 "Invalid minimum length {} mm, expected non-negative",
-                past(min_mm, 0.0)
+                past(min, 0.0)
             ),
         );
     }
 }
 
-/// Checks the bounds `f` of `e` in label coordinates.
-/// Which stored bounds of an element are layout hints, replaced at render
-/// time; render checks the resolved bounds.
-#[derive(Clone, Copy)]
-struct Geometry {
-    /// An auto-layout frame among the ancestors replaces x and y.
-    placed: bool,
-    /// Hug or fill replaces the stored width.
-    hint_w: bool,
-    /// Hug or fill replaces the stored height.
-    hint_h: bool,
-}
-
-/// Returns whether `mode` replaces the stored size on an axis. Hug on an
-/// element without natural size and fill outside an auto-layout parent act
-/// as fixed.
-fn size_is_hint(e: &Element, mode: SizeMode, auto_parent: bool) -> bool {
-    match mode {
-        SizeMode::Fixed => false,
-        SizeMode::Hug => e.has_natural_size(),
-        SizeMode::Fill => auto_parent,
-    }
-}
-
+/// Checks the stored geometry of `e`: fixed sizes positive and, when the
+/// element and its ancestors are placed freely (`absolute`), the edges that
+/// do not depend on layout inside the printable area. The renderer checks
+/// the resolved boxes of the rest.
 fn check_geometry(
     c: &mut Collector,
-    e: &Element,
-    f: &Bounds,
-    g: Geometry,
+    e: ElementRef<'_>,
+    absolute: Option<Point>,
     printable_h: Option<f64>,
     content_len: Option<f64>,
 ) {
-    let id = Some(e.id.as_str());
-    let finite = [f.x, f.y, f.w, f.h].iter().all(|v| v.is_finite());
-    if !finite || (!g.hint_w && f.w <= 0.0) || (!g.hint_h && f.h <= 0.0) {
+    let id = Some(e.id());
+    let mut valid = true;
+    for axis in [Axis::X, Axis::Y] {
+        if let SizeRule::Fixed(v) = e.size_rule(axis)
+            && !(v.is_finite() && v > 0.0)
+        {
+            valid = false;
+            c.error(
+                IssueCode::InvalidSize,
+                id,
+                format!(
+                    "Invalid {} of `{}`: {} mm, expected positive",
+                    axis.size_name(),
+                    e.id(),
+                    past(v, 0.0)
+                ),
+            );
+        }
+    }
+    if let Some(p) = e.position()
+        && !p.is_finite()
+    {
+        valid = false;
         c.error(
             IssueCode::InvalidSize,
             id,
-            format!(
-                "Invalid size of `{}`: {} x {} mm, expected positive",
-                e.id,
-                past(f.w, 0.0),
-                past(f.h, 0.0)
-            ),
+            format!("Invalid position of `{}`, expected finite numbers", e.id()),
         );
-        return;
     }
-    if g.placed {
+    let Some(p) = absolute.filter(|_| valid) else {
         return;
-    }
-    let printable_h = printable_h.filter(|_| !g.hint_h);
-    let content_len = content_len.filter(|_| !g.hint_w);
-    if let Some(message) = outside_printable_area(&e.id, f, printable_h, content_len) {
+    };
+    let width = e.known_size(Axis::X);
+    let height = e.known_size(Axis::Y);
+    let f = Bounds::new(p.x, p.y, width.unwrap_or(0.0), height.unwrap_or(0.0));
+    let printable_h = printable_h.filter(|_| height.is_some());
+    let content_len = content_len.filter(|_| width.is_some());
+    if let Some(message) = outside_printable_area(e.id(), &f, printable_h, content_len) {
         c.error(IssueCode::OutsidePrintableArea, id, message);
     }
 }
@@ -469,22 +603,23 @@ pub fn outside_printable_area(
     (!outside.is_empty()).then(|| format!("Outside printable area: `{id}` {}", outside.join(", ")))
 }
 
-fn check_properties(c: &mut Collector, e: &Element) {
+fn check_properties(c: &mut Collector, e: ElementRef<'_>) {
+    let id = e.id();
     let mut bad = |what: &str, value: f64, expected: &str| {
         c.error(
             IssueCode::InvalidProperty,
-            Some(&e.id),
-            format!("Invalid {what} {value} in `{}`, expected {expected}", e.id),
+            Some(id),
+            format!("Invalid {what} {value} in `{id}`, expected {expected}"),
         );
     };
     let positive = |v: f64| v.is_finite() && v > 0.0;
     let non_negative = |v: f64| v.is_finite() && v >= 0.0;
-    match &e.kind {
+    match e.kind() {
         ElementKind::Text(t) => {
             match t.size {
-                FontSize::Points { pt } if !positive(pt) => bad("font size", pt, "positive"),
-                FontSize::FitFrame { max_pt } if !positive(max_pt) => {
-                    bad("maximum font size", max_pt, "positive");
+                FontSize::Fixed(pt) if !positive(pt) => bad("font size", pt, "positive"),
+                FontSize::FitBox { max } if !positive(max) => {
+                    bad("maximum font size", max, "positive");
                 }
                 _ => {}
             }
@@ -496,8 +631,8 @@ fn check_properties(c: &mut Collector, e: &Element) {
             }
         }
         ElementKind::Line(l) => {
-            if !positive(l.stroke_mm) {
-                bad("stroke width", l.stroke_mm, "positive");
+            if !positive(l.stroke.width) {
+                bad("stroke width", l.stroke.width, "positive");
             }
         }
         ElementKind::Qr(q) => {
@@ -508,29 +643,21 @@ fn check_properties(c: &mut Collector, e: &Element) {
                     &format!("0 to {QR_MAX_QUIET_ZONE} modules"),
                 );
             }
-            if let Some(dots) = q.module_dots
-                && !(1..=QR_MAX_MODULE_DOTS).contains(&dots)
-            {
-                bad(
-                    "module size",
-                    f64::from(dots),
-                    &format!("1 to {QR_MAX_MODULE_DOTS} dots"),
-                );
-            }
         }
         ElementKind::Frame(f) => {
-            if !non_negative(f.stroke_mm) {
-                bad("stroke width", f.stroke_mm, "non-negative");
+            if let Some(stroke) = f.stroke
+                && !positive(stroke.width)
+            {
+                bad("stroke width", stroke.width, "positive");
             }
-            if !non_negative(f.corner_radius_mm) {
-                bad("corner radius", f.corner_radius_mm, "non-negative");
+            if !non_negative(f.corner_radius) {
+                bad("corner radius", f.corner_radius, "non-negative");
             }
-            if let Some(l) = &f.layout {
-                if !non_negative(l.gap_mm) {
-                    bad("layout gap", l.gap_mm, "non-negative");
+            if let Some(l) = f.arrangement.layout() {
+                if !non_negative(l.gap()) {
+                    bad("layout gap", l.gap(), "non-negative");
                 }
-                let p = &l.padding;
-                for v in [p.left_mm, p.right_mm, p.top_mm, p.bottom_mm] {
+                for v in l.padding().values() {
                     if !non_negative(v) {
                         bad("layout padding", v, "non-negative");
                     }
@@ -539,17 +666,22 @@ fn check_properties(c: &mut Collector, e: &Element) {
         }
         ElementKind::Barcode(_) | ElementKind::Image(_) => {}
     }
-    for (axis, rule) in [("width", &e.sizing.width), ("height", &e.sizing.height)] {
-        for v in [rule.min_mm, rule.max_mm].into_iter().flatten() {
+    for axis in [Axis::X, Axis::Y] {
+        let rule = e.size_rule(axis);
+        let Some(limits) = rule.limits() else {
+            continue;
+        };
+        let name = axis.size_name();
+        for v in limits.values() {
             if !non_negative(v) {
-                bad(&format!("{axis} limit"), v, "non-negative");
+                bad(&format!("{name} limit"), v, "non-negative");
             }
         }
-        if let (Some(min), Some(max)) = (rule.min_mm, rule.max_mm)
+        if let (Some(min), Some(max)) = (limits.min, limits.max)
             && min > max
         {
             bad(
-                &format!("minimum {axis}"),
+                &format!("minimum {name}"),
                 min,
                 &format!("at most maximum {max}"),
             );
@@ -557,77 +689,49 @@ fn check_properties(c: &mut Collector, e: &Element) {
     }
 }
 
-/// Checks the element's place in the tree: children only on frames, frames
-/// unrotated, and sizing that takes effect. `auto_parent` tells whether the
-/// parent has an auto layout.
-fn check_tree(c: &mut Collector, e: &Element, auto_parent: bool) {
-    let id = Some(e.id.as_str());
-    let frame = e.is_frame();
-    if !frame && !e.children.is_empty() {
-        c.error(
-            IssueCode::InvalidNesting,
-            id,
-            format!(
-                "Invalid children of {} `{}`, expected frame",
-                e.kind.type_name(),
-                e.id
-            ),
-        );
+/// Reports hug on an element without natural size, which acts as fixed.
+fn check_hug(c: &mut Collector, e: ElementRef<'_>) {
+    if e.node().has_natural_size() {
+        return;
     }
-    if frame && e.bounds.rotation != Rotation::R0 {
-        c.error(
-            IssueCode::InvalidProperty,
-            id,
-            format!("Invalid rotation of frame `{}`, expected r0", e.id),
-        );
-    }
-    for (axis, rule) in [("width", &e.sizing.width), ("height", &e.sizing.height)] {
-        match rule.mode {
-            SizeMode::Hug if !e.has_natural_size() => c.warning(
-                IssueCode::IneffectiveSizing,
-                id,
-                if e.is_frame() {
-                    format!(
-                        "Ineffective {axis} hug in `{}`: empty frame without content size, acts as fixed",
-                        e.id
-                    )
-                } else {
-                    format!(
-                        "Ineffective {axis} hug in `{}`: {} without natural size, acts as fixed",
-                        e.id,
-                        e.kind.type_name()
-                    )
-                },
-            ),
-            SizeMode::Fill if !auto_parent => c.warning(
-                IssueCode::IneffectiveSizing,
-                id,
-                format!(
-                    "Ineffective {axis} fill in `{}`: parent without auto layout, acts as fixed",
-                    e.id
-                ),
-            ),
-            _ => {}
+    let id = e.id();
+    for axis in [Axis::X, Axis::Y] {
+        if !matches!(e.size_rule(axis), SizeRule::Hug(_)) {
+            continue;
         }
+        let reason = if e.node().is_frame() {
+            "empty frame without content size".to_owned()
+        } else {
+            format!("{} without natural size", e.kind().type_name())
+        };
+        c.warning(
+            IssueCode::IneffectiveSizing,
+            Some(id),
+            format!(
+                "Ineffective {} hug in `{id}`: {reason}, acts as fixed",
+                axis.size_name()
+            ),
+        );
     }
 }
 
-fn check_placeholders(c: &mut Collector, e: &Element, fields: &BTreeSet<&str>) {
-    for (prop, source) in e.kind.template_strings() {
+fn check_placeholders(c: &mut Collector, e: ElementRef<'_>, fields: &BTreeSet<&str>) {
+    let id = e.id();
+    for (prop, source) in e.kind().template_strings() {
         match placeholders(source) {
             Ok(names) => {
                 for name in names.iter().filter(|n| !fields.contains(n.as_str())) {
                     c.error(
                         IssueCode::UnknownPlaceholder,
-                        Some(&e.id),
-                        format!("Unknown field `{name}` in `{}` {prop}", e.id),
+                        Some(id),
+                        format!("Unknown field `{name}` in `{id}` {prop}"),
                     );
                 }
             }
             Err(reason) => c.error(
                 IssueCode::InvalidPlaceholderSyntax,
-                Some(&e.id),
-                format!("Invalid placeholder syntax in `{}` {prop}: {reason}", e.id),
+                Some(id),
+                format!("Invalid placeholder syntax in `{id}` {prop}: {reason}"),
             ),
         }
     }

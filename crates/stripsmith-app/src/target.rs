@@ -1,6 +1,6 @@
 //! Resolves `--printer` to a connection and builds the driver.
 
-use stripsmith_model::{PT_P750W_ID, TapeSpec, device_profile};
+use stripsmith_model::{Cassette, Material, PT_P750W_ID, device_profile};
 use stripsmith_printer::brother::status::{STATUS_HEADER, STATUS_LEN, Status};
 use stripsmith_printer::{
     BrotherPt, CompletionPolicy, FakeProbe, PrinterState, PrinterUri, ProbeResult, ProbeSource,
@@ -140,24 +140,26 @@ fn parse_fake(spec: &str) -> Result<FakeProbe, AppError> {
         }
     }
     if result.loaded_width_mm.is_none() {
-        result.loaded_width_mm = result.loaded_tape.as_ref().map(|t| t.width_mm);
+        result.loaded_width_mm = result.loaded_tape.as_ref().map(|t| t.size);
     }
     Ok(FakeProbe::always(result))
 }
 
-fn parse_fake_tape(v: &str) -> Option<TapeSpec> {
+fn parse_fake_tape(v: &str) -> Option<Cassette> {
     fn name<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
         serde_json::from_value(serde_json::Value::String(s.to_owned())).ok()
     }
     let mut parts = v.split(':');
-    let width_mm: f64 = parts.next()?.parse().ok()?;
-    let tape = TapeSpec {
-        width_mm,
-        media: name(parts.next()?)?,
-        tape_color: name(parts.next()?)?,
-        text_color: name(parts.next()?)?,
+    let size: f64 = parts.next()?.parse().ok()?;
+    let tape = Cassette {
+        size,
+        material: Material {
+            r#type: name(parts.next()?)?,
+            color: name(parts.next()?)?,
+            text_color: name(parts.next()?)?,
+        },
     };
-    (parts.next().is_none() && width_mm.is_finite() && width_mm > 0.0).then_some(tape)
+    (parts.next().is_none() && size.is_finite() && size > 0.0).then_some(tape)
 }
 
 #[cfg(test)]
@@ -182,7 +184,7 @@ mod tests {
         assert!(parse_fake("width=x").is_err());
         assert!(parse_fake("tape=17.7:heat_shrink:white:black").is_ok());
         assert!(parse_fake("tape=9:laminated:yellow").is_err());
-        assert!(parse_fake("tape=9:paper:yellow:black").is_err());
+        assert!(parse_fake("tape=9:paper:yellow:black").is_ok());
         assert!(parse_fake("tape=9:laminated:yellow:black:x").is_err());
         assert!(parse_fake("colour=red").is_err());
         assert!(parse_fake("model=68,make=Brother PT-P750W").is_ok());

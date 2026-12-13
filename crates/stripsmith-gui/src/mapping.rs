@@ -34,11 +34,12 @@ pub struct LabelLayout {
 }
 
 impl LabelLayout {
-    /// Returns the layout of `template`'s preview at the length of its
-    /// stored bounds, or `None` when the profile has no pin table entry
-    /// for the tape's family and width.
+    /// Returns the layout of `template`'s preview at the length its stored
+    /// tree gives without layout, or `None` when that length depends on
+    /// layout, the media is not Brother tape or the profile has no pin
+    /// table entry for its cassette.
     pub fn new(template: &Template, profile: &DeviceProfile) -> Option<Self> {
-        Self::with_length(template, profile, template.label_length_mm())
+        Self::with_length(template, profile, template.label_length()?)
     }
 
     /// Returns the layout of a preview of `template` that is `length_mm`
@@ -49,9 +50,10 @@ impl LabelLayout {
         profile: &DeviceProfile,
         length_mm: f64,
     ) -> Option<Self> {
-        let tw = profile.tape_for(&template.tape)?;
+        let tape = template.media.brother_tape().ok()?;
+        let tw = profile.tape_for(&tape.cassette())?;
         let pins = f64::from(tw.pin_count);
-        let tape_dots = template.tape.width_mm * f64::from(profile.dpi_y) / MM_PER_INCH;
+        let tape_dots = tape.size * f64::from(profile.dpi_y) / MM_PER_INCH;
         let height = tape_dots.round().max(pins.ceil());
         let top = ((height - pins) / 2.0).round();
         let length_dots = profile.x_mm_to_dots(length_mm).round().max(1.0);
@@ -64,8 +66,8 @@ impl LabelLayout {
             pins: pins as f32,
             px_per_mm: f64::from(profile.dpi_y) / MM_PER_INCH,
             dpi_y: profile.dpi_y,
-            leading_mm: template.margins.leading_mm,
-            trailing_mm: template.margins.trailing_mm,
+            leading_mm: tape.margins.leading,
+            trailing_mm: tape.margins.trailing,
             length_mm,
         })
     }
@@ -190,7 +192,11 @@ impl Mapping {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{Color, MediaKind, TapeSpec, pt_p750w};
+    use stripsmith_model::{LabelLength, MaterialType, TapeMedia, pt_p750w};
+
+    fn tape_mut(t: &mut Template) -> &mut TapeMedia {
+        t.media.as_tape_mut().unwrap()
+    }
 
     #[test]
     fn layout_matches_preview_image() {
@@ -199,8 +205,8 @@ mod tests {
             system_fonts: false,
         });
         for width in [3.5, 6.0, 9.0, 12.0, 18.0, 24.0] {
-            let mut t = Template::new("t", TapeSpec::laminated(width, Color::White, Color::Black));
-            t.length = stripsmith_model::LabelLength::Fixed { mm: 33.3 };
+            let mut t = stripsmith_app::new_template("t", width, 180).unwrap();
+            tape_mut(&mut t).length = LabelLength::Fixed(33.3);
             let label = renderer
                 .render(
                     &t,
@@ -219,14 +225,15 @@ mod tests {
         }
         // Tubes use their own pin ranges.
         for tube in &profile.tube_widths {
-            let media = match tube.family {
-                stripsmith_model::TapeFamily::HeatShrink3To1 => MediaKind::HeatShrink3To1,
-                _ => MediaKind::HeatShrink,
+            let material = match tube.family {
+                stripsmith_model::TapeFamily::HeatShrink3To1 => MaterialType::HeatShrink3To1,
+                _ => MaterialType::HeatShrink,
             };
-            let mut t = Template::new("t", TapeSpec::laminated(12.0, Color::White, Color::Black));
-            t.tape.media = media;
-            t.tape.width_mm = tube.geometry.width_mm;
-            t.length = stripsmith_model::LabelLength::Fixed { mm: 40.0 };
+            let mut t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
+            let tape = tape_mut(&mut t);
+            tape.common.material.r#type = material;
+            tape.size = tube.geometry.width_mm;
+            tape.length = LabelLength::Fixed(40.0);
             let label = renderer
                 .render(
                     &t,
@@ -250,7 +257,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let profile = pt_p750w();
-        let t = Template::new("t", TapeSpec::default());
+        let t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
         let l = LabelLayout::new(&t, &profile).unwrap();
         let m = Mapping::centered(l, pos2(400.0, 300.0), vec2(12.0, -7.0), 3.0);
         let p = m.to_screen(5.5, 2.25);

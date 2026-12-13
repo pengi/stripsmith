@@ -24,7 +24,7 @@ pub enum FactsKind {
 /// Font size a text element rendered at.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TextFacts {
-    /// Size in points: the fixed size, or the size `fit_frame` chose.
+    /// Size in points: the fixed size, or the size `fit_box` chose.
     pub size_pt: f64,
 }
 

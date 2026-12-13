@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::printer_table;
 use crate::product::{TapeProduct, builtin_products};
-use crate::tape::{TapeFamily, TapeSpec, widths_match};
+use crate::tape::{Cassette, TapeFamily, widths_match};
 
 /// Millimetres per inch.
 pub const MM_PER_INCH: f64 = 25.4;
@@ -263,7 +263,7 @@ pub struct DeviceProfile {
     /// Cassettes offered for offline tape selection: the distinct tapes of
     /// the built-in products ([`crate::builtin_products`]) the profile has
     /// geometry for.
-    pub catalogue: Vec<TapeSpec>,
+    pub catalogue: Vec<Cassette>,
 }
 
 impl DeviceProfile {
@@ -289,20 +289,20 @@ impl DeviceProfile {
         }
     }
 
-    /// Returns the pin table entry of a tape spec, keyed by the family of
+    /// Returns the pin table entry of a cassette, keyed by the family of
     /// its media and its width.
-    pub fn tape_for(&self, tape: &TapeSpec) -> Option<&TapeWidth> {
-        self.tape_geometry(tape.media.family(), tape.width_mm)
+    pub fn tape_for(&self, tape: &Cassette) -> Option<&TapeWidth> {
+        self.tape_geometry(tape.family(), tape.size)
     }
 
     /// Returns whether two tapes print the same: the same printable pins
     /// (`pin_offset` and `pin_count`) in the pin table. A tube and a flat
     /// tape may match (HS 2:1 23.6 mm and 24 mm tape); widths missing from
     /// the table match only by nominal width and media family.
-    pub fn same_print_width(&self, a: &TapeSpec, b: &TapeSpec) -> bool {
+    pub fn same_print_width(&self, a: &Cassette, b: &Cassette) -> bool {
         match (self.tape_for(a), self.tape_for(b)) {
             (Some(x), Some(y)) => x.pin_offset == y.pin_offset && x.pin_count == y.pin_count,
-            _ => widths_match(a.width_mm, b.width_mm) && a.media.family() == b.media.family(),
+            _ => widths_match(a.size, b.size) && a.family() == b.family(),
         }
     }
 
@@ -321,7 +321,7 @@ impl DeviceProfile {
 
     /// Returns the pin table entry of a width without its family: the flat
     /// tape entry, else the only tube entry of that width. HS 3:1 9.0 mm
-    /// resolves to 9 mm tape here; callers holding a [`TapeSpec`] use
+    /// resolves to 9 mm tape here; callers holding a [`Cassette`] use
     /// [`DeviceProfile::tape_for`].
     pub fn tape_width(&self, width_mm: f64) -> Option<&TapeWidth> {
         self.tape_geometry(TapeFamily::Tape, width_mm).or_else(|| {
@@ -341,8 +341,8 @@ impl DeviceProfile {
         self.tape_width(width_mm).is_some()
     }
 
-    /// Returns whether the profile has a pin table entry for the tape spec.
-    pub fn supports_tape(&self, tape: &TapeSpec) -> bool {
+    /// Returns whether the profile has a pin table entry for the cassette.
+    pub fn supports_tape(&self, tape: &Cassette) -> bool {
         self.tape_for(tape).is_some()
     }
 
@@ -353,27 +353,27 @@ impl DeviceProfile {
             .map(|t| dots_to_mm(f64::from(t.pin_count), self.dpi_y))
     }
 
-    /// Returns the printable height across the tape of a tape spec in mm.
-    pub fn printable_height_for(&self, tape: &TapeSpec) -> Option<f64> {
+    /// Returns the printable height across the tape of a cassette in mm.
+    pub fn printable_height_for(&self, tape: &Cassette) -> Option<f64> {
         self.tape_for(tape)
             .map(|t| dots_to_mm(f64::from(t.pin_count), self.dpi_y))
     }
 
-    /// Returns the printable height of a tape spec as reported to users and
+    /// Returns the printable height of a cassette as reported to users and
     /// clients: [`DeviceProfile::printable_height_for`] rounded down to
     /// 0.01 mm, so bounds ending at it pass validation. The nominal
     /// [`TapeWidth::printable_width_mm`] can lie above the pins (7.1 mm
     /// against 7.06 mm on 9 mm tape).
-    pub fn reported_height_for(&self, tape: &TapeSpec) -> Option<f64> {
+    pub fn reported_height_for(&self, tape: &Cassette) -> Option<f64> {
         self.printable_height_for(tape).map(floor_mm)
     }
 
-    /// Returns the longest label on the tape of a tape spec, mm.
-    pub fn max_length_for(&self, tape: &TapeSpec) -> f64 {
-        let family = tape.media.family();
+    /// Returns the longest label on the tape of a cassette, mm.
+    pub fn max_length_for(&self, tape: &Cassette) -> f64 {
+        let family = tape.family();
         self.tube_widths
             .iter()
-            .find(|t| t.family == family && widths_match(t.geometry.width_mm, tape.width_mm))
+            .find(|t| t.family == family && widths_match(t.geometry.width_mm, tape.size))
             .map_or(self.max_length_mm, |t| {
                 t.max_length_mm.min(self.max_length_mm)
             })
@@ -400,10 +400,10 @@ impl DeviceProfile {
     }
 
     /// Returns the catalogue entries of one width.
-    pub fn catalogue_for_width(&self, width_mm: f64) -> impl Iterator<Item = &TapeSpec> {
+    pub fn catalogue_for_width(&self, width_mm: f64) -> impl Iterator<Item = &Cassette> {
         self.catalogue
             .iter()
-            .filter(move |t| widths_match(t.width_mm, width_mm))
+            .filter(move |t| widths_match(t.size, width_mm))
     }
 }
 
@@ -424,8 +424,8 @@ pub fn pt_p750w() -> DeviceProfile {
 
 /// Returns the distinct tapes of the built-in products that `profile` has
 /// geometry for, in list order.
-pub(crate) fn supported_tapes(profile: &DeviceProfile) -> Vec<TapeSpec> {
-    let mut out: Vec<TapeSpec> = Vec::new();
+pub(crate) fn supported_tapes(profile: &DeviceProfile) -> Vec<Cassette> {
+    let mut out: Vec<Cassette> = Vec::new();
     for spec in builtin_products().iter().map(TapeProduct::spec) {
         if profile.supports_tape(&spec) && !out.contains(&spec) {
             out.push(spec);
@@ -446,7 +446,7 @@ pub fn device_profile(id: &str) -> Option<DeviceProfile> {
 }
 
 /// Returns the normal-mode resolutions of the built-in profiles in dots per
-/// inch, ascending: the values [`crate::Template::dpi`] takes.
+/// inch, ascending: the resolutions `brother_ptouch` media take.
 pub fn resolutions() -> Vec<u32> {
     let mut out: Vec<u32> = PROFILES.iter().map(DeviceProfile::dpi).collect();
     out.sort_unstable();
@@ -461,7 +461,7 @@ pub fn resolutions() -> Vec<u32> {
 /// (`equal_resolutions_share_pin_tables`), so the choice among them leaves
 /// the geometry unchanged. `None` when no profile of that resolution takes
 /// the tape.
-pub fn reference_profile(tape: &TapeSpec, dpi: u32) -> Option<DeviceProfile> {
+pub fn reference_profile(tape: &Cassette, dpi: u32) -> Option<DeviceProfile> {
     PROFILES
         .iter()
         .find(|p| p.dpi() == dpi && p.supports_tape(tape))
@@ -470,7 +470,7 @@ pub fn reference_profile(tape: &TapeSpec, dpi: u32) -> Option<DeviceProfile> {
 
 /// Returns the printable height of `tape` at `dpi` in mm, from
 /// [`reference_profile`].
-pub fn reference_height_mm(tape: &TapeSpec, dpi: u32) -> Option<f64> {
+pub fn reference_height_mm(tape: &Cassette, dpi: u32) -> Option<f64> {
     reference_profile(tape, dpi).and_then(|p| p.printable_height_for(tape))
 }
 
@@ -500,7 +500,7 @@ pub fn device_profile_by_model(name: &str) -> Option<DeviceProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tape::{Color, MediaKind};
+    use crate::tape::{Color, MaterialType};
 
     /// Pins the PT-P750W rows of the printer tables: the profile the
     /// driver and the golden-byte tests were built against.
@@ -652,8 +652,8 @@ mod tests {
 
     #[test]
     fn reference_profiles() {
-        let tze12 = TapeSpec::laminated(12.0, Color::White, Color::Black);
-        let tze36 = TapeSpec::laminated(36.0, Color::White, Color::Black);
+        let tze12 = Cassette::laminated(12.0, Color::White, Color::Black);
+        let tze36 = Cassette::laminated(36.0, Color::White, Color::Black);
         assert_eq!(reference_profile(&tze12, 180).unwrap().id, PT_P750W_ID);
         let p360 = reference_profile(&tze12, 360).unwrap();
         assert_eq!(p360.family, PrinterFamily::P900);
@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn reported_height_rounds_down() {
         let p = pt_p750w();
-        let nine = TapeSpec::laminated(9.0, Color::White, Color::Black);
+        let nine = Cassette::laminated(9.0, Color::White, Color::Black);
         assert_eq!(p.reported_height_for(&nine), Some(7.05));
         assert!(p.reported_height_for(&nine).unwrap() <= p.printable_height_for(&nine).unwrap());
         assert_eq!(floor_mm(7.1), 7.1);
@@ -773,30 +773,25 @@ mod tests {
     #[test]
     fn widths_are_keyed_by_family() {
         let p = pt_p750w();
-        let tze = TapeSpec::laminated(9.0, Color::White, Color::Black);
-        let hs3 = TapeSpec {
-            media: MediaKind::HeatShrink3To1,
-            ..tze.clone()
-        };
+        let tze = Cassette::laminated(9.0, Color::White, Color::Black);
+        let mut hs3 = tze.clone();
+        hs3.material.r#type = MaterialType::HeatShrink3To1;
         assert_eq!(p.tape_for(&tze).unwrap().pin_count, 50);
         assert_eq!(p.tape_for(&hs3).unwrap().pin_count, 44);
         assert_eq!(p.tape_width(9.0).unwrap().pin_count, 50);
-        let hs2 = TapeSpec {
-            width_mm: 17.7,
-            media: MediaKind::HeatShrink,
-            ..tze.clone()
-        };
+        let mut hs2 = tze.clone();
+        hs2.size = 17.7;
+        hs2.material.r#type = MaterialType::HeatShrink;
         assert!(p.supports_tape(&hs2));
         // Width-only lookup: unique tube widths resolve, 9.0 is flat tape.
         assert_eq!(p.tape_width(17.7).unwrap().pin_count, 106);
-        assert!(!p.supports_tape(&TapeSpec {
-            width_mm: 18.0,
+        assert!(!p.supports_tape(&Cassette {
+            size: 18.0,
             ..hs2.clone()
         }));
-        assert!(!p.supports_tape(&TapeSpec {
-            media: MediaKind::Laminated,
-            ..hs2.clone()
-        }));
+        let mut flat = hs2.clone();
+        flat.material.r#type = MaterialType::Laminated;
+        assert!(!p.supports_tape(&flat));
         assert_eq!(p.max_length_for(&hs2), dots_to_mm(3543.0, 180));
         assert_eq!(p.max_length_for(&tze), dots_to_mm(7086.0, 180));
         assert_eq!(p.widths(TapeFamily::Tape).len(), 6);

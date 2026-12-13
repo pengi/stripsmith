@@ -12,7 +12,7 @@
 //! meaning in drags (no snapping, creation from the centre).
 
 use eframe::egui::{self, CursorIcon, Event, Key, PointerButton, Pos2, Rect, Ui, pos2};
-use stripsmith_model::{Bounds, Command, LabelLength, LineDirection, SizeMode, Sizing, floor_mm};
+use stripsmith_model::{Bounds, Command, LineDirection, SizeRule, floor_mm};
 
 use crate::actions::{self, EditAction};
 use crate::clipboard;
@@ -74,12 +74,12 @@ impl Handle {
         let mut f = *bounds;
         match self.hx {
             -1 => f = set_left(&f, bounds.x + dx),
-            1 => f.w = round_mm((bounds.w + dx).max(MIN_BOUNDS_MM)),
+            1 => f.width = round_mm((bounds.width + dx).max(MIN_BOUNDS_MM)),
             _ => {}
         }
         match self.hy {
             -1 => f = set_top(&f, bounds.y + dy),
-            1 => f.h = round_mm((bounds.h + dy).max(MIN_BOUNDS_MM)),
+            1 => f.height = round_mm((bounds.height + dy).max(MIN_BOUNDS_MM)),
             _ => {}
         }
         f
@@ -90,7 +90,7 @@ impl Handle {
 fn set_left(f: &Bounds, x: f64) -> Bounds {
     let x = round_mm(x.min(f.right() - MIN_BOUNDS_MM));
     Bounds {
-        w: round_mm(f.right() - x),
+        width: round_mm(f.right() - x),
         x,
         ..*f
     }
@@ -100,7 +100,7 @@ fn set_left(f: &Bounds, x: f64) -> Bounds {
 fn set_top(f: &Bounds, y: f64) -> Bounds {
     let y = round_mm(y.min(f.bottom() - MIN_BOUNDS_MM));
     Bounds {
-        h: round_mm(f.bottom() - y),
+        height: round_mm(f.bottom() - y),
         y,
         ..*f
     }
@@ -139,9 +139,6 @@ pub struct Drag {
     pub guides: Guides,
     /// Selection before a rubber-band drag; Shift adds to it.
     pub base_selection: Vec<String>,
-    /// Size rules a resize sets: an axis the handle resizes becomes
-    /// fixed at the new size.
-    pub fix: Vec<(String, Sizing)>,
 }
 
 impl Drag {
@@ -156,7 +153,6 @@ impl Drag {
             create: None,
             guides: Guides::default(),
             base_selection: Vec::new(),
-            fix: Vec::new(),
         }
     }
 
@@ -169,17 +165,15 @@ impl Drag {
 /// Returns the topmost element under `pos`, nested elements included, at
 /// the bounds the preview shows.
 pub fn element_at(mapping: &Mapping, editor: &Editor, pos: Pos2) -> Option<String> {
-    let nodes: Vec<_> = editor.template().walk().collect();
-    nodes
-        .into_iter()
+    let ids: Vec<&str> = editor.template().walk().map(|n| n.element.id()).collect();
+    ids.into_iter()
         .rev()
-        .find(|n| {
-            mapping
-                .bounds_rect(&editor.node_bounds(n))
-                .expand(BOUNDS_HIT)
-                .contains(pos)
+        .find(|id| {
+            editor
+                .bounds(id)
+                .is_some_and(|b| mapping.bounds_rect(&b).expand(BOUNDS_HIT).contains(pos))
         })
-        .map(|n| n.element.id.clone())
+        .map(str::to_owned)
 }
 
 /// Returns the element a press on `id` drags: `id` when selected, else
@@ -234,9 +228,12 @@ fn printable_height(mapping: &Mapping) -> f64 {
 }
 
 fn snap_targets(mapping: &Mapping, editor: &Editor, exclude: &[String]) -> Targets {
-    snap::targets(editor.template(), printable_height(mapping), exclude, |n| {
-        editor.node_bounds(n)
-    })
+    snap::targets(
+        editor.template(),
+        printable_height(mapping),
+        exclude,
+        |id| editor.bounds(id),
+    )
 }
 
 /// Handles pointer input on the canvas response.
@@ -407,24 +404,10 @@ fn bounds_of(editor: &Editor, ids: &[String]) -> Vec<(String, Bounds)> {
         .collect()
 }
 
-/// Returns the size rules of element `id` after a resize by `handle`:
-/// each axis the handle resizes becomes fixed. `None` when nothing
-/// changes.
-fn resized_sizing(editor: &Editor, id: &str, handle: Handle) -> Option<Sizing> {
-    let e = editor.template().element(id)?;
-    let mut s = e.sizing;
-    if handle.hx != 0 {
-        s.width.mode = SizeMode::Fixed;
-    }
-    if handle.hy != 0 {
-        s.height.mode = SizeMode::Fixed;
-    }
-    (s != e.sizing).then_some(s)
-}
-
 /// Returns the commands that apply a move or resize drag as it stands:
-/// the drag's size rules, then the stored bounds. Live rendering and the
-/// release apply the same commands.
+/// the size rules, then the stored position. A resize fixes each axis the
+/// handle resizes at the new size; the other axes keep their rules. Live
+/// rendering and the release apply the same commands.
 fn drag_commands(editor: &Editor, drag: &Drag) -> Vec<Command> {
     let t = editor.template();
     let (resize_w, resize_h) = match drag.kind {
@@ -439,32 +422,29 @@ fn drag_commands(editor: &Editor, drag: &Drag) -> Vec<Command> {
         if now == before {
             continue;
         }
-        if let Some((_, sizing)) = drag.fix.iter().find(|(f, _)| f == id) {
-            out.push(Command::SetSizing {
+        let mut size = e.size();
+        if resize_w {
+            size.width = SizeRule::Fixed(now.width);
+        }
+        if resize_h {
+            size.height = SizeRule::Fixed(now.height);
+        }
+        if size != e.size() {
+            out.push(Command::SetSize {
                 id: id.clone(),
-                sizing: *sizing,
+                size,
             });
         }
-        let mut bounds = editor.stored_bounds(id, *now);
-        // Auto layout places the element; its stored x and y stay hints.
-        if is_placed_by_layout(t, id) {
-            bounds.x = e.bounds.x;
-            bounds.y = e.bounds.y;
-        }
-        // Drag bounds carry the resolved size, which on hug and fill axes
-        // differs from the stored one; axes the drag does not resize keep
-        // the stored size.
-        if !resize_w {
-            bounds.w = e.bounds.w;
-        }
-        if !resize_h {
-            bounds.h = e.bounds.h;
-        }
-        if bounds != e.bounds {
-            out.push(Command::SetBounds {
-                id: id.clone(),
-                bounds,
-            });
+        // An auto-layout parent places the element: only free children
+        // store a position.
+        if let Some(stored) = e.position() {
+            let position = editor.stored_position(id, now.position());
+            if position != stored {
+                out.push(Command::SetPosition {
+                    id: id.clone(),
+                    position,
+                });
+            }
         }
     }
     out
@@ -494,10 +474,6 @@ fn start_drag(
     }
     if let Some((id, handle)) = handle_at(mapping, editor, origin) {
         let mut drag = Drag::new(DragKind::Resize(handle), origin);
-        drag.fix = resized_sizing(editor, &id, handle)
-            .map(|s| (id.clone(), s))
-            .into_iter()
-            .collect();
         drag.original = editor.bounds(&id).map(|f| (id, f)).into_iter().collect();
         drag.current = drag.original.clone();
         return drag;
@@ -597,7 +573,7 @@ fn update_drag(
                                 set_left(&nf, x)
                             } else {
                                 Bounds {
-                                    w: round_mm((x - nf.x).max(MIN_BOUNDS_MM)),
+                                    width: round_mm((x - nf.x).max(MIN_BOUNDS_MM)),
                                     ..nf
                                 }
                             };
@@ -607,7 +583,7 @@ fn update_drag(
                                 set_top(&nf, y)
                             } else {
                                 Bounds {
-                                    h: round_mm((y - nf.y).max(MIN_BOUNDS_MM)),
+                                    height: round_mm((y - nf.y).max(MIN_BOUNDS_MM)),
                                     ..nf
                                 }
                             };
@@ -637,11 +613,12 @@ fn update_drag(
                 Vec::new()
             };
             for e in &editor.template().elements {
+                let id = &e.node.id;
                 let touched = editor
-                    .bounds(&e.id)
+                    .bounds(id)
                     .is_some_and(|f| mapping.bounds_rect(&f).intersects(r));
-                if touched && !selection.contains(&e.id) {
-                    selection.push(e.id.clone());
+                if touched && !selection.contains(id) {
+                    selection.push(id.clone());
                 }
             }
             editor.selection = selection;
@@ -700,7 +677,7 @@ fn create_at(mapping: &Mapping, editor: &mut Editor, pos: Pos2, alt: bool) {
 /// band: it grows to the new text. Other drops do nothing.
 pub fn drop_field(ui: &Ui, mapping: &Mapping, editor: &mut Editor, pos: Pos2, field: &str) {
     let img = mapping.image_rect();
-    let grows = matches!(editor.template().length, LabelLength::Auto { .. });
+    let grows = editor.template().media.fixed_length().is_none();
     let on_tape = (img.top()..=img.bottom()).contains(&pos.y)
         && pos.x >= img.left()
         && (pos.x <= img.right() || grows);
@@ -812,11 +789,14 @@ mod tests {
     fn resize_keeps_opposite_edge() {
         let f = Bounds::new(10.0, 2.0, 20.0, 5.0);
         let left = Handle { hx: -1, hy: 0 }.resize(&f, 4.0, 1.0);
-        assert_eq!((left.x, left.w, left.y, left.h), (14.0, 16.0, 2.0, 5.0));
+        assert_eq!(
+            (left.x, left.width, left.y, left.height),
+            (14.0, 16.0, 2.0, 5.0)
+        );
         let br = Handle { hx: 1, hy: 1 }.resize(&f, -30.0, 1.0);
-        assert_eq!((br.w, br.h), (MIN_BOUNDS_MM, 6.0));
+        assert_eq!((br.width, br.height), (MIN_BOUNDS_MM, 6.0));
         let top = Handle { hx: 0, hy: -1 }.resize(&f, 0.0, 10.0);
         assert_eq!(top.bottom(), f.bottom());
-        assert_eq!(top.h, MIN_BOUNDS_MM);
+        assert_eq!(top.height, MIN_BOUNDS_MM);
     }
 }

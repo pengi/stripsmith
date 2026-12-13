@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use stripsmith_app::FactsKind;
 use stripsmith_model::{
-    AlignH, AlignV, BarcodeProps, Command, Dither, Element, ElementKind, FontRef, FrameProps,
+    AlignH, AlignV, BarcodeProps, Command, Dither, ElementKind, ElementRef, FontRef, FrameProps,
     ImageProps, LineDirection, LineProps, QR_STANDARD_QUIET_ZONE, QrEcc, QrProps, Symbology,
     TextProps, placeholders,
 };
@@ -131,14 +131,15 @@ fn icon_choice<T: Copy + PartialEq>(
 }
 
 /// Shows the form of `e`'s kind.
-pub(crate) fn show(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
-    match &e.kind {
-        ElementKind::Text(t) => text(ui, form, e, t),
-        ElementKind::Barcode(b) => barcode(ui, form, &e.id, b),
-        ElementKind::Qr(q) => qr(ui, form, &e.id, q),
-        ElementKind::Image(i) => image(ui, form, &e.id, i),
-        ElementKind::Frame(f) => frame_style(ui, form, &e.id, f),
-        ElementKind::Line(l) => line(ui, form, &e.id, l),
+pub(crate) fn show(ui: &mut Ui, form: &mut Form<'_>, e: ElementRef<'_>) {
+    let id = e.id();
+    match e.kind() {
+        ElementKind::Text(t) => text(ui, form, id, t),
+        ElementKind::Barcode(b) => barcode(ui, form, id, b),
+        ElementKind::Qr(q) => qr(ui, form, id, q),
+        ElementKind::Image(i) => image(ui, form, id, i),
+        ElementKind::Frame(f) => frame_style(ui, form, id, f),
+        ElementKind::Line(l) => line(ui, form, id, l),
     }
 }
 
@@ -227,8 +228,7 @@ fn insert_placeholder(ctx: &egui::Context, text_id: Id, source: &str, name: &str
     out
 }
 
-fn text(ui: &mut Ui, form: &mut Form<'_>, e: &Element, t: &TextProps) {
-    let id = e.id.as_str();
+fn text(ui: &mut Ui, form: &mut Form<'_>, id: &str, t: &TextProps) {
     let label = theme::section_heading(ui, "Text");
     template_text(ui, form, ("content", id), &t.content, true, label, |s| {
         update(id, "content", s)
@@ -300,20 +300,21 @@ fn text(ui: &mut Ui, form: &mut Form<'_>, e: &Element, t: &TextProps) {
         row_label(ui, "Align");
         if let Some(a) = icon_choice(
             ui,
-            t.align_h,
+            t.align.horizontal,
             &[
                 (AlignH::Left, icon::TEXT_ALIGN_LEFT, "Align left"),
                 (AlignH::Center, icon::TEXT_ALIGN_CENTER, "Align centre"),
                 (AlignH::Right, icon::TEXT_ALIGN_RIGHT, "Align right"),
             ],
         ) {
-            form.immediate.push(update(id, "align_h", a));
+            form.immediate
+                .push(update(id, "align", json!({ "horizontal": a })));
         }
         ui.end_row();
         row_label(ui, "");
         if let Some(a) = icon_choice(
             ui,
-            t.align_v,
+            t.align.vertical,
             &[
                 (AlignV::Top, icon::ALIGN_TOP_SIMPLE, "Align top"),
                 (
@@ -324,7 +325,8 @@ fn text(ui: &mut Ui, form: &mut Form<'_>, e: &Element, t: &TextProps) {
                 (AlignV::Bottom, icon::ALIGN_BOTTOM_SIMPLE, "Align bottom"),
             ],
         ) {
-            form.immediate.push(update(id, "align_v", a));
+            form.immediate
+                .push(update(id, "align", json!({ "vertical": a })));
         }
         ui.end_row();
     });
@@ -469,8 +471,8 @@ fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, q: &QrProps) {
     ui.add_space(4.0);
     grid("qr-grid").show(ui, |ui| {
         let label = row_label(ui, "Error correction");
-        if let Some(e) = choice(ui, ("ecc", id), label, q.ecc, &ECC) {
-            form.immediate.push(update(id, "ecc", e));
+        if let Some(e) = choice(ui, ("ecc", id), label, q.error_correction, &ECC) {
+            form.immediate.push(update(id, "error_correction", e));
         }
         ui.end_row();
         let label = row_label(ui, "Quiet zone");
@@ -535,7 +537,17 @@ fn image(ui: &mut Ui, form: &mut Form<'_>, id: &str, i: &ImageProps) {
     });
 }
 
-/// Shows a frame's stroke, corner radius and fill.
+/// Returns the update of a frame's outline to `width` mm; 0 removes it.
+fn frame_stroke(id: &str, width: f64) -> Command {
+    if width > 0.0 {
+        update(id, "stroke", json!({ "width": width }))
+    } else {
+        update(id, "stroke", Value::Null)
+    }
+}
+
+/// Shows a frame's stroke, corner radius and fill. A stroke of 0 stands
+/// for no outline.
 fn frame_style(ui: &mut Ui, form: &mut Form<'_>, id: &str, r: &FrameProps) {
     theme::section_heading(ui, "Style");
     grid("frame-style-grid").show(ui, |ui| {
@@ -543,11 +555,11 @@ fn frame_style(ui: &mut Ui, form: &mut Form<'_>, id: &str, r: &FrameProps) {
         form.number(
             ui,
             ("stroke", id),
-            r.stroke_mm,
+            r.stroke.map_or(0.0, |s| s.width),
             0.0..=20.0,
             0.02,
             " mm",
-            |v| update(id, "stroke_mm", v),
+            |v| frame_stroke(id, v),
         )
         .labelled_by(label);
         ui.end_row();
@@ -555,11 +567,11 @@ fn frame_style(ui: &mut Ui, form: &mut Form<'_>, id: &str, r: &FrameProps) {
         form.number(
             ui,
             ("radius", id),
-            r.corner_radius_mm,
+            r.corner_radius,
             0.0..=50.0,
             0.05,
             " mm",
-            |v| update(id, "corner_radius_mm", v),
+            |v| update(id, "corner_radius", v),
         )
         .labelled_by(label);
         ui.end_row();
@@ -584,11 +596,11 @@ fn line(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &LineProps) {
         form.number(
             ui,
             ("stroke", id),
-            l.stroke_mm,
+            l.stroke.width,
             0.0..=20.0,
             0.02,
             " mm",
-            |v| update(id, "stroke_mm", v),
+            |v| update(id, "stroke", json!({ "width": v })),
         )
         .labelled_by(label);
         ui.end_row();

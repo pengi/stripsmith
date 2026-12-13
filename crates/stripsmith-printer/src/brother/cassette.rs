@@ -6,27 +6,27 @@
 //! code is lost. Widths resolve through the tape rows of the reporting
 //! model's profile.
 
-use stripsmith_model::{Color, DeviceProfile, MediaKind, TapeFamily, TapeSpec};
+use stripsmith_model::{Cassette, Color, DeviceProfile, Material, MaterialType, TapeFamily};
 
 use super::media;
 use super::status::{MediaType, Status, TapeColour, TextColour};
 
-/// Maps a status media type (byte 11, p. 27) to a model media kind. `None`
+/// Maps a status media type (byte 11, p. 27) to a material type. `None`
 /// for no media and incompatible tape: neither holds a usable tape.
-pub fn media_kind(m: MediaType) -> Option<MediaKind> {
+pub fn media_kind(m: MediaType) -> Option<MaterialType> {
     match m {
         MediaType::NoMedia | MediaType::Incompatible => None,
-        MediaType::LaminatedTape => Some(MediaKind::Laminated),
-        MediaType::NonLaminatedTape => Some(MediaKind::NonLaminated),
-        MediaType::FabricTape => Some(MediaKind::Fabric),
-        MediaType::FlexibleIdTape => Some(MediaKind::FlexibleId),
-        MediaType::SatinTape => Some(MediaKind::Satin),
-        MediaType::HeatShrink2to1 => Some(MediaKind::HeatShrink),
-        MediaType::HeatShrink3to1 => Some(MediaKind::HeatShrink3To1),
+        MediaType::LaminatedTape => Some(MaterialType::Laminated),
+        MediaType::NonLaminatedTape => Some(MaterialType::NonLaminated),
+        MediaType::FabricTape => Some(MaterialType::Fabric),
+        MediaType::FlexibleIdTape => Some(MaterialType::FlexibleId),
+        MediaType::SatinTape => Some(MaterialType::Satin),
+        MediaType::HeatShrink2to1 => Some(MaterialType::HeatShrink),
+        MediaType::HeatShrink3to1 => Some(MaterialType::HeatShrink3To1),
         MediaType::FleTape | MediaType::SelfLaminatingTape => {
-            Some(MediaKind::Other(m.name().to_lowercase()))
+            Some(MaterialType::Other(m.name().to_lowercase()))
         }
-        MediaType::Unknown(c) => Some(MediaKind::Other(format!("media type {c:02X}h"))),
+        MediaType::Unknown(c) => Some(MaterialType::Other(format!("media type {c:02X}h"))),
     }
 }
 
@@ -112,14 +112,14 @@ pub fn width_mm(
     }
 }
 
-/// Returns the tape a status block describes, with widths from `profile`
+/// Returns the cassette a status block describes, with widths from `profile`
 /// (see [`profile_for`]). `None` without media, with incompatible tape,
 /// with the "No media" error bit, or with an unknown width.
 pub fn loaded_tape(
     status: &Status,
     profile: Option<&DeviceProfile>,
     hint_mm: Option<f64>,
-) -> Option<TapeSpec> {
+) -> Option<Cassette> {
     // Error information 1, bit 0: no media (p. 26).
     if status.error1 & 0x01 != 0 {
         return None;
@@ -132,14 +132,16 @@ pub fn loaded_tape(
         TapeColour::WhiteFlexId | TapeColour::YellowFlexId
     ) && media.family() == TapeFamily::Tape
     {
-        media = MediaKind::FlexibleId;
+        media = MaterialType::FlexibleId;
     }
     let width_mm = width_mm(profile, media.family(), status.media_width_mm, hint_mm)?;
-    Some(TapeSpec {
-        width_mm,
-        media,
-        tape_color: tape_color(status.tape_colour),
-        text_color: text_color(status.text_colour),
+    Some(Cassette {
+        size: width_mm,
+        material: Material {
+            r#type: media,
+            color: tape_color(status.tape_colour),
+            text_color: text_color(status.text_colour),
+        },
     })
 }
 
@@ -189,35 +191,35 @@ mod tests {
         assert_eq!(media_kind(MediaType::from_code(0xFF)), None);
         assert_eq!(
             media_kind(MediaType::from_code(0x11)),
-            Some(MediaKind::HeatShrink)
+            Some(MaterialType::HeatShrink)
         );
         assert_eq!(
             media_kind(MediaType::from_code(0x17)),
-            Some(MediaKind::HeatShrink3To1)
+            Some(MaterialType::HeatShrink3To1)
         );
         assert_eq!(
             media_kind(MediaType::from_code(0x05)),
-            Some(MediaKind::Other("media type 05h".into()))
+            Some(MaterialType::Other("media type 05h".into()))
         );
         assert_eq!(
             media_kind(MediaType::from_code(0x04)),
-            Some(MediaKind::Fabric)
+            Some(MaterialType::Fabric)
         );
         assert_eq!(
             media_kind(MediaType::from_code(0x14)),
-            Some(MediaKind::FlexibleId)
+            Some(MaterialType::FlexibleId)
         );
         assert_eq!(
             media_kind(MediaType::from_code(0x15)),
-            Some(MediaKind::Satin)
+            Some(MaterialType::Satin)
         );
         assert_eq!(
             media_kind(MediaType::from_code(0x13)),
-            Some(MediaKind::Other("fle tape".into()))
+            Some(MaterialType::Other("fle tape".into()))
         );
         assert_eq!(
             media_kind(MediaType::from_code(0x16)),
-            Some(MediaKind::Other("self-laminating tape".into()))
+            Some(MaterialType::Other("self-laminating tape".into()))
         );
     }
 
@@ -269,7 +271,7 @@ mod tests {
         let s = Status::decode(&b).unwrap();
         let p = profile_for(&s, None);
         let t = loaded_tape(&s, p.as_ref(), None).unwrap();
-        assert_eq!((t.width_mm, t.media), (36.0, MediaKind::Laminated));
+        assert_eq!((t.size, t.material.r#type), (36.0, MaterialType::Laminated));
     }
 
     #[test]
@@ -279,8 +281,8 @@ mod tests {
         let p = pt_p750w();
         let t = loaded_tape(&Status::decode(&b).unwrap(), Some(&p), None).unwrap();
         assert_eq!(
-            (t.media, t.tape_color),
-            (MediaKind::FlexibleId, Color::Yellow)
+            (t.material.r#type, t.material.color),
+            (MaterialType::FlexibleId, Color::Yellow)
         );
         assert_eq!(
             tape_color(TapeColour::from_code(0x50)),

@@ -10,8 +10,8 @@ use std::sync::LazyLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::media::media_by_id;
-use crate::tape::{Color, MediaKind, TapeFamily, TapeSpec, widths_match};
+use crate::media_table::media_by_id;
+use crate::tape::{Cassette, Color, Material, MaterialType, TapeFamily, widths_match};
 
 /// Built-in tape list.
 const TAPES_CSV: &str = include_str!("../data/tapes.csv");
@@ -52,7 +52,7 @@ pub struct TapeProduct {
     pub family: TapeFamily,
     /// Nominal width in mm.
     pub width_mm: f64,
-    pub media: MediaKind,
+    pub media: MaterialType,
     pub tape_color: Color,
     pub text_color: Color,
     /// Product line within the media kind, if any.
@@ -69,7 +69,7 @@ impl TapeProduct {
     pub fn new(
         code: &str,
         width_mm: f64,
-        media: MediaKind,
+        media: MaterialType,
         tape_color: Color,
         text_color: Color,
     ) -> Self {
@@ -86,22 +86,25 @@ impl TapeProduct {
     }
 
     /// Returns the tape the product holds.
-    pub fn spec(&self) -> TapeSpec {
-        TapeSpec {
-            width_mm: self.width_mm,
-            media: self.media.clone(),
-            tape_color: self.tape_color.clone(),
-            text_color: self.text_color.clone(),
+    pub fn spec(&self) -> Cassette {
+        Cassette {
+            size: self.width_mm,
+            material: Material {
+                r#type: self.media.clone(),
+                color: self.tape_color.clone(),
+                text_color: self.text_color.clone(),
+            },
         }
     }
 
     /// Returns whether the product holds `tape`: same width, media and
     /// colours. The variant is not part of a tape spec.
-    pub fn matches(&self, tape: &TapeSpec) -> bool {
-        widths_match(self.width_mm, tape.width_mm)
-            && self.media == tape.media
-            && self.tape_color == tape.tape_color
-            && self.text_color == tape.text_color
+    pub fn matches(&self, tape: &Cassette) -> bool {
+        let m = &tape.material;
+        widths_match(self.width_mm, tape.size)
+            && self.media == m.r#type
+            && self.tape_color == m.color
+            && self.text_color == m.text_color
     }
 
     /// Returns whether every whitespace-separated word of `text` occurs in
@@ -129,20 +132,23 @@ impl fmt::Display for TapeProduct {
 }
 
 /// Maps a `type` of the tape list to media kind and variant.
-fn media_of_type(kind: &str) -> Option<(MediaKind, Option<ProductVariant>)> {
+fn media_of_type(kind: &str) -> Option<(MaterialType, Option<ProductVariant>)> {
     Some(match kind {
-        "Laminated" => (MediaKind::Laminated, None),
+        "Laminated" => (MaterialType::Laminated, None),
         // Laminated TZe tapes: the status block reports laminated (01h).
-        "Strong Adhesive" => (MediaKind::Laminated, Some(ProductVariant::StrongAdhesive)),
-        "Security" => (MediaKind::Laminated, Some(ProductVariant::Security)),
-        "Flexible ID" => (MediaKind::FlexibleId, None),
-        "Non-laminated" => (MediaKind::NonLaminated, None),
-        "Fabric" => (MediaKind::Fabric, None),
+        "Strong Adhesive" => (
+            MaterialType::Laminated,
+            Some(ProductVariant::StrongAdhesive),
+        ),
+        "Security" => (MaterialType::Laminated, Some(ProductVariant::Security)),
+        "Flexible ID" => (MaterialType::FlexibleId, None),
+        "Non-laminated" => (MaterialType::NonLaminated, None),
+        "Fabric" => (MaterialType::Fabric, None),
         // Satin ribbon (TZe-R): not laminated, no half cut.
-        "Ribbon" => (MediaKind::Satin, None),
+        "Ribbon" => (MaterialType::Satin, None),
         // HS 2:1 tubes (HSe-2x1); 3:1 tubes (HSe-2x1E) use the next entry.
-        "Heat Shrink Tube" => (MediaKind::HeatShrink, None),
-        "Heat Shrink Tube 3:1" => (MediaKind::HeatShrink3To1, None),
+        "Heat Shrink Tube" => (MaterialType::HeatShrink, None),
+        "Heat Shrink Tube 3:1" => (MaterialType::HeatShrink3To1, None),
         _ => return None,
     })
 }
@@ -248,7 +254,7 @@ impl ProductCatalogue {
     }
 
     /// Returns the products that hold `tape`.
-    pub fn matching<'a>(&'a self, tape: &'a TapeSpec) -> impl Iterator<Item = &'a TapeProduct> {
+    pub fn matching<'a>(&'a self, tape: &'a Cassette) -> impl Iterator<Item = &'a TapeProduct> {
         self.products.iter().filter(move |p| p.matches(tape))
     }
 
@@ -298,7 +304,7 @@ mod tests {
         assert_eq!(tze36.len(), 13);
         let hs3 = all
             .iter()
-            .filter(|x| x.media == MediaKind::HeatShrink3To1)
+            .filter(|x| x.media == MaterialType::HeatShrink3To1)
             .collect::<Vec<_>>();
         assert_eq!(hs3.len(), 10);
         for profile in crate::profile::device_profiles() {
@@ -330,7 +336,7 @@ mod tests {
         assert_eq!(p.tape_color, Color::White);
         let s = c.find("TZe-S961").unwrap();
         assert_eq!(s.variant, Some(ProductVariant::StrongAdhesive));
-        assert_eq!(c.find("TZe-FX661").unwrap().media, MediaKind::FlexibleId);
+        assert_eq!(c.find("TZe-FX661").unwrap().media, MaterialType::FlexibleId);
         let h = c.find("HSe-651E").unwrap();
         assert_eq!(
             (
@@ -339,12 +345,12 @@ mod tests {
                 h.tape_color.clone(),
                 h.length_m
             ),
-            (21.0, MediaKind::HeatShrink3To1, Color::Yellow, Some(1.5))
+            (21.0, MaterialType::HeatShrink3To1, Color::Yellow, Some(1.5))
         );
         assert_eq!(c.find("HSe-261E").unwrap().width_mm, 31.0);
         assert_eq!(c.find("HSe-211E").unwrap().width_mm, 5.2);
         // 2:1 and 3:1 tubes of the same colour are distinct tapes.
-        assert_eq!(c.find("HSe-231").unwrap().media, MediaKind::HeatShrink);
+        assert_eq!(c.find("HSe-231").unwrap().media, MaterialType::HeatShrink);
     }
 
     /// The user's cassettes (plan.md "Tape catalogue and heat-shrink
@@ -352,28 +358,30 @@ mod tests {
     #[test]
     fn user_cassettes_resolve() {
         let c = ProductCatalogue::builtin();
-        let tube = |w| TapeSpec {
-            width_mm: w,
-            media: MediaKind::HeatShrink,
-            tape_color: Color::White,
-            text_color: Color::Black,
+        let tube = |w| Cassette {
+            size: w,
+            material: Material {
+                r#type: MaterialType::HeatShrink,
+                color: Color::White,
+                text_color: Color::Black,
+            },
         };
         for (code, spec) in [
             (
                 "TZe-221",
-                TapeSpec::laminated(9.0, Color::White, Color::Black),
+                Cassette::laminated(9.0, Color::White, Color::Black),
             ),
             (
                 "TZe-621",
-                TapeSpec::laminated(9.0, Color::Yellow, Color::Black),
+                Cassette::laminated(9.0, Color::Yellow, Color::Black),
             ),
             (
                 "TZe-241",
-                TapeSpec::laminated(18.0, Color::White, Color::Black),
+                Cassette::laminated(18.0, Color::White, Color::Black),
             ),
             (
                 "TZe-251",
-                TapeSpec::laminated(24.0, Color::White, Color::Black),
+                Cassette::laminated(24.0, Color::White, Color::Black),
             ),
             ("HSe-231", tube(11.7)),
             ("HSe-241", tube(17.7)),
@@ -390,18 +398,25 @@ mod tests {
         let s = c.find("TZe-SE4").unwrap();
         assert_eq!(
             (&s.media, s.variant),
-            (&MediaKind::Laminated, Some(ProductVariant::Security))
+            (&MaterialType::Laminated, Some(ProductVariant::Security))
         );
-        assert_eq!(c.find("TZe-R231").unwrap().media, MediaKind::Satin);
-        assert_eq!(c.find("TZe-FA3").unwrap().media, MediaKind::Fabric);
-        assert_eq!(c.find("TZe-N231").unwrap().media, MediaKind::NonLaminated);
+        assert_eq!(c.find("TZe-R231").unwrap().media, MaterialType::Satin);
+        assert_eq!(c.find("TZe-FA3").unwrap().media, MaterialType::Fabric);
+        assert_eq!(
+            c.find("TZe-N231").unwrap().media,
+            MaterialType::NonLaminated
+        );
         assert_eq!(c.find("HSe-251").unwrap().length_m, Some(1.5));
         assert_eq!(
             c.find("TZe-RN34").unwrap().tape_color,
             Color::Other("navy blue".into())
         );
         assert_eq!(c.find("TZe-MQG35").unwrap().tape_color, Color::LimeGreen);
-        assert!(c.products.iter().any(|p| p.media == MediaKind::FlexibleId));
+        assert!(
+            c.products
+                .iter()
+                .any(|p| p.media == MaterialType::FlexibleId)
+        );
         assert!(
             c.products
                 .iter()
@@ -454,11 +469,11 @@ mod tests {
             (p.width_mm, p.media.clone(), p.length_m)
         };
         assert_eq!(c.products.len(), 139);
-        assert_eq!(w("TZe-251"), (24.0, MediaKind::Laminated, Some(8.0)));
-        assert_eq!(w("TZe-221"), (9.0, MediaKind::Laminated, Some(8.0)));
-        assert_eq!(w("HSe-211"), (5.8, MediaKind::HeatShrink, Some(1.5)));
-        assert_eq!(w("HSe-221"), (8.8, MediaKind::HeatShrink, Some(1.5)));
-        assert_eq!(w("HSe-251"), (23.6, MediaKind::HeatShrink, Some(1.5)));
+        assert_eq!(w("TZe-251"), (24.0, MaterialType::Laminated, Some(8.0)));
+        assert_eq!(w("TZe-221"), (9.0, MaterialType::Laminated, Some(8.0)));
+        assert_eq!(w("HSe-211"), (5.8, MaterialType::HeatShrink, Some(1.5)));
+        assert_eq!(w("HSe-221"), (8.8, MaterialType::HeatShrink, Some(1.5)));
+        assert_eq!(w("HSe-251"), (23.6, MaterialType::HeatShrink, Some(1.5)));
         let first = &c.products[0];
         assert_eq!(first.code, "TZe-161");
         assert_eq!(
@@ -487,7 +502,7 @@ mod tests {
         assert_eq!(c.find("tze-621").unwrap().tape_color, Color::Yellow);
         assert_eq!(c.find(" HSE-241 ").unwrap().width_mm, 17.7);
         assert!(c.find("TZe-999").is_none());
-        let yellow = TapeSpec::laminated(9.0, Color::Yellow, Color::Black);
+        let yellow = Cassette::laminated(9.0, Color::Yellow, Color::Black);
         let codes: Vec<_> = c.matching(&yellow).map(|p| p.code.as_str()).collect();
         assert!(codes.contains(&"TZe-621"), "{codes:?}");
         assert!(codes.iter().all(|c| c.starts_with("TZe-")));
@@ -499,14 +514,14 @@ mod tests {
             TapeProduct::new(
                 "tze-621",
                 9.0,
-                MediaKind::Laminated,
+                MaterialType::Laminated,
                 Color::Red,
                 Color::Black,
             ),
             TapeProduct::new(
                 "X-1",
                 12.0,
-                MediaKind::Laminated,
+                MaterialType::Laminated,
                 Color::Clear,
                 Color::Black,
             ),

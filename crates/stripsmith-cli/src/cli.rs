@@ -110,7 +110,7 @@ pub enum TapeCmd {
         product: Option<String>,
         #[arg(long, value_name = "MM")]
         width: Option<f64>,
-        /// Media (default `laminated`).
+        /// Material type (default `laminated`).
         #[arg(long, value_name = "KIND")]
         media: Option<String>,
         /// Tape colour (default `white`).
@@ -119,7 +119,8 @@ pub enum TapeCmd {
         /// Text colour (default `black`).
         #[arg(long, value_name = "C")]
         text_color: Option<String>,
-        /// Takes media and colours from the target tape of this template.
+        /// Takes material type and colours from the tape media of this
+        /// template.
         #[arg(long, value_name = "TEMPLATE")]
         from_template: Option<PathBuf>,
     },
@@ -214,7 +215,7 @@ pub struct ValidateArgs {
     /// Checks against a loaded tape of this width.
     #[arg(long, value_name = "MM")]
     pub tape_width: Option<f64>,
-    /// Media of the loaded tape (e.g. `laminated`).
+    /// Material type of the loaded tape (e.g. `laminated`).
     #[arg(long, value_name = "KIND")]
     pub media: Option<String>,
     /// Tape colour of the loaded tape (e.g. `white`).
@@ -229,7 +230,7 @@ pub struct ValidateArgs {
 pub struct NewArgs {
     /// Output path: a `.strip` ZIP if it ends in `.strip`, else a directory.
     pub path: PathBuf,
-    /// Tape width in mm.
+    /// Tape size across the feed in mm.
     #[arg(long, default_value_t = 12.0, value_name = "MM")]
     pub tape_width: f64,
     /// Resolution the label is designed for: 180 (PT-P750W, PT-H500 and

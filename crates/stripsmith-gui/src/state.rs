@@ -13,9 +13,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{MutexGuard, PoisonError};
 
-use stripsmith_app::{DocId, DocumentInfo, Workspace};
+use stripsmith_app::{ApplyOptions, DocId, DocumentInfo, Workspace};
 use stripsmith_mcp::SharedWorkspace;
-use stripsmith_model::{Bounds, Command, DeviceProfile, Node, Template};
+use stripsmith_model::{Bounds, Cassette, Command, DeviceProfile, Point, TapeMedia, Template};
 
 use crate::canvas::{CanvasState, PreviewCache};
 use crate::clipboard::Clipboard;
@@ -52,14 +52,21 @@ pub fn outermost(t: &Template, ids: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for n in t.walk() {
         let inside = n.parent.is_some_and(|p| covered.contains(&p));
-        if inside || ids.contains(&n.element.id) {
-            covered.push(&n.element.id);
+        let id = n.element.id();
+        if inside || ids.iter().any(|s| s == id) {
+            covered.push(id);
             if !inside {
-                out.push(n.element.id.clone());
+                out.push(id.to_owned());
             }
         }
     }
     out
+}
+
+/// Returns the cassette of the template's Brother tape media; `None` for
+/// other media, which the editor cannot print.
+pub fn template_cassette(t: &Template) -> Option<Cassette> {
+    t.media.brother_tape().ok().map(TapeMedia::cassette)
 }
 
 /// Returns the ids from the top-level ancestor of element `id` down to
@@ -124,9 +131,9 @@ pub fn context_groups(t: &Template, selection: &[String]) -> Vec<String> {
         })
         .collect();
     t.walk()
-        .map(|n| &n.element.id)
-        .filter(|id| ancestors.contains(*id) && !selection.contains(id))
-        .cloned()
+        .map(|n| n.element.id())
+        .filter(|id| ancestors.contains(*id) && !selection.iter().any(|s| s == id))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -384,12 +391,18 @@ impl Editor {
 
     /// Applies commands as one undo step like [`Editor::apply`]; returns
     /// the ids of elements the commands added, `None` on failure or
-    /// without commands.
+    /// without commands. Layout-derived values the commands leave out
+    /// come from the layout of the shown data row, so elements keep the
+    /// place the canvas shows.
     pub fn apply_ids(&mut self, commands: Vec<Command>) -> Option<Vec<String>> {
         if commands.is_empty() {
             return None;
         }
-        let result = self.ws().apply(&self.doc, commands);
+        let options = ApplyOptions {
+            row: Some(self.data.selected_data()),
+            ..ApplyOptions::default()
+        };
+        let result = self.ws().apply_with(&self.doc, commands, options);
         match result {
             Ok(outcome) => {
                 self.refresh();
@@ -482,59 +495,46 @@ impl Editor {
         }
     }
 
-    /// Returns the bounds of element `id` in label coordinates as the
-    /// preview shows it: resolved for the shown data row, else from the
-    /// stored tree.
+    /// Returns the box of element `id` in label coordinates as the preview
+    /// shows it: resolved for the shown data row, else from the stored
+    /// tree where it holds without layout.
     pub fn bounds(&self, id: &str) -> Option<Bounds> {
         self.preview
             .resolved
             .as_ref()
             .and_then(|r| r.bounds(id))
-            .or_else(|| self.template().absolute_bounds(id))
-    }
-
-    /// Returns the bounds of `node` as the preview shows it, like
-    /// [`Editor::bounds`].
-    pub fn node_bounds(&self, node: &Node<'_>) -> Bounds {
-        self.preview
-            .resolved
-            .as_ref()
-            .and_then(|r| r.bounds(&node.element.id))
-            .unwrap_or(node.absolute)
+            .or_else(|| resolved::stored_bounds(self.template(), id))
     }
 
     /// Returns the label length of the shown data row, mm: hug and auto
     /// layout make it depend on the row's values.
     pub fn label_length_mm(&self) -> f64 {
-        self.preview
-            .resolved
-            .as_ref()
-            .map_or_else(|| self.template().label_length_mm(), |r| r.length_mm)
+        let t = self.template();
+        self.preview.resolved.as_ref().map_or_else(
+            || t.label_length().unwrap_or_else(|| t.label_length_for(0.0)),
+            |r| r.length_mm,
+        )
     }
 
-    /// Returns `absolute`, bounds in label coordinates, as the stored
-    /// bounds of element `id`: relative to its parent frame's bounds as the
-    /// preview shows it, rounded like drags. Top-level bounds are absolute
-    /// and come back unchanged.
-    pub fn stored_bounds(&self, id: &str, absolute: Bounds) -> Bounds {
+    /// Returns `absolute`, a point in label coordinates, as the stored
+    /// position of element `id`: relative to its parent frame's box as the
+    /// preview shows it, rounded like drags. Top-level positions are
+    /// absolute and come back unchanged.
+    pub fn stored_position(&self, id: &str, absolute: Point) -> Point {
         let t = self.template();
         let parent = t.location(id).ok().and_then(|l| l.parent);
         match parent.and_then(|p| self.bounds(&p)) {
             None => absolute,
-            Some(origin) => Bounds {
-                x: round_mm(absolute.x - origin.x),
-                y: round_mm(absolute.y - origin.y),
-                ..absolute
-            },
+            Some(origin) => Point::new(
+                round_mm(absolute.x - origin.x),
+                round_mm(absolute.y - origin.y),
+            ),
         }
     }
 
     /// Returns the printable height of the document's tape, mm.
     pub fn printable_height_mm(&self) -> Option<f64> {
-        self.ws()
-            .layout(&self.doc)
-            .ok()
-            .map(|l| l.printable_height_mm)
+        self.ws().layout(&self.doc).ok().map(|l| l.printable_height)
     }
 
     /// Drops selected ids whose elements no longer exist (after undo,
@@ -596,19 +596,16 @@ impl Editor {
     /// Moves the selected elements by a delta, as one undo step.
     pub fn nudge(&mut self, dx_mm: f64, dy_mm: f64) {
         let t = self.template();
-        // Auto layout places its children; their stored x and y are hints.
+        // Auto layout places its children; only free children move.
         let commands = outermost(t, &self.selection)
             .iter()
-            .filter(|id| !resolved::is_placed_by_layout(t, id))
             .filter_map(|id| t.element(id))
-            .map(|e| {
-                let mut bounds = e.bounds;
-                bounds.x = round_mm(bounds.x + dx_mm);
-                bounds.y = round_mm(bounds.y + dy_mm);
-                Command::SetBounds {
-                    id: e.id.clone(),
-                    bounds,
-                }
+            .filter_map(|e| {
+                let p = e.position()?;
+                Some(Command::SetPosition {
+                    id: e.id().to_owned(),
+                    position: Point::new(round_mm(p.x + dx_mm), round_mm(p.y + dy_mm)),
+                })
             })
             .collect();
         self.apply(commands);
@@ -629,29 +626,32 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{Element, ElementKind, FrameProps};
+    use stripsmith_model::{
+        Arrangement, ElementKind, FrameProps, FreeChild, FreeRule, Node, Point, Size,
+    };
 
-    fn rect(id: &str) -> Element {
-        Element::new(
-            id,
-            Bounds::new(0.0, 0.0, 2.0, 2.0),
-            ElementKind::Frame(FrameProps::rectangle()),
-        )
+    fn rect(id: &str) -> FreeChild {
+        FreeChild {
+            position: Point::default(),
+            size: Size::<FreeRule>::fixed(2.0, 2.0),
+            node: Node::new(id, ElementKind::Frame(FrameProps::rectangle())),
+        }
     }
 
-    fn group(id: &str, children: Vec<Element>) -> Element {
-        let mut g = Element::new(
-            id,
-            Bounds::new(0.0, 0.0, 10.0, 5.0),
-            ElementKind::Frame(FrameProps::default()),
-        );
-        g.children = children;
-        g
+    fn group(id: &str, children: Vec<FreeChild>) -> FreeChild {
+        FreeChild {
+            position: Point::default(),
+            size: Size::<FreeRule>::fixed(10.0, 5.0),
+            node: Node::new(
+                id,
+                ElementKind::Frame(FrameProps::container(Arrangement::Free { children })),
+            ),
+        }
     }
 
     /// `g` holds `a` (holding `a1`, `a2`) and `b` (holding `b1`).
     fn tree() -> Template {
-        let mut t = stripsmith_app::new_template("t", 12.0, 180);
+        let mut t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
         t.elements = vec![group(
             "g",
             vec![

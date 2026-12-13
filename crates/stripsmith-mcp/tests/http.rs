@@ -22,7 +22,7 @@ async fn http_endpoint_shares_workspace() {
         font_dirs: vec![fonts],
     })
     .unwrap();
-    let doc = ws.new_document(12.0, 180, "host");
+    let doc = ws.new_document(12.0, 180, "host").unwrap();
     ws.set_editor(Some(doc.clone())).unwrap();
     let ws = Arc::new(Mutex::new(ws));
 
@@ -43,8 +43,8 @@ async fn http_endpoint_shares_workspace() {
     assert!(!tools.iter().any(|t| t.name == "print_labels"));
 
     let args = json!({"doc": doc, "commands": [
-        {"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
-         "bounds": {"x": 0, "y": 0, "w": 5, "h": 5}}
+        {"op": "add_element", "kind": {"type": "frame", "stroke": {"width": 0.3}},
+         "position": {"x": 0, "y": 0}, "size": {"width": 5, "height": 5}}
     ]});
     let r = client
         .call_tool(

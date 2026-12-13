@@ -12,7 +12,8 @@ use egui_kittest::kittest::Queryable;
 use egui_phosphor::regular as icon;
 use stripsmith_gui::StripsmithApp;
 use stripsmith_model::{
-    AutoLayout, Bounds, Command, ElementKind, Field, FrameProps, LayoutDirection, TextProps,
+    Arrangement, AutoLayout, Bounds, ColumnAlign, Command, ElementKind, Field, FrameProps, Justify,
+    LayoutDirection, RowAlign, Size, SizeRule, TextProps, WhenMissing,
 };
 
 fn add(
@@ -22,9 +23,11 @@ fn add(
     bounds: Bounds,
     kind: ElementKind,
 ) -> Command {
+    // An auto-layout parent places the element itself.
     Command::AddElement {
         kind,
-        bounds,
+        size: Size::<SizeRule>::fixed(bounds.width, bounds.height),
+        position: parent.is_none().then(|| bounds.position()),
         name: name.map(str::to_owned),
         id: Some(id.to_owned()),
         index: None,
@@ -33,14 +36,14 @@ fn add(
 }
 
 fn group(direction: LayoutDirection) -> ElementKind {
-    ElementKind::Frame(FrameProps {
-        layout: Some(AutoLayout {
-            direction,
-            gap_mm: 0.5,
-            ..AutoLayout::default()
-        }),
-        ..FrameProps::default()
-    })
+    let layout = match direction {
+        LayoutDirection::Horizontal => AutoLayout::row(0.5, Justify::Start, RowAlign::Start),
+        LayoutDirection::Vertical => AutoLayout::column(0.5, Justify::Start, ColumnAlign::Start),
+    };
+    ElementKind::Frame(FrameProps::container(Arrangement::Auto {
+        layout,
+        children: Vec::new(),
+    }))
 }
 
 fn text(content: &str) -> ElementKind {
@@ -57,7 +60,7 @@ fn case_f(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     let mut h = harness_with(None, theme);
     let field = |name: &str, value: &str| Command::AddField {
         field: Field {
-            default: Some(value.to_owned()),
+            when_missing: WhenMissing::Default(value.to_owned()),
             ..Field::new(name)
         },
         index: None,
@@ -111,11 +114,16 @@ fn case_f(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
 
 fn children(h: &Harness<'_, StripsmithApp>, id: &str) -> Vec<String> {
     let t = h.state().editor.template();
-    let list = match id {
-        "" => &t.elements,
-        id => &t.element(id).unwrap().children,
-    };
-    list.iter().map(|e| e.id.clone()).collect()
+    match id {
+        "" => t.elements.iter().map(|e| e.node.id.clone()).collect(),
+        id => t
+            .element(id)
+            .unwrap()
+            .children()
+            .iter()
+            .map(|e| e.id().to_owned())
+            .collect(),
+    }
 }
 
 /// Returns the outline row labelled `label`; fields and inspector entries
@@ -135,7 +143,7 @@ fn selection(h: &Harness<'_, StripsmithApp>) -> Vec<String> {
 /// Returns the screen centre of an element on the label.
 fn canvas_point(h: &Harness<'_, StripsmithApp>, id: &str) -> Pos2 {
     let editor = &h.state().editor;
-    let bounds = editor.template().absolute_bounds(id).unwrap();
+    let bounds = editor.bounds(id).unwrap();
     editor.canvas.mapping.unwrap().bounds_rect(&bounds).center()
 }
 
@@ -279,8 +287,8 @@ fn double_click_renames_row() {
             .template()
             .element(id)
             .unwrap()
-            .name
-            .clone()
+            .name()
+            .map(str::to_owned)
     };
     let steps = undo_len(&h);
     rename(&mut h, "rack", "Rack");
@@ -319,7 +327,7 @@ fn drag_reorders_rows_within_group() {
 fn drag_moves_rows_into_group() {
     let mut h = case_f(ThemePreference::Light);
     let steps = undo_len(&h);
-    let before = h.state().editor.template().absolute_bounds("text-1");
+    let before = h.state().editor.bounds("text-1");
     drag_row(&mut h, "room", "Location", 0.0);
     assert_eq!(children(&h, "group-1"), ["group-2"]);
     assert_eq!(children(&h, "group-2"), ["text-2", "text-3", "text-1"]);

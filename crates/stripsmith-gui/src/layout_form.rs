@@ -1,31 +1,33 @@
 //! Inspector sections of dynamic layout: the position and size of every
 //! element with its size rules and the sizing of its content, and the auto
-//! layout of frames. Every change is a `set_sizing`, `set_bounds` or
-//! `update_element` command, the same commands MCP clients send.
+//! layout of frames. Every change is a `set_position`, `set_size`,
+//! `set_layout` or `update_element` command, the same commands MCP clients
+//! send.
 
 use eframe::egui::{self, Ui};
 use egui_phosphor::regular as icon;
 use serde_json::{Value, json};
 use stripsmith_app::FactsKind;
 use stripsmith_model::{
-    AutoLayout, Bounds, Command, ContentMode, ContentSizing, CrossAlign, Element, ElementKind,
-    ImageFit, Justify, LayoutDirection, QR_MAX_MODULE_DOTS, QrSizing, Rotation, SizeMode, SizeRule,
-    Sizing, Template, TextSizing,
+    AutoLayout, Bounds, ColumnAlign, Command, ContentMode, ContentSizing, CrossAlign, ElementKind,
+    ElementRef, FontSize, ImageFit, Justify, LayoutDirection, LineLayout, ModuleSize, Point,
+    QR_MAX_MODULE_SIZE, Rotation, RowAlign, SizeRule, Template,
 };
 
+use crate::actions::rotates;
 use crate::inspector::{Form, grid, row_label};
 use crate::properties::update;
-use crate::resolved;
+use crate::resolved::{self, SizeMode, axis as axis_of};
 use crate::state::round_mm;
 use crate::theme::{self, IconButton};
 
 /// Returns why Hug content has no effect on `e`, `None` when it has or
 /// when it switches the content to Fixed first.
-pub fn hug_blocker(e: &Element) -> Option<&'static str> {
-    if e.has_natural_size() || fixable(e).is_some() {
+pub fn hug_blocker(e: ElementRef<'_>) -> Option<&'static str> {
+    if e.node().has_natural_size() || fixable(e).is_some() {
         return None;
     }
-    Some(match &e.kind {
+    Some(match e.kind() {
         ElementKind::Barcode(_) => "Barcodes have no content size",
         ElementKind::Image(_) => "Images have no content size",
         ElementKind::Frame(_) => "Empty frame has no content size",
@@ -36,8 +38,9 @@ pub fn hug_blocker(e: &Element) -> Option<&'static str> {
 
 /// Returns the content sizing of `e` when it fits the box and the kind
 /// offers Fixed, the content Hug content switches to Fixed first.
-fn fixable(e: &Element) -> Option<ContentSizing> {
-    e.content_sizing()
+fn fixable(e: ElementRef<'_>) -> Option<ContentSizing> {
+    e.node()
+        .content_sizing()
         .filter(|c| c.mode() == ContentMode::FitBox && c.modes().contains(&ContentMode::Fixed))
 }
 
@@ -47,8 +50,24 @@ fn fill_blocker(t: &Template, id: &str) -> Option<&'static str> {
 }
 
 /// Returns the size rule of `axis` (0 width, 1 height).
-fn rule_of(s: &Sizing, axis: usize) -> SizeRule {
-    if axis == 0 { s.width } else { s.height }
+fn rule_of(e: ElementRef<'_>, axis: usize) -> SizeRule {
+    e.size_rule(axis_of(axis))
+}
+
+/// Returns the extent of `b` along `axis` (0 width, 1 height).
+fn extent(b: Bounds, axis: usize) -> f64 {
+    b.extent(axis_of(axis))
+}
+
+/// Returns the `set_size` command that gives `axis` of `e` the rule
+/// `rule` and keeps the other axis.
+fn set_axis(e: ElementRef<'_>, axis: usize, rule: SizeRule) -> Command {
+    let mut size = e.size();
+    *size.get_mut(axis_of(axis)) = rule;
+    Command::SetSize {
+        id: e.id().to_owned(),
+        size,
+    }
 }
 
 /// Returns the hover text of size mode `mode` on `axis` (0 width,
@@ -62,11 +81,13 @@ pub fn mode_hover(t: &Template, id: &str, axis: usize, mode: SizeMode) -> String
     match mode {
         SizeMode::Fixed => format!("Keeps the set {dim}"),
         SizeMode::Hug => {
-            let content = match &e.kind {
+            let content = match e.kind() {
                 ElementKind::Text(_) => Some("the text"),
                 ElementKind::Qr(_) => Some("the QR code"),
-                ElementKind::Frame(_) if e.children.is_empty() => None,
-                ElementKind::Frame(g) if g.layout.is_some() => Some("the children plus padding"),
+                ElementKind::Frame(_) if e.children().is_empty() => None,
+                ElementKind::Frame(g) if g.arrangement.layout().is_some() => {
+                    Some("the children plus padding")
+                }
                 ElementKind::Frame(_) => Some("the children"),
                 _ => None,
             };
@@ -85,8 +106,8 @@ pub fn mode_hover(t: &Template, id: &str, axis: usize, mode: SizeMode) -> String
             else {
                 return "Fill needs an auto-layout parent".to_owned();
             };
-            let name = crate::outline::display_name(parent);
-            let main = match parent.auto_layout().map(|l| l.direction) {
+            let name = resolved::display_name(parent);
+            let main = match parent.auto_layout().map(AutoLayout::direction) {
                 Some(LayoutDirection::Horizontal) => 0,
                 _ => 1,
             };
@@ -104,14 +125,6 @@ fn capitalised(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
-}
-
-fn rule_mut(s: &mut Sizing, axis: usize) -> &mut SizeRule {
-    if axis == 0 {
-        &mut s.width
-    } else {
-        &mut s.height
-    }
 }
 
 /// Shows a compact toggle button with an icon, labelled `label` for
@@ -259,17 +272,22 @@ fn axis_names(axis: usize) -> (&'static str, &'static str) {
 /// Shows the position and size of `e` as one table with a Width and a
 /// Height column: the position, a size mode per axis with the fields of
 /// that mode, the rotation of kinds that rotate, then the content sizing.
-pub(crate) fn position_size_section(ui: &mut Ui, form: &mut Form<'_>, t: &Template, e: &Element) {
+pub(crate) fn position_size_section(
+    ui: &mut Ui,
+    form: &mut Form<'_>,
+    t: &Template,
+    e: ElementRef<'_>,
+) {
     theme::section_heading(ui, "Position & size");
     // Bounds show on the label as the shown data row lays them out; the
-    // stored x and y are relative to the parent's origin.
+    // stored position is relative to the parent's origin. `None` when
+    // neither the render nor the stored tree gives the box.
     let shown = form
         .preview
         .resolved
         .as_ref()
-        .and_then(|r| r.bounds(&e.id))
-        .or_else(|| t.absolute_bounds(&e.id))
-        .unwrap_or(e.bounds);
+        .and_then(|r| r.bounds(e.id()))
+        .or_else(|| resolved::stored_bounds(t, e.id()));
     let table = Table::new(ui);
     let weak = theme::current(ui).text_weak;
     ui.scope(|ui| {
@@ -284,7 +302,7 @@ pub(crate) fn position_size_section(ui: &mut Ui, form: &mut Form<'_>, t: &Templa
         });
         position_line(ui, form, &table, t, e, shown);
         size_lines(ui, form, &table, t, e, shown);
-        if rotates(e) {
+        if rotates(e.kind()) {
             rotation_line(ui, form, &table, e);
         }
         content_lines(ui, form, &table, e, shown);
@@ -299,20 +317,21 @@ fn position_line(
     form: &mut Form<'_>,
     table: &Table,
     t: &Template,
-    e: &Element,
-    shown: Bounds,
+    e: ElementRef<'_>,
+    shown: Option<Bounds>,
 ) {
-    let id = e.id.as_str();
-    let f = e.bounds;
-    let placer = t
-        .parent_of(id)
-        .ok()
-        .flatten()
-        .filter(|p| p.auto_layout().is_some());
+    let id = e.id();
+    let placer = match e.position() {
+        Some(stored) => Err(stored),
+        None => Ok(t.parent_of(id).ok().flatten()),
+    };
     table.line(ui, "Position", |ui| match placer {
-        Some(p) => {
+        Ok(p) => {
+            let Some(p) = p else {
+                return;
+            };
             cell(ui, table.span_w(), |ui| {
-                let frame = crate::outline::display_name(p);
+                let frame = resolved::display_name(p);
                 let weak = theme::current(ui).text_weak;
                 let tip = format!("Select frame `{frame}`");
                 let button_w = ICON_SIZE + 2.0 * ui.spacing().button_padding.x;
@@ -341,30 +360,35 @@ fn position_line(
                 }
             });
         }
-        None => {
-            let (ox, oy) = (shown.x - f.x, shown.y - f.y);
-            let set = |bounds: Bounds| Command::SetBounds {
+        Err(stored) => {
+            // The parent's shown origin turns label coordinates back into
+            // the stored position.
+            let at = shown.map_or_else(
+                || t.absolute_position(id).unwrap_or(stored),
+                |b| b.position(),
+            );
+            let origin = at - stored;
+            let set = |position: Point| Command::SetPosition {
                 id: id.to_owned(),
-                bounds,
+                position,
             };
             cell(ui, table.col_w, |ui| {
                 fields_wide(ui, table.col_w, |ui| {
-                    let r =
-                        form.number(ui, ("x", id), shown.x, -1000.0..=1000.0, 0.1, " mm", |v| {
-                            set(Bounds {
-                                x: round_mm(v - ox),
-                                ..f
-                            })
-                        });
+                    let r = form.number(ui, ("x", id), at.x, -1000.0..=1000.0, 0.1, " mm", |v| {
+                        set(Point {
+                            x: round_mm(v - origin.x),
+                            ..stored
+                        })
+                    });
                     name(ui, &r, "Position x");
                 });
             });
             cell(ui, table.col_w, |ui| {
                 fields_wide(ui, table.col_w, |ui| {
-                    let r = form.number(ui, ("y", id), shown.y, -100.0..=100.0, 0.1, " mm", |v| {
-                        set(Bounds {
-                            y: round_mm(v - oy),
-                            ..f
+                    let r = form.number(ui, ("y", id), at.y, -100.0..=100.0, 0.1, " mm", |v| {
+                        set(Point {
+                            y: round_mm(v - origin.y),
+                            ..stored
                         })
                     });
                     name(ui, &r, "Position y");
@@ -404,8 +428,8 @@ fn size_lines(
     form: &mut Form<'_>,
     table: &Table,
     t: &Template,
-    e: &Element,
-    shown: Bounds,
+    e: ElementRef<'_>,
+    shown: Option<Bounds>,
 ) {
     let to_fixed = fixable(e).map(|c| c.with_mode(ContentMode::Fixed, fitted(form, e)));
     let switch = to_fixed.as_ref().and_then(value_text);
@@ -417,8 +441,8 @@ fn size_lines(
             });
         }
     });
-    let sized = resolved::placement(t, &e.id).sized;
-    let lines = [0, 1].map(|axis| axis_lines(rule_of(&e.sizing, axis).mode));
+    let sized = resolved::placement(t, e.id()).sized;
+    let lines = [0, 1].map(|axis| axis_lines(SizeMode::of(rule_of(e, axis))));
     let count = lines.iter().map(|l| l.len()).max().unwrap_or(0);
     for i in 0..count {
         table.line(ui, "", |ui| {
@@ -445,56 +469,53 @@ fn size_lines(
 fn axis_line(
     ui: &mut Ui,
     form: &mut Form<'_>,
-    e: &Element,
+    e: ElementRef<'_>,
     axis: usize,
     line: AxisLine,
-    shown: Bounds,
+    shown: Option<Bounds>,
     sized: Option<SizeMode>,
 ) {
     let (cap, dim) = axis_names(axis);
-    let id = e.id.as_str();
-    let f = e.bounds;
+    let id = e.id();
+    let rule = rule_of(e, axis);
     let width = ui.available_width();
     match line {
         AxisLine::Value => {
-            let (key, value, max) = if axis == 0 {
-                ("w", f.w, 1000.0)
+            let SizeRule::Fixed(value) = rule else {
+                return;
+            };
+            let (key, max) = if axis == 0 {
+                ("w", 1000.0)
             } else {
-                ("h", f.h, 100.0)
+                ("h", 100.0)
             };
             fields_wide(ui, width, |ui| {
                 let r = form.number(ui, (key, id), value, 0.1..=max, 0.1, " mm", |v| {
-                    let mut bounds = f;
-                    if axis == 0 {
-                        bounds.w = v;
-                    } else {
-                        bounds.h = v;
-                    }
-                    Command::SetBounds {
-                        id: id.to_owned(),
-                        bounds,
-                    }
+                    set_axis(e, axis, SizeRule::Fixed(v))
                 });
                 name(ui, &r, cap);
             });
         }
         AxisLine::Resolved => {
-            let v = if axis == 0 { shown.w } else { shown.h };
             let hover = match sized {
                 Some(SizeMode::Hug) => "Set by hug sizing".to_owned(),
                 Some(SizeMode::Fill) => "Set by fill sizing".to_owned(),
                 _ => format!("Set {dim}: the mode has no effect here"),
             };
+            let text = shown.map_or_else(
+                || "= ? mm".to_owned(),
+                |b| format!("= {:.1} mm", extent(b, axis)),
+            );
             let weak = theme::current(ui).text_weak;
-            ui.label(egui::RichText::new(format!("= {v:.1} mm")).color(weak))
+            ui.label(egui::RichText::new(text).color(weak))
                 .on_hover_text(hover);
         }
         AxisLine::Min | AxisLine::Max => {
-            let rule = rule_of(&e.sizing, axis);
+            let limits = rule.limits().unwrap_or_default();
             let (prefix, key, value, what) = if line == AxisLine::Min {
-                ("Min", "min", rule.min_mm, "Smallest")
+                ("Min", "min", limits.min, "Smallest")
             } else {
-                ("Max", "max", rule.max_mm, "Largest")
+                ("Max", "max", limits.max, "Largest")
             };
             let prefix_w = ["Min", "Max"]
                 .map(|p| text_width(ui, p, egui::TextStyle::Small))
@@ -505,17 +526,17 @@ fn axis_line(
                 fields_wide(ui, rest, |ui| {
                     let r = form
                         .optional_number(ui, (key, dim, id), value, 0.1, |v| {
-                            let mut sizing = e.sizing;
-                            let rule = rule_mut(&mut sizing, axis);
+                            let mut limits = limits;
                             if line == AxisLine::Min {
-                                rule.min_mm = v;
+                                limits.min = v;
                             } else {
-                                rule.max_mm = v;
+                                limits.max = v;
                             }
-                            Command::SetSizing {
-                                id: id.to_owned(),
-                                sizing,
-                            }
+                            let rule = match rule {
+                                SizeRule::Fill(_) => SizeRule::Fill(limits),
+                                SizeRule::Hug(_) | SizeRule::Fixed(_) => SizeRule::Hug(limits),
+                            };
+                            set_axis(e, axis, rule)
                         })
                         .on_hover_text(format!("{what} {dim}; none for no limit"));
                     name(ui, &r, &format!("{prefix} {dim}"));
@@ -526,52 +547,41 @@ fn axis_line(
 }
 
 /// Returns the command that sets `axis` of `e` to `mode`. Hug content on
-/// fit-box content also fixes the content at `to_fixed`; Fixed takes the
-/// size the axis shows (`shown`), so the box keeps its look. Either is
-/// one batch, one undo step.
+/// fit-box content also fixes the content at `to_fixed`, one batch and one
+/// undo step; Fixed takes the size the axis shows (`shown`), so the box
+/// keeps its look. Hug and Fill keep the limits of the other.
 fn mode_command(
-    e: &Element,
+    e: ElementRef<'_>,
     axis: usize,
     mode: SizeMode,
     to_fixed: Option<ContentSizing>,
-    shown: Bounds,
+    shown: Option<Bounds>,
 ) -> Command {
     if let (SizeMode::Hug, Some(content)) = (mode, to_fixed) {
         return hug_with_content(e, axis, content);
     }
-    let mut sizing = e.sizing;
-    rule_mut(&mut sizing, axis).mode = mode;
-    let set = Command::SetSizing {
-        id: e.id.clone(),
-        sizing,
+    let rule = rule_of(e, axis);
+    let limits = rule.limits().unwrap_or_default();
+    let next = match mode {
+        SizeMode::Fixed => SizeRule::Fixed(fixed_size(rule, shown, axis)),
+        SizeMode::Hug => SizeRule::Hug(limits),
+        SizeMode::Fill => SizeRule::Fill(limits),
     };
-    let mut bounds = e.bounds;
-    if axis == 0 {
-        bounds.w = shown.w;
-    } else {
-        bounds.h = shown.h;
-    }
-    if mode != SizeMode::Fixed || bounds == e.bounds {
-        return set;
-    }
-    Command::Batch {
-        commands: vec![
-            set,
-            Command::SetBounds {
-                id: e.id.clone(),
-                bounds,
-            },
-        ],
+    set_axis(e, axis, next)
+}
+
+/// Returns the size an axis with `rule` keeps when it turns fixed: the
+/// shown size, else the stored one, else the smallest the limits allow.
+fn fixed_size(rule: SizeRule, shown: Option<Bounds>, axis: usize) -> f64 {
+    match (shown, rule) {
+        (Some(b), _) => round_mm(extent(b, axis)),
+        (None, SizeRule::Fixed(v)) => v,
+        (None, SizeRule::Hug(l) | SizeRule::Fill(l)) => l.min.unwrap_or(MIN_FIXED_MM),
     }
 }
 
-/// Returns whether the kind of `e` rotates: frames and lines do not.
-fn rotates(e: &Element) -> bool {
-    matches!(
-        e.kind,
-        ElementKind::Text(_) | ElementKind::Barcode(_) | ElementKind::Qr(_) | ElementKind::Image(_)
-    )
-}
+/// Fixed size of an axis that turns fixed without a laid-out box, mm.
+const MIN_FIXED_MM: f64 = 1.0;
 
 const ROTATIONS: [(Rotation, &str); 4] = [
     (Rotation::R0, "0°"),
@@ -580,23 +590,20 @@ const ROTATIONS: [(Rotation, &str); 4] = [
     (Rotation::R270, "270°"),
 ];
 
-fn rotation_line(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: &Element) {
-    let f = e.bounds;
+fn rotation_line(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: ElementRef<'_>) {
     table.line(ui, "Rotation", |ui| {
         cell(ui, table.col_w, |ui| {
             if let Some(rotation) = combo(
                 ui,
-                ("rotation", &e.id),
+                ("rotation", e.id()),
                 "Rotation",
                 "Clockwise rotation of the content",
-                f.rotation,
+                e.node().rotation(),
                 &ROTATIONS,
                 table.col_w,
             ) {
-                form.immediate.push(Command::SetBounds {
-                    id: e.id.clone(),
-                    bounds: Bounds { rotation, ..f },
-                });
+                form.immediate
+                    .push(update(e.id(), "rotation", json!(rotation.degrees())));
             }
         });
     });
@@ -605,8 +612,8 @@ fn rotation_line(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: &Element) {
 /// Returns the size the content of `e` renders at in the shown row, in
 /// the unit of its kind: text in pt to 0.1 pt, QR in dots per module.
 /// `None` without render facts or for a code that does not fit.
-fn fitted(form: &Form<'_>, e: &Element) -> Option<f64> {
-    match form.preview.facts_of(&e.id).map(|f| &f.kind) {
+fn fitted(form: &Form<'_>, e: ElementRef<'_>) -> Option<f64> {
+    match form.preview.facts_of(e.id()).map(|f| &f.kind) {
         Some(FactsKind::Text(f)) if f.size_pt.is_finite() && f.size_pt > 0.0 => {
             Some((f.size_pt * 10.0).round() / 10.0)
         }
@@ -619,8 +626,8 @@ fn fitted(form: &Form<'_>, e: &Element) -> Option<f64> {
 /// `2 dots`; `None` when it fits the box.
 fn value_text(c: &ContentSizing) -> Option<String> {
     match c {
-        ContentSizing::Text(TextSizing::Fixed { pt }) => Some(format!("{pt} pt")),
-        ContentSizing::Qr(QrSizing::Fixed { module_dots }) => Some(dots_text(*module_dots)),
+        ContentSizing::Text(FontSize::Fixed(pt)) => Some(format!("{pt} pt")),
+        ContentSizing::Qr(ModuleSize::Fixed(dots)) => Some(dots_text(*dots)),
         _ => None,
     }
 }
@@ -635,59 +642,44 @@ fn dots_text(d: u8) -> String {
 
 /// Returns the `update_element` command that gives `e` the content sizing
 /// `c`.
-fn content_update(e: &Element, c: ContentSizing) -> Command {
+fn content_update(e: ElementRef<'_>, c: ContentSizing) -> Command {
     Command::UpdateElement {
-        id: e.id.clone(),
+        id: e.id().to_owned(),
         properties: c.patch(),
     }
 }
 
 /// Returns one batch that gives `e` the fixed content sizing `content` and
 /// hug on `axis`, so the content keeps its look and the box follows it.
-pub fn hug_with_content(e: &Element, axis: usize, content: ContentSizing) -> Command {
-    let mut sizing = e.sizing;
-    rule_mut(&mut sizing, axis).mode = SizeMode::Hug;
+pub fn hug_with_content(e: ElementRef<'_>, axis: usize, content: ContentSizing) -> Command {
+    let limits = rule_of(e, axis).limits().unwrap_or_default();
     Command::Batch {
         commands: vec![
             content_update(e, content),
-            Command::SetSizing {
-                id: e.id.clone(),
-                sizing,
-            },
+            set_axis(e, axis, SizeRule::Hug(limits)),
         ],
     }
 }
 
 /// Returns one batch that gives `e` the content sizing `content`; Fit box
 /// also makes each hugging axis fixed at its size in the shown row
-/// (`resolved`, else the stored bounds), so the box keeps its look and
-/// the content fits it.
-pub fn set_content(e: &Element, content: ContentSizing, resolved: Option<Bounds>) -> Command {
+/// (`shown`), so the box keeps its look and the content fits it.
+pub fn set_content(e: ElementRef<'_>, content: ContentSizing, shown: Option<Bounds>) -> Command {
     let set = content_update(e, content);
-    let hugging = [0, 1].map(|axis| rule_of(&e.sizing, axis).mode == SizeMode::Hug);
+    let hugging = [0, 1].map(|axis| matches!(rule_of(e, axis), SizeRule::Hug(_)));
     if content.mode() != ContentMode::FitBox || hugging == [false, false] {
         return set;
     }
-    let shown = resolved.unwrap_or(e.bounds);
-    let mut bounds = e.bounds;
-    let mut sizing = e.sizing;
-    if hugging[0] {
-        bounds.w = shown.w;
-        sizing.width.mode = SizeMode::Fixed;
-    }
-    if hugging[1] {
-        bounds.h = shown.h;
-        sizing.height.mode = SizeMode::Fixed;
+    let mut size = e.size();
+    for axis in [0, 1].into_iter().filter(|a| hugging[*a]) {
+        let rule = rule_of(e, axis);
+        *size.get_mut(axis_of(axis)) = SizeRule::Fixed(fixed_size(rule, shown, axis));
     }
     Command::Batch {
         commands: vec![
-            Command::SetBounds {
-                id: e.id.clone(),
-                bounds,
-            },
-            Command::SetSizing {
-                id: e.id.clone(),
-                sizing,
+            Command::SetSize {
+                id: e.id().to_owned(),
+                size,
             },
             set,
         ],
@@ -726,19 +718,20 @@ fn mode_box_text(ui: &Ui, mode: SizeMode, width: f32) -> &'static str {
 fn mode_combo(
     ui: &mut Ui,
     t: &Template,
-    e: &Element,
+    e: ElementRef<'_>,
     axis: usize,
     switch: Option<&str>,
     width: f32,
 ) -> Option<SizeMode> {
-    let current = rule_of(&e.sizing, axis).mode;
+    let id = e.id();
+    let current = SizeMode::of(rule_of(e, axis));
     let options = [
         (SizeMode::Fixed, None),
         (SizeMode::Hug, hug_blocker(e)),
-        (SizeMode::Fill, fill_blocker(t, &e.id)),
+        (SizeMode::Fill, fill_blocker(t, id)),
     ];
     let mut out = None;
-    let r = egui::ComboBox::from_id_salt(("size-mode", axis, &e.id))
+    let r = egui::ComboBox::from_id_salt(("size-mode", axis, id))
         .selected_text(mode_box_text(ui, current, width))
         .width(width)
         .truncate()
@@ -748,7 +741,7 @@ fn mode_combo(
                 let switches = mode == SizeMode::Hug && switch.is_some();
                 let hover = match switch {
                     Some(v) if switches => format!("Switches Content to Fixed at {v}"),
-                    _ => mode_hover(t, &e.id, axis, mode),
+                    _ => mode_hover(t, id, axis, mode),
                 };
                 let r = ui
                     .add_enabled(
@@ -765,7 +758,7 @@ fn mode_combo(
         .response;
     let blocked = options.iter().find(|o| o.0 == current).and_then(|o| o.1);
     let r =
-        r.on_hover_text(blocked.map_or_else(|| mode_hover(t, &e.id, axis, current), str::to_owned));
+        r.on_hover_text(blocked.map_or_else(|| mode_hover(t, id, axis, current), str::to_owned));
     name(ui, &r, &format!("{} mode", axis_names(axis).0));
     out
 }
@@ -778,8 +771,14 @@ const IMAGE_FIT_HOVER: &str = "Contain keeps the aspect ratio inside the box, Co
 /// Shows the content sizing of `e`: the mode, with the option of the mode
 /// beside it where it fits, else on the line below. Kinds with one mode
 /// show only its option; kinds without content sizing show nothing.
-fn content_lines(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: &Element, shown: Bounds) {
-    let Some(c) = e.content_sizing() else {
+fn content_lines(
+    ui: &mut Ui,
+    form: &mut Form<'_>,
+    table: &Table,
+    e: ElementRef<'_>,
+    shown: Option<Bounds>,
+) {
+    let Some(c) = e.node().content_sizing() else {
         return;
     };
     match c {
@@ -791,7 +790,7 @@ fn content_lines(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: &Element, s
                 cell(ui, table.col_w, |ui| {
                     if let Some(fit) = combo(
                         ui,
-                        ("image-fit", &e.id),
+                        ("image-fit", e.id()),
                         "Image fit",
                         IMAGE_FIT_HOVER,
                         fit,
@@ -809,7 +808,7 @@ fn content_lines(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: &Element, s
             let mut chosen = None;
             table.line(ui, "Content", |ui| {
                 chosen = cell(ui, table.col_w, |ui| {
-                    content_mode_combo(ui, &c, &e.id, table.col_w)
+                    content_mode_combo(ui, &c, e.id(), table.col_w)
                 });
                 if inline {
                     cell(ui, table.col_w, |ui| content_option(ui, form, e, &c));
@@ -838,7 +837,7 @@ fn content_lines(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: &Element, s
             }
             if let Some(mode) = chosen {
                 let content = c.with_mode(mode, fitted(form, e));
-                form.immediate.push(set_content(e, content, Some(shown)));
+                form.immediate.push(set_content(e, content, shown));
             }
         }
     }
@@ -847,18 +846,18 @@ fn content_lines(ui: &mut Ui, form: &mut Form<'_>, table: &Table, e: &Element, s
 /// Returns the small prefix of the option of content `c`.
 fn option_prefix(c: &ContentSizing) -> Option<&'static str> {
     match c {
-        ContentSizing::Text(TextSizing::Fixed { .. }) => Some("Font size"),
-        ContentSizing::Text(TextSizing::FitBox { .. }) => Some("Max size"),
-        ContentSizing::Qr(QrSizing::Fixed { .. }) => Some("Module size"),
+        ContentSizing::Text(FontSize::Fixed(_)) => Some("Font size"),
+        ContentSizing::Text(FontSize::FitBox { .. }) => Some("Max size"),
+        ContentSizing::Qr(ModuleSize::Fixed(_)) => Some("Module size"),
         _ => None,
     }
 }
 
 /// Returns the text the option of content `c` shows without a field:
 /// the module size a fit-box QR code renders at.
-fn option_info(form: &Form<'_>, e: &Element, c: &ContentSizing) -> Option<String> {
+fn option_info(form: &Form<'_>, e: ElementRef<'_>, c: &ContentSizing) -> Option<String> {
     match c {
-        ContentSizing::Qr(QrSizing::FitBox) => Some(match fitted(form, e) {
+        ContentSizing::Qr(ModuleSize::FitBox) => Some(match fitted(form, e) {
             Some(d) => format!("Fits at {} per module", dots_text(d as u8)),
             None => "Does not fit the box".to_owned(),
         }),
@@ -873,7 +872,7 @@ fn info_label(ui: &mut Ui, info: String) {
 
 /// Returns the width the option of content `c` needs on one line with its
 /// prefix, points.
-fn option_width(ui: &Ui, form: &Form<'_>, e: &Element, c: &ContentSizing) -> f32 {
+fn option_width(ui: &Ui, form: &Form<'_>, e: ElementRef<'_>, c: &ContentSizing) -> f32 {
     if let Some(info) = option_info(form, e, c) {
         return text_width(ui, &info, egui::TextStyle::Small);
     }
@@ -882,8 +881,8 @@ fn option_width(ui: &Ui, form: &Form<'_>, e: &Element, c: &ContentSizing) -> f32
     });
     let s = ui.spacing();
     let widget = match c {
-        ContentSizing::Qr(QrSizing::Fixed { .. }) => {
-            let text = (1..=QR_MAX_MODULE_DOTS)
+        ContentSizing::Qr(ModuleSize::Fixed(_)) => {
+            let text = (1..=QR_MAX_MODULE_SIZE)
                 .map(|d| text_width(ui, &dots_text(d), egui::TextStyle::Button))
                 .fold(0.0, f32::max);
             text + 2.0 * s.button_padding.x + s.icon_width + s.icon_spacing
@@ -896,7 +895,7 @@ fn option_width(ui: &Ui, form: &Form<'_>, e: &Element, c: &ContentSizing) -> f32
 /// Shows the option of content mode `c` with its prefix in one cell: the
 /// font size or maximum size of text, the module size of a fixed QR
 /// code, or the size a fit-box QR code renders at.
-fn content_option(ui: &mut Ui, form: &mut Form<'_>, e: &Element, c: &ContentSizing) {
+fn content_option(ui: &mut Ui, form: &mut Form<'_>, e: ElementRef<'_>, c: &ContentSizing) {
     if let Some(info) = option_info(form, e, c) {
         info_label(ui, info);
         return;
@@ -915,17 +914,17 @@ fn content_option(ui: &mut Ui, form: &mut Form<'_>, e: &Element, c: &ContentSizi
 fn option_widget(
     ui: &mut Ui,
     form: &mut Form<'_>,
-    e: &Element,
+    e: ElementRef<'_>,
     c: &ContentSizing,
     width: f32,
     label: &str,
 ) {
-    let id = e.id.as_str();
+    let id = e.id();
     match *c {
         ContentSizing::Text(sizing) => {
-            let (pt, make): (_, fn(f64) -> TextSizing) = match sizing {
-                TextSizing::Fixed { pt } => (pt, |pt| TextSizing::Fixed { pt }),
-                TextSizing::FitBox { max_pt } => (max_pt, |max_pt| TextSizing::FitBox { max_pt }),
+            let (pt, make): (_, fn(f64) -> FontSize) = match sizing {
+                FontSize::Fixed(pt) => (pt, FontSize::Fixed),
+                FontSize::FitBox { max } => (max, |max| FontSize::FitBox { max }),
             };
             fields_wide(ui, width, |ui| {
                 let r = form.number(ui, ("content-pt", id), pt, 1.0..=400.0, 0.2, " pt", |v| {
@@ -934,9 +933,9 @@ fn option_widget(
                 name(ui, &r, label);
             });
         }
-        ContentSizing::Qr(QrSizing::Fixed { module_dots }) => {
-            if let Some(d) = module_combo(ui, id, module_dots, form.dpi, width) {
-                let qr = QrSizing::Fixed { module_dots: d };
+        ContentSizing::Qr(ModuleSize::Fixed(dots)) => {
+            if let Some(d) = module_combo(ui, id, dots, form.dpi, width) {
+                let qr = ModuleSize::Fixed(d);
                 form.immediate
                     .push(content_update(e, ContentSizing::Qr(qr)));
             }
@@ -1012,7 +1011,7 @@ const IMAGE_FITS: [(ImageFit, &str); 3] = [
 
 /// Returns the module sizes 1 to 8 dots with their size at `dpi`.
 fn module_size_options(dpi: Option<u32>) -> Vec<(u8, String)> {
-    (1..=QR_MAX_MODULE_DOTS)
+    (1..=QR_MAX_MODULE_SIZE)
         .map(|d| {
             let text = match dpi {
                 Some(dpi) => format!(
@@ -1063,6 +1062,35 @@ fn layout_update(id: &str, patch: Value) -> Command {
     update(id, "layout", patch)
 }
 
+/// Returns the `set_layout` command that switches the auto layout of frame
+/// `id` on or off. Off leaves the children's positions to the workspace,
+/// which takes them from the label laid out for the shown row.
+fn set_layout(id: &str, layout: Option<AutoLayout>) -> Command {
+    Command::SetLayout {
+        id: id.to_owned(),
+        layout,
+        placements: Vec::new(),
+    }
+}
+
+/// Returns the default layout in direction `d`.
+fn layout_in(d: LayoutDirection) -> AutoLayout {
+    match d {
+        LayoutDirection::Horizontal => AutoLayout::Horizontal(LineLayout::default()),
+        LayoutDirection::Vertical => AutoLayout::Vertical(LineLayout::default()),
+    }
+}
+
+/// Returns the name `a` has in a layout patch.
+fn align_value(a: CrossAlign) -> Value {
+    match a {
+        CrossAlign::Start => json!(RowAlign::Start),
+        CrossAlign::Center => json!(RowAlign::Center),
+        CrossAlign::End => json!(RowAlign::End),
+        CrossAlign::Baseline => json!(RowAlign::Baseline),
+    }
+}
+
 /// Shows a row of icon buttons with a per-option disabled reason; returns
 /// the newly chosen value.
 fn icon_row<T: Copy + PartialEq>(
@@ -1095,13 +1123,13 @@ fn icon_row<T: Copy + PartialEq>(
 /// Shows the auto layout of a frame: a direction box with Off, Horizontal
 /// and Vertical, and, while a layout is on, gap, padding, justification
 /// and alignment.
-pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
-    let ElementKind::Frame(g) = &e.kind else {
+pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: ElementRef<'_>) {
+    let ElementKind::Frame(g) = e.kind() else {
         return;
     };
-    let id = e.id.as_str();
+    let id = e.id();
     theme::section_heading(ui, "Auto layout");
-    let l = g.layout.as_ref();
+    let l = g.arrangement.layout();
     grid("auto-layout-grid").show(ui, |ui| {
         row_label(ui, "Direction");
         let width = ui.available_width();
@@ -1110,7 +1138,7 @@ pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element)
             ("layout-direction", id),
             "Direction",
             "Off: children keep the bounds they have now in the file",
-            l.map(|l| l.direction),
+            l.map(AutoLayout::direction),
             &[
                 (None, "Off"),
                 (Some(LayoutDirection::Horizontal), "Horizontal"),
@@ -1121,15 +1149,17 @@ pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element)
         ui.end_row();
         match (chosen, l) {
             (None, _) => {}
-            (Some(None), _) => form.immediate.push(layout_update(id, Value::Null)),
-            (Some(Some(d)), None) => form
-                .immediate
-                .push(layout_update(id, json!({ "direction": d }))),
+            (Some(None), _) => form.immediate.push(set_layout(id, None)),
+            (Some(Some(d)), None) => form.immediate.push(set_layout(id, Some(layout_in(d)))),
             (Some(Some(d)), Some(l)) => {
-                let mut patch = json!({ "direction": d });
-                // Baseline means start in a column; keep the alignment meaningful.
-                if d == LayoutDirection::Vertical && l.align == CrossAlign::Baseline {
-                    patch["align"] = json!(CrossAlign::Start);
+                let direction = match d {
+                    LayoutDirection::Horizontal => json!("horizontal"),
+                    LayoutDirection::Vertical => json!("vertical"),
+                };
+                let mut patch = json!({ "direction": direction });
+                // A column has no baseline: it aligns at the start instead.
+                if d == LayoutDirection::Vertical && l.align() == CrossAlign::Baseline {
+                    patch["align"] = json!(ColumnAlign::Start);
                 }
                 form.immediate.push(layout_update(id, patch));
             }
@@ -1140,18 +1170,18 @@ pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element)
 
         let label = row_label(ui, "Gap");
         let field = form
-            .number(ui, ("gap", id), l.gap_mm, 0.0..=100.0, 0.05, " mm", |v| {
-                layout_update(id, json!({ "gap_mm": v }))
+            .number(ui, ("gap", id), l.gap(), 0.0..=100.0, 0.05, " mm", |v| {
+                layout_update(id, json!({ "gap": v }))
             })
             .labelled_by(label);
-        if l.justify == Justify::SpaceBetween {
+        if l.justify() == Justify::SpaceBetween {
             field.on_hover_text("Least space between children");
         }
         ui.end_row();
 
         padding_rows(ui, form, id, l);
 
-        let horizontal = l.direction == LayoutDirection::Horizontal;
+        let horizontal = l.direction() == LayoutDirection::Horizontal;
         let blocker = justify_blocker(form, e, l);
         let justify_row = |ui: &mut Ui, form: &mut Form<'_>| {
             let (start, center, end, between) = if horizontal {
@@ -1175,7 +1205,7 @@ pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element)
                 (Justify::End, end, "Justify end", blocker),
                 (Justify::SpaceBetween, between, "Space between", blocker),
             ];
-            if let Some(j) = icon_row(ui, l.justify, &options) {
+            if let Some(j) = icon_row(ui, l.justify(), &options) {
                 form.immediate
                     .push(layout_update(id, json!({ "justify": j })));
             }
@@ -1231,9 +1261,9 @@ pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element)
                     ),
                 ]
             };
-            if let Some(a) = icon_row(ui, l.align, &options) {
+            if let Some(a) = icon_row(ui, l.align(), &options) {
                 form.immediate
-                    .push(layout_update(id, json!({ "align": a })));
+                    .push(layout_update(id, json!({ "align": align_value(a) })));
             }
         };
         // Rows are named by screen axis; justify runs along the layout
@@ -1261,38 +1291,28 @@ const FREE_MM: f64 = 0.01;
 
 /// Returns why justification has no effect on frame `e`, `None` when it
 /// has or when the shown row has no resolved layout.
-fn justify_blocker(form: &Form<'_>, e: &Element, l: &AutoLayout) -> Option<&'static str> {
+fn justify_blocker(form: &Form<'_>, e: ElementRef<'_>, l: &AutoLayout) -> Option<&'static str> {
     let resolved = form.preview.resolved.as_ref()?;
-    let axis = usize::from(l.direction == LayoutDirection::Vertical);
-    let size = |b: Bounds| if axis == 0 { b.w } else { b.h };
-    let frame = resolved.bounds(&e.id)?;
+    let axis = usize::from(l.direction() == LayoutDirection::Vertical);
+    let frame = resolved.bounds(e.id())?;
+    let padding = l.padding();
     let pad = if axis == 0 {
-        l.padding.left_mm + l.padding.right_mm
+        padding.left + padding.right
     } else {
-        l.padding.top_mm + l.padding.bottom_mm
+        padding.top + padding.bottom
     };
-    let mut used = l.gap_mm * e.children.len().saturating_sub(1) as f64;
-    for c in &e.children {
-        used += size(resolved.bounds(&c.id)?);
+    let children = e.children();
+    let mut used = l.gap() * children.len().saturating_sub(1) as f64;
+    for c in children.iter() {
+        used += extent(resolved.bounds(c.id())?, axis);
     }
-    if size(frame) - pad - used > FREE_MM {
+    if extent(frame, axis) - pad - used > FREE_MM {
         return None;
     }
-    let (fill, hug) = if axis == 0 {
-        (
-            e.children
-                .iter()
-                .any(|c| c.sizing.width.mode == SizeMode::Fill),
-            e.sizing.width.mode == SizeMode::Hug,
-        )
-    } else {
-        (
-            e.children
-                .iter()
-                .any(|c| c.sizing.height.mode == SizeMode::Fill),
-            e.sizing.height.mode == SizeMode::Hug,
-        )
-    };
+    let fill = children
+        .iter()
+        .any(|c| matches!(rule_of(c, axis), SizeRule::Fill(_)));
+    let hug = matches!(rule_of(e, axis), SizeRule::Hug(_));
     Some(if fill {
         "Fill child takes the free space"
     } else if hug {
@@ -1311,8 +1331,8 @@ fn justify_blocker(form: &Form<'_>, e: &Element, l: &AutoLayout) -> Option<&'sta
 /// Shows the padding: one value for all sides while they are equal and
 /// the expand toggle is off, else left / right and top / bottom.
 fn padding_rows(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &AutoLayout) {
-    let p = l.padding;
-    let equal = p.left_mm == p.right_mm && p.left_mm == p.top_mm && p.left_mm == p.bottom_mm;
+    let p = l.padding();
+    let equal = p.left == p.right && p.left == p.top && p.left == p.bottom;
     let expanded = form.state.padding_expanded || !equal;
     let toggle = |ui: &mut Ui, form: &mut Form<'_>| {
         let blocker = (!equal).then_some("Sides differ; set them equal to link them");
@@ -1339,18 +1359,10 @@ fn padding_rows(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &AutoLayout) {
         })
         .inner;
     if !expanded {
-        form.number(
-            ui,
-            ("padding", id),
-            p.left_mm,
-            0.0..=100.0,
-            0.05,
-            " mm",
-            |v| {
-                let all = json!({ "left_mm": v, "right_mm": v, "top_mm": v, "bottom_mm": v });
-                layout_update(id, json!({ "padding": all }))
-            },
-        )
+        form.number(ui, ("padding", id), p.left, 0.0..=100.0, 0.05, " mm", |v| {
+            let all = json!({ "left": v, "right": v, "top": v, "bottom": v });
+            layout_update(id, json!({ "padding": all }))
+        })
         .labelled_by(label);
         ui.end_row();
         return;
@@ -1359,12 +1371,12 @@ fn padding_rows(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &AutoLayout) {
     // icon marks each side and the hover names it.
     for (row, sides) in [
         [
-            ("left_mm", icon::ARROW_LINE_LEFT, "Left"),
-            ("right_mm", icon::ARROW_LINE_RIGHT, "Right"),
+            ("left", icon::ARROW_LINE_LEFT, "Left"),
+            ("right", icon::ARROW_LINE_RIGHT, "Right"),
         ],
         [
-            ("top_mm", icon::ARROW_LINE_UP, "Top"),
-            ("bottom_mm", icon::ARROW_LINE_DOWN, "Bottom"),
+            ("top", icon::ARROW_LINE_UP, "Top"),
+            ("bottom", icon::ARROW_LINE_DOWN, "Bottom"),
         ],
     ]
     .into_iter()
@@ -1384,10 +1396,10 @@ fn padding_rows(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &AutoLayout) {
                     n.set_label(format!("{name} padding"));
                 });
                 let value = match key {
-                    "left_mm" => p.left_mm,
-                    "right_mm" => p.right_mm,
-                    "top_mm" => p.top_mm,
-                    _ => p.bottom_mm,
+                    "left" => p.left,
+                    "right" => p.right,
+                    "top" => p.top,
+                    _ => p.bottom,
                 };
                 form.number(
                     ui,
@@ -1409,46 +1421,44 @@ fn padding_rows(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &AutoLayout) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::FrameProps;
-
-    fn rect(x: f64, y: f64) -> Element {
-        Element::new(
-            "r",
-            Bounds::new(x, y, 5.0, 3.0),
-            ElementKind::Frame(FrameProps::rectangle()),
-        )
-    }
+    use crate::test_tree::{auto, auto_group, rect, template};
+    use stripsmith_model::{FrameProps, FreeRule, Limits, Size};
 
     /// Returns a template with group `group-1` named `name` in direction
     /// `dir`, fixed on both axes, holding `rect-1` with fill width.
     fn fill_in(dir: LayoutDirection, name: &str) -> Template {
-        let mut t = stripsmith_app::new_template("t", 12.0, 180);
-        let mut child = rect(0.0, 0.0);
-        child.id = "rect-1".into();
-        child.sizing.width.mode = SizeMode::Fill;
-        let mut g = Element::new(
-            "group-1",
-            Bounds::new(0.0, 0.0, 30.0, 8.0),
-            ElementKind::Frame(stripsmith_model::FrameProps {
-                layout: Some(AutoLayout {
-                    direction: dir,
-                    ..AutoLayout::default()
-                }),
-                ..Default::default()
-            }),
+        let mut t = template(12.0);
+        let child = auto(
+            "rect-1",
+            Size {
+                width: SizeRule::fill(),
+                height: SizeRule::Fixed(3.0),
+            },
+            ElementKind::Frame(FrameProps::rectangle()),
         );
-        g.name = Some(name.into());
-        g.children = vec![child];
+        let mut g = auto_group(
+            "group-1",
+            [0.0, 0.0, 30.0, 8.0],
+            layout_in(dir),
+            vec![child],
+        );
+        g.node.name = Some(name.into());
         t.elements.push(g);
         t
+    }
+
+    fn hug_width(t: &mut Template) {
+        let g = &mut t.elements[0];
+        g.size.width = FreeRule::hug();
     }
 
     /// Hug on a frame works once it holds children.
     #[test]
     fn empty_frame_cannot_hug() {
         let t = fill_in(LayoutDirection::Horizontal, "Row");
+        let empty = rect("r", [0.0, 0.0, 5.0, 3.0]);
         assert_eq!(
-            hug_blocker(&rect(0.0, 0.0)),
+            hug_blocker(ElementRef::Free(&empty)),
             Some("Empty frame has no content size")
         );
         assert_eq!(hug_blocker(t.element("group-1").unwrap()), None);
@@ -1471,13 +1481,13 @@ mod tests {
             "Stretches to the inner width of \"Stack\""
         );
         let mut hugging = row.clone();
-        hugging.elements[0].sizing.width.mode = SizeMode::Hug;
+        hug_width(&mut hugging);
         assert_eq!(
             mode_hover(&hugging, "rect-1", 0, SizeMode::Fill),
             "Shares the free width of \"Row\" with the other Fill elements"
         );
         let mut hugging = stack.clone();
-        hugging.elements[0].sizing.width.mode = SizeMode::Hug;
+        hug_width(&mut hugging);
         assert_eq!(
             mode_hover(&hugging, "rect-1", 0, SizeMode::Fill),
             "Stretches to the inner width of \"Stack\""
@@ -1494,5 +1504,49 @@ mod tests {
             mode_hover(&row, "group-1", 0, SizeMode::Fill),
             "Fill needs an auto-layout parent"
         );
+    }
+
+    /// Fixed takes the shown size; Hug and Fill keep the limits.
+    #[test]
+    fn mode_change_sets_one_size() {
+        let t = fill_in(LayoutDirection::Horizontal, "Row");
+        let e = t.element("rect-1").unwrap();
+        let shown = Some(Bounds::new(0.0, 0.0, 17.043, 3.0));
+        assert_eq!(
+            mode_command(e, 0, SizeMode::Fixed, None, shown),
+            Command::SetSize {
+                id: "rect-1".into(),
+                size: Size::<SizeRule>::fixed(17.04, 3.0),
+            }
+        );
+        let limited = Limits {
+            min: Some(2.0),
+            max: None,
+        };
+        assert_eq!(
+            set_axis(e, 0, SizeRule::Hug(limited)),
+            Command::SetSize {
+                id: "rect-1".into(),
+                size: Size {
+                    width: SizeRule::Hug(limited),
+                    height: SizeRule::Fixed(3.0),
+                },
+            }
+        );
+    }
+
+    /// Switching a frame's layout off leaves the placements to the
+    /// workspace; a direction change keeps the other layout fields.
+    #[test]
+    fn layout_commands() {
+        assert_eq!(
+            set_layout("g", None),
+            Command::SetLayout {
+                id: "g".into(),
+                layout: None,
+                placements: Vec::new(),
+            }
+        );
+        assert_eq!(align_value(CrossAlign::Baseline), json!("baseline"));
     }
 }

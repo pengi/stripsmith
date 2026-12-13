@@ -15,7 +15,7 @@ use stripsmith_app::{
     PreviewRequest, Row, ValidateOutcome, default_dpi,
 };
 use stripsmith_model::{
-    Command, LabelLength, TapeProduct, TapeSpec, Template, command_schema, resolutions,
+    Cassette, Command, Media, TapeProduct, Template, WhenMissing, command_schema, resolutions,
     template_schema,
 };
 
@@ -46,12 +46,13 @@ pub struct OpenParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct NewParams {
-    /// Tape width in mm: 3.5, 6, 9, 12, 18, 24 or 36 (36 at 360 dpi only).
-    tape_width_mm: f64,
+    /// Tape size across the feed in mm: 3.5, 6, 9, 12, 18, 24 or 36 (36 at
+    /// resolution 360 only).
+    size: f64,
     /// Resolution the label is designed for, dots per inch: 180 (PT-P750W,
     /// PT-H500 and PT-E families) or 360 (PT-P900 family). Defaults to the
     /// default printer's resolution, else 180.
-    dpi: Option<u32>,
+    resolution: Option<u32>,
     /// Template name; defaults to `untitled`.
     name: Option<String>,
 }
@@ -110,6 +111,12 @@ pub struct ApplyParams {
     /// list_documents, get_template or the last apply_commands), so edits
     /// the user made meanwhile are not overwritten.
     expected_revision: Option<u64>,
+    /// Data row, `{field: value}`, whose layout supplies the values the
+    /// commands leave out: `placements` of set_layout, ungroup and
+    /// group_elements, `position` and `size` of move_to_parent, `bounds` of
+    /// auto_layout. Fields without a value use their default, else their
+    /// name for a required field.
+    row: Option<Row>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -160,9 +167,9 @@ pub struct ValidateParams {
     /// Data rows, one label each, `[{field: value}]`. Without rows, one
     /// row of field defaults is checked.
     data: Option<Vec<Row>>,
-    /// Loaded tape to check the template against: `width_mm`, `media`,
-    /// `tape_color`, `text_color`.
-    tape: Option<TapeSpec>,
+    /// Loaded tape cassette to check the template against: `size` in mm
+    /// and `material` (`type`, `color`, `text_color`).
+    tape: Option<Cassette>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -187,14 +194,14 @@ pub struct MeasureOutcome {
 pub struct MeasuredRow {
     /// 1-based data row number.
     row: usize,
-    /// Total label length along the tape in mm, margins included; absent
-    /// when the row cannot render.
+    /// Label length along the feed in mm, margins included; absent when
+    /// the row cannot render.
     #[serde(skip_serializing_if = "Option::is_none")]
-    length_mm: Option<f64>,
-    /// Resolved bounds of every element in mm, depth-first in draw order:
-    /// `x` along the tape from the end of the leading margin, `y` across
-    /// from the top of the printable area (the coordinates of top-level
-    /// bounds).
+    length: Option<f64>,
+    /// Resolved box of every element in mm, depth-first in draw order, in
+    /// label coordinates: `x` along the feed from the end of the leading
+    /// margin, `y` across from the top of the printable area (the
+    /// coordinates of top-level positions).
     bounds: Vec<ElementBounds>,
     /// Why the row cannot render, e.g. a missing field value.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,8 +220,7 @@ pub struct Opened {
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct TemplateSummary {
     name: String,
-    tape: TapeSpec,
-    length: LabelLength,
+    media: Media,
     fields: Vec<FieldSummary>,
     /// Every element of the tree, depth-first in draw order.
     elements: Vec<ElementSummary>,
@@ -223,8 +229,7 @@ pub struct TemplateSummary {
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct FieldSummary {
     name: String,
-    default: Option<String>,
-    required: bool,
+    when_missing: WhenMissing,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -243,23 +248,21 @@ impl TemplateSummary {
     fn of(t: &Template) -> Self {
         Self {
             name: t.name.clone(),
-            tape: t.tape.clone(),
-            length: t.length,
+            media: t.media.clone(),
             fields: t
                 .fields
                 .iter()
                 .map(|f| FieldSummary {
                     name: f.name.clone(),
-                    default: f.default.clone(),
-                    required: f.required,
+                    when_missing: f.when_missing.clone(),
                 })
                 .collect(),
             elements: t
                 .walk()
                 .map(|n| ElementSummary {
-                    id: n.element.id.clone(),
-                    kind: n.element.kind.type_name().to_owned(),
-                    name: n.element.name.clone(),
+                    id: n.element.id().to_owned(),
+                    kind: n.element.kind().type_name().to_owned(),
+                    name: n.element.name().map(str::to_owned),
                     parent: n.parent.map(str::to_owned),
                 })
                 .collect(),
@@ -271,7 +274,8 @@ impl TemplateSummary {
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct Created {
     doc: DocId,
-    /// Printable area; absent for a width the device does not support.
+    /// Printable area; absent for a tape size the device does not
+    /// support.
     #[serde(skip_serializing_if = "Option::is_none")]
     layout: Option<LayoutFacts>,
 }
@@ -283,7 +287,7 @@ pub struct TemplateRead {
     /// Pass as `expected_revision` to apply_commands.
     revision: u64,
     template: Template,
-    /// Printable area; absent for a tape the device does not support.
+    /// Printable area; absent for media no printer profile supports.
     #[serde(skip_serializing_if = "Option::is_none")]
     layout: Option<LayoutFacts>,
     /// Element ids the user selected; only for the editor document.
@@ -369,8 +373,8 @@ pub struct FontFace {
 /// image.
 #[derive(Serialize)]
 pub struct PreviewInfo {
-    /// Label length along the tape in mm.
-    length_mm: f64,
+    /// Label length along the feed in mm.
+    length: f64,
     width_px: u32,
     height_px: u32,
     issues: Vec<Issue>,
@@ -378,13 +382,16 @@ pub struct PreviewInfo {
     layout: LayoutFacts,
     /// Resolved sizes of text, barcode and QR elements.
     elements: Vec<ElementFacts>,
+    /// Resolved box of every element in mm, in label coordinates (as in
+    /// measure_labels).
+    bounds: Vec<ElementBounds>,
 }
 
 #[tool_router(router = document_router, vis = "pub(crate)")]
 impl StripsmithServer {
     #[tool(
         title = "Open label template",
-        description = "Opens a label template and returns its document id plus a summary (name, tape, length, fields, element ids and types). Accepts a .strip file, a bundle directory or a bare .json template.",
+        description = "Opens a label template and returns its document id plus a summary (name, media, fields with when_missing, element ids and types). Accepts a .strip file, a bundle directory or a bare .json template.",
         output_schema = schema_for_output::<Opened>(),
         annotations(
             read_only_hint = false,
@@ -404,7 +411,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Create label template",
-        description = "Creates an empty, unsaved template for laminated tape of the given width at a resolution (`dpi`, default: the default printer's) and returns its document id and the printable area (`layout`: printable_height_mm, printable_dots, dpi). Add content with apply_commands; change the resolution with the `set_dpi` command.",
+        description = "Creates an empty, unsaved template for laminated Brother P-touch tape of the given `size` at a `resolution` (default: the default printer's) and returns its document id and the printable area (`layout`: printable_height, printable_dots, resolution). Add content with apply_commands; change the media with the `update_media` command.",
         output_schema = schema_for_output::<Created>(),
         annotations(
             read_only_hint = false,
@@ -414,29 +421,24 @@ impl StripsmithServer {
     )]
     fn new_template(&self, Parameters(p): Parameters<NewParams>) -> CallToolResult {
         reply_structured((|| -> Res<_> {
-            if !(p.tape_width_mm > 0.0 && p.tape_width_mm.is_finite()) {
+            if !(p.size > 0.0 && p.size.is_finite()) {
                 return Err(ToolError::Mcp(format!(
-                    "Invalid tape_width_mm {}, expected above 0",
-                    p.tape_width_mm
+                    "Invalid size {}, expected above 0",
+                    p.size
                 )));
             }
             let supported = resolutions();
-            let dpi = p.dpi.unwrap_or_else(default_dpi);
-            if !supported.contains(&dpi) {
+            let resolution = p.resolution.unwrap_or_else(default_dpi);
+            if !supported.contains(&resolution) {
                 let expected: Vec<String> = supported.iter().map(u32::to_string).collect();
                 return Err(ToolError::Mcp(format!(
-                    "Unsupported dpi {dpi}, expected {}",
+                    "Unsupported resolution {resolution}, expected {}",
                     expected.join(" or ")
                 )));
             }
             let mut ws = self.lock();
-            let id = ws.new_document(
-                p.tape_width_mm,
-                dpi,
-                p.name.as_deref().unwrap_or("untitled"),
-            );
-            // A width the device does not support has no printable area;
-            // validate reports the width.
+            let id =
+                ws.new_document(p.size, resolution, p.name.as_deref().unwrap_or("untitled"))?;
             let layout = ws.layout(&id).ok();
             Ok(Created { doc: id, layout })
         })())
@@ -519,7 +521,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Read label template",
-        description = "Returns the document's id (`doc`), `revision`, `template` as JSON in the file format described by get_schema `template`, and the printable area (`layout`: printable_height_mm, printable_dots, dpi, and content_length_mm for a fixed length). For the document in the editor window also `selection`, the element ids the user selected there.",
+        description = "Returns the document's id (`doc`), `revision`, `template` as JSON in the file format described by get_schema `template`, and the printable area (`layout`: printable_height, printable_dots, resolution, and content_length for a fixed length; absent for media no printer profile supports). For the document in the editor window also `selection`, the element ids the user selected there.",
         output_schema = schema_for_output::<TemplateRead>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -553,18 +555,20 @@ impl StripsmithServer {
     #[tool(
         title = "Edit label template",
         description = "Applies commands to a document as one undo step; all or nothing. `label` names the step in the user's undo history (the server prefixes `AI: `); `expected_revision` refuses the change when the document is at another revision. Returns new_element_ids, validation issues and the new revision. Each command is an object with an `op`. Examples: \
-{\"op\":\"add_element\",\"kind\":{\"type\":\"text\",\"content\":\"Hello {{ name }}\",\"size\":{\"mode\":\"points\",\"pt\":14}},\"bounds\":{\"x\":0,\"y\":0,\"w\":30,\"h\":8}} \
-adds a text element (kinds: text, barcode, qr, image, frame, line; a rectangle is a frame with `stroke_mm` > 0 or `fill`; `{{ field }}` placeholders need an add_field command; `parent` adds it to a frame, whose children's bounds are relative to the frame's x/y); \
-{\"op\":\"set_bounds\",\"id\":\"text-1\",\"bounds\":{\"x\":2,\"y\":1,\"w\":40,\"h\":6,\"rotation\":\"r0\"}} \
-moves and resizes an element (mm; x along the tape, y across); \
-{\"op\":\"update_element\",\"id\":\"text-1\",\"properties\":{\"content\":\"New\",\"align_h\":\"center\"}} \
-merges a JSON merge patch into the element's properties (null resets a key); \
-{\"op\":\"set_dpi\",\"dpi\":360} \
-sets the resolution the label is designed for (180 or 360; the printable area follows it); \
+{\"op\":\"add_element\",\"kind\":{\"type\":\"text\",\"content\":\"Hello {{ name }}\",\"size\":14},\"position\":{\"x\":0,\"y\":0},\"size\":{\"width\":30,\"height\":8}} \
+adds a text element (kinds: text, barcode, qr, image, frame, line; a rectangle is a frame with a `stroke` or `fill`; `{{ field }}` placeholders need an add_field command; `parent` adds it to a frame, whose children's positions are relative to the frame's top-left corner; a frame with `layout` places its children, which then take no `position`); \
+{\"op\":\"set_position\",\"id\":\"text-1\",\"position\":{\"x\":2,\"y\":1}} \
+moves an element in a free parent (mm; x along the feed, y across); \
+{\"op\":\"set_size\",\"id\":\"text-1\",\"size\":{\"width\":{\"mode\":\"hug\",\"max\":40},\"height\":{\"mode\":\"fill\"}}} \
+sets the size rule per axis (a number is fixed mm; hug takes the content size, which needs a numeric font size on a text; fill needs an auto-layout parent); \
+{\"op\":\"update_element\",\"id\":\"text-1\",\"properties\":{\"content\":\"New\",\"align\":{\"horizontal\":\"center\"},\"rotation\":90}} \
+merges a JSON merge patch into the element's kind (null resets a key); \
+{\"op\":\"update_media\",\"properties\":{\"resolution\":360}} \
+merges a JSON merge patch into the media (size, resolution, length, margins, material; the printable size of Brother tape follows the size, material and resolution); \
 {\"op\":\"auto_layout\",\"ids\":[\"text-1\",\"text-2\"]} \
-wraps sibling elements in auto-layout frames inferred from their positions (horizontal rows, stacked in a vertical frame); \
-{\"op\":\"set_sizing\",\"id\":\"text-1\",\"sizing\":{\"width\":{\"mode\":\"hug\",\"max_mm\":40},\"height\":{\"mode\":\"fill\"}}} \
-sets the size rule per axis (fixed, hug or fill; hug on a text needs a point size). Other ops: remove_element, move_element, group_elements (wraps elements in a frame without outline), ungroup (removes a frame, keeping its children), move_to_parent, add_field, set_tape, set_length, set_margins and more; see get_schema `command`.",
+wraps sibling elements in auto-layout frames inferred from their positions (horizontal rows, stacked in a vertical frame). \
+Layout-derived values are optional and computed from the label laid out for `row` (default: field defaults) when absent: `placements` of set_layout, ungroup and group_elements, `position` and `size` of move_to_parent, `bounds` of auto_layout. \
+Other ops: remove_element, move_element, duplicate_element, group_elements (wraps elements in a frame without outline), ungroup (removes a frame, keeping its children), set_layout, move_to_parent, add_field, set_media, convert_media (changes the media and scales the layout) and more; see get_schema `command`.",
         output_schema = schema_for_output::<Applied>(),
         annotations(
             read_only_hint = false,
@@ -579,6 +583,7 @@ sets the size rule per axis (fixed, hug or fill; hug on a text needs a point siz
             let options = ApplyOptions {
                 label: Some(ai_label(p.label.as_deref())),
                 expected_revision: p.expected_revision,
+                row: p.row,
             };
             let mut ws = self.lock();
             let id = ws.resolve(&Self::doc_id(&p.doc))?;
@@ -675,7 +680,7 @@ sets the size rule per axis (fixed, hug or fill; hug on a text needs a point siz
 
     #[tool(
         title = "List tape products",
-        description = "Lists tape products by order code (built-in P-touch tape list plus the user's tapes.toml): code, family, width_mm, media, tape_color, text_color, variant (strong_adhesive, security), length_m. Search matches code, width, media and colours. Use a product's values as a template's target tape. Does not contact the printer.",
+        description = "Lists tape products by order code (built-in P-touch tape list plus the user's tapes.toml): code, family, width_mm, media (the material type), tape_color, text_color, variant (strong_adhesive, security), length_m. Search matches code, width, media and colours. Use a product's values as a template's media: `size`, `material` {type, color, text_color}. Does not contact the printer.",
         output_schema = schema_for_output::<TapeProductList>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -704,7 +709,7 @@ sets the size rule per axis (fixed, hug or fill; hug on a text needs a point siz
 
     #[tool(
         title = "Render label preview",
-        description = "Renders the label as a PNG image (image content) and returns its length_mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`) and the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm; barcode bar_dots, width_mm, min_width_mm). `data` binds template fields. Look at the image after edits.",
+        description = "Renders the label as a PNG image (image content) and returns its `length` in mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm; barcode bar_dots, width_mm, min_width_mm) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields. Look at the image after edits.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {
@@ -720,12 +725,13 @@ sets the size rule per axis (fixed, hug or fill; hug on a text needs a point siz
                 .render_preview(&Self::doc_id(&p.doc), &data, request)?;
             let image = ContentBlock::image(STANDARD.encode(&out.png), "image/png");
             let info = PreviewInfo {
-                length_mm: out.length_mm,
+                length: out.length_mm,
                 width_px: out.width,
                 height_px: out.height,
                 issues: out.issues,
                 layout: out.layout,
                 elements: out.facts,
+                bounds: out.bounds,
             };
             Ok(vec![image, json_content(&info)?])
         })())
@@ -733,7 +739,7 @@ sets the size rule per axis (fixed, hug or fill; hug on a text needs a point siz
 
     #[tool(
         title = "Measure label layout",
-        description = "Resolves the layout of each data row without drawing: hugged text and QR codes take their content size, fill and auto-layout frames place their children. Returns per row the label length (`length_mm`) and the resolved bounds of every element (`bounds`: element_id, x, y, w, h in mm, absolute: x from the end of the leading margin, y from the top of the printable area), or `error` when the row cannot render. Same values as render_preview and printing use.",
+        description = "Resolves the layout of each data row without drawing: hugged text and QR codes take their content size, fill and auto-layout frames place their children. Returns per row the label length (`length` in mm) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates: x along the feed from the end of the leading margin, y across from the top of the printable area), or `error` when the row cannot render. Same values as render_preview and printing use.",
         output_schema = schema_for_output::<MeasureOutcome>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -747,13 +753,13 @@ sets the size rule per axis (fixed, hug or fill; hug on a text needs a point siz
                 .map(|(i, m)| match m {
                     Ok(m) => MeasuredRow {
                         row: i + 1,
-                        length_mm: Some(m.length_mm),
+                        length: Some(m.length),
                         bounds: m.bounds,
                         error: None,
                     },
                     Err(e) => MeasuredRow {
                         row: i + 1,
-                        length_mm: None,
+                        length: None,
                         bounds: Vec::new(),
                         error: Some(e.to_string()),
                     },
@@ -765,7 +771,7 @@ sets the size rule per axis (fixed, hug or fill; hug on a text needs a point siz
 
     #[tool(
         title = "Check label template",
-        description = "Checks a document: template validation against the device and optional loaded `tape`, missing assets, and a render of each data row. Returns `issues` (severity, code, element id, row) and, per data row that rendered, the resolved element sizes (`rows[].elements`, as in render_preview).",
+        description = "Checks a document: template validation against the device and an optional loaded `tape` cassette ({size, material {type, color, text_color}}), missing assets, and a render of each data row. Returns `issues` (severity, code, element id, row) and, per data row that rendered, the resolved element sizes (`rows[].elements`, as in render_preview).",
         output_schema = schema_for_output::<ValidateOutcome>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]

@@ -73,7 +73,7 @@ fn drag_moves_and_one_undo_restores() {
     let expect_dy = mapping.to_mm_len(by.y);
     assert!((after.x - before.x - expect_dx).abs() < 0.11, "{after:?}");
     assert!((after.y - before.y - expect_dy).abs() < 0.11, "{after:?}");
-    assert_eq!((after.w, after.h), (before.w, before.h));
+    assert_eq!((after.width, after.height), (before.width, before.height));
     assert!(h.state().editor.is_dirty());
     // The other elements stay.
     assert_eq!(bounds_of(&h, "qr-1"), Bounds::new(0.5, 0.4, 9.0, 9.0));
@@ -95,8 +95,11 @@ fn handle_drag_resizes() {
     let right_mid = mapping.bounds_rect(&before).right_center();
     drag_with(&mut h, right_mid, vec2(-50.0, 30.0), Modifiers::ALT);
     let after = bounds_of(&h, "text-1");
-    assert_eq!((after.x, after.y, after.h), (before.x, before.y, before.h));
-    assert!((after.w - (before.w + mapping.to_mm_len(-50.0))).abs() < 0.11);
+    assert_eq!(
+        (after.x, after.y, after.height),
+        (before.x, before.y, before.height)
+    );
+    assert!((after.width - (before.width + mapping.to_mm_len(-50.0))).abs() < 0.11);
 }
 
 #[test]
@@ -138,7 +141,7 @@ fn inspector_drag_is_one_undo_step() {
         .rect();
     drag(&mut h, rect.center(), vec2(40.0, 0.0));
     let after = bounds_of(&h, "text-1");
-    assert!(after.w > before.w, "{after:?}");
+    assert!(after.width > before.width, "{after:?}");
     assert_eq!(
         h.state()
             .editor

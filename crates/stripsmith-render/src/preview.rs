@@ -1,7 +1,7 @@
 //! Colour preview of a rendered label as it comes out of the printer.
 
 use image::{ImageFormat, Rgba, RgbaImage};
-use stripsmith_model::Color;
+use stripsmith_model::{Color, mm_to_dots};
 
 use crate::RenderedLabel;
 use crate::issue::RenderError;
@@ -116,15 +116,15 @@ pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
     };
     let g = &label.geometry;
     let pins = g.tape_width.pin_count as usize;
-    let tape_dots = g.tape.width_mm * f64::from(g.dpi_y) / 25.4;
+    let tape_dots = g.cassette.size * f64::from(g.dpi_y) / 25.4;
     let height = ((tape_dots * scale).round() as u32).max((pins as f64 * scale).ceil() as u32);
     let top = ((f64::from(height) / scale - pins as f64) / 2.0 * scale).round();
     // Lines along the tape keep their physical length if dpi_x != dpi_y.
     let sx = scale * f64::from(g.dpi_y) / f64::from(g.dpi_x);
     let width = ((label.length_dots as f64 * sx).round() as u32).max(1);
 
-    let ink = color_rgb(&g.tape.text_color).unwrap_or([24, 24, 24]);
-    let tape = color_rgb(&g.tape.tape_color);
+    let ink = color_rgb(&g.cassette.material.text_color).unwrap_or([24, 24, 24]);
+    let tape = color_rgb(&g.cassette.material.color);
     let cell = (2.0 * scale).round().max(4.0) as u32;
     let mut img = RgbaImage::from_fn(width, height, |x, y| {
         let c = tape.unwrap_or(if ((x / cell) + (y / cell)).is_multiple_of(2) {
@@ -154,11 +154,14 @@ pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
     }
 
     if opts.show_bounds {
-        for f in &label.bounds {
-            let x0 = (f.x0 * sx).round().max(0.0) as u32;
-            let x1 = ((f.x1 * sx).round() as u32).saturating_sub(1);
-            let y0 = (top + f.y0 * scale).round().max(0.0) as u32;
-            let y1 = ((top + f.y1 * scale).round() as u32).saturating_sub(1);
+        let lines = |mm: f64| mm_to_dots(g.margins.leading + mm, g.dpi_x) * sx;
+        let pins = |mm: f64| top + mm_to_dots(mm, g.dpi_y) * scale;
+        for b in &label.bounds {
+            let f = &b.bounds;
+            let x0 = lines(f.x).round().max(0.0) as u32;
+            let x1 = (lines(f.right()).round() as u32).saturating_sub(1);
+            let y0 = pins(f.y).round().max(0.0) as u32;
+            let y1 = (pins(f.bottom()).round() as u32).saturating_sub(1);
             outline(&mut img, (x0, y0), (x1.max(x0), y1.max(y0)), BOUNDS_OUTLINE);
         }
     }
@@ -181,8 +184,8 @@ pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
     if opts.show_margins {
         let to_px = |mm: f64| (mm * f64::from(g.dpi_x) / 25.4 * sx).round() as u32;
         let dash = (3.0 * scale).round().max(2.0) as u32;
-        let lead = to_px(g.leading_mm);
-        let trail = width.saturating_sub(to_px(g.trailing_mm));
+        let lead = to_px(g.margins.leading);
+        let trail = width.saturating_sub(to_px(g.margins.trailing));
         for x in [lead, trail.saturating_sub(thick)] {
             for y in (0..height).filter(|y| (y / dash).is_multiple_of(2)) {
                 for t in 0..thick {

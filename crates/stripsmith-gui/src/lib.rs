@@ -57,6 +57,8 @@ pub mod state;
 pub mod status_worker;
 pub mod tape_legend;
 pub mod task;
+#[cfg(test)]
+mod test_tree;
 pub mod theme;
 pub mod toasts;
 pub mod toolbar;

@@ -7,10 +7,15 @@ use std::path::PathBuf;
 use eframe::egui::{self, Modifiers, PointerButton, Pos2, ThemePreference, Vec2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
 use stripsmith_app::WorkspaceOptions;
 use stripsmith_gui::products::ProductsState;
+use stripsmith_gui::resolved;
 use stripsmith_gui::{AppOptions, StripsmithApp};
-use stripsmith_model::{Bounds, builtin_products};
+use stripsmith_model::{
+    Arrangement, AutoChild, AutoLayout, Bounds, Command, ElementKind, FrameProps, FreeChild,
+    FreeRule, Node, Point, Rotation, Size, SizeRule, TapeMedia, builtin_products,
+};
 
 pub fn crates_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -107,8 +112,27 @@ pub fn harness(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     )
 }
 
+/// Returns the box of element `id` in label coordinates as the stored
+/// tree gives it, else as the last render laid it out.
 pub fn bounds_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Bounds {
-    h.state().editor.template().element(id).unwrap().bounds
+    let e = &h.state().editor;
+    resolved::stored_bounds(e.template(), id)
+        .or_else(|| e.bounds(id))
+        .expect("element has a box")
+}
+
+/// Returns the stored position of free element `id`, relative to its
+/// parent.
+pub fn position_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Point {
+    let t = h.state().editor.template();
+    t.element(id)
+        .and_then(|e| e.position())
+        .expect("free element")
+}
+
+/// Returns the rotation of element `id`'s content.
+pub fn rotation_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Rotation {
+    h.state().editor.template().node(id).unwrap().rotation()
 }
 
 /// Returns the screen centre of an element's bounds.
@@ -226,4 +250,91 @@ pub fn option_disabled(h: &mut Harness<'_, StripsmithApp>, label: &str, option: 
     combo_box(h, label).click();
     h.run();
     disabled
+}
+
+/// Returns a free element of fixed size `[x, y, width, height]`.
+pub fn free(id: &str, b: [f64; 4], kind: ElementKind) -> FreeChild {
+    FreeChild {
+        position: Point::new(b[0], b[1]),
+        size: Size::<FreeRule>::fixed(b[2], b[3]),
+        node: Node::new(id, kind),
+    }
+}
+
+/// Returns a free rectangle of fixed size `[x, y, width, height]`.
+pub fn rect(id: &str, b: [f64; 4]) -> FreeChild {
+    free(id, b, ElementKind::Frame(FrameProps::rectangle()))
+}
+
+/// Returns a free frame of fixed size that places `children` freely.
+pub fn group(id: &str, b: [f64; 4], children: Vec<FreeChild>) -> FreeChild {
+    free(
+        id,
+        b,
+        ElementKind::Frame(FrameProps::container(Arrangement::Free { children })),
+    )
+}
+
+/// Returns a free frame of fixed size whose `layout` places `children`.
+pub fn auto_group(
+    id: &str,
+    b: [f64; 4],
+    layout: AutoLayout,
+    children: Vec<AutoChild>,
+) -> FreeChild {
+    free(
+        id,
+        b,
+        ElementKind::Frame(FrameProps::container(Arrangement::Auto {
+            layout,
+            children,
+        })),
+    )
+}
+
+/// Returns an element an auto layout places, with `size`.
+pub fn auto(id: &str, size: Size<SizeRule>, kind: ElementKind) -> AutoChild {
+    AutoChild {
+        size,
+        node: Node::new(id, kind),
+    }
+}
+
+/// Returns the command that adds an element of `kind` at the top level
+/// with the fixed box `[x, y, width, height]`.
+pub fn add_element(kind: ElementKind, b: [f64; 4]) -> Command {
+    Command::AddElement {
+        kind,
+        size: Size::<SizeRule>::fixed(b[2], b[3]),
+        position: Some(Point::new(b[0], b[1])),
+        name: None,
+        id: None,
+        index: None,
+        parent: None,
+    }
+}
+
+/// Returns the command that fixes the label length at `mm`.
+pub fn set_length(mm: f64) -> Command {
+    Command::UpdateMedia {
+        properties: json!({ "length": mm }).as_object().unwrap().clone(),
+    }
+}
+
+/// Returns the command that sets the media's resolution to `dpi`.
+pub fn set_resolution(dpi: u32) -> Command {
+    Command::UpdateMedia {
+        properties: json!({ "resolution": dpi }).as_object().unwrap().clone(),
+    }
+}
+
+/// Returns the tape media of the open template.
+pub fn tape_of(h: &Harness<'_, StripsmithApp>) -> TapeMedia {
+    h.state()
+        .editor
+        .template()
+        .media
+        .as_tape()
+        .expect("tape media")
+        .clone()
 }

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use stripsmith_model::{Bitmap, Color, MediaKind, pt_p750w};
+use stripsmith_model::{Bitmap, Color, MaterialType, pt_p750w};
 use stripsmith_printer::{
     BrotherPt, Completion, CompletionPolicy, Error, FakeProbe, JobOptions, Label, MemoryTransport,
     Printer, PrinterState, PrinterUri, ProbeResult, ProbeSource, TcpConnector, TcpOptions,
@@ -85,11 +85,13 @@ fn family_mismatch_refuses_without_sending() {
     // HS 3:1 9.0 mm loaded; a 9 mm flat tape job has the same width but
     // another pin range.
     let mut st = idle(9.0);
-    st.loaded_tape = Some(stripsmith_model::TapeSpec {
-        width_mm: 9.0,
-        media: MediaKind::HeatShrink3To1,
-        tape_color: Color::White,
-        text_color: Color::Black,
+    st.loaded_tape = Some(stripsmith_model::Cassette {
+        size: 9.0,
+        material: stripsmith_model::Material {
+            r#type: MaterialType::HeatShrink3To1,
+            color: Color::White,
+            text_color: Color::Black,
+        },
     });
     let (mut p, mem) = printer(vec![Ok(st)]);
     let b = label_9mm();

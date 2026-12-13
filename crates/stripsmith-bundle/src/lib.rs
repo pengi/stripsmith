@@ -18,8 +18,6 @@ mod bundle;
 mod error;
 mod io;
 
-pub use bundle::{
-    Bundle, FORMAT_NAME, FORMAT_VERSION, MIMETYPE, Manifest, load_template_json, migrate,
-};
+pub use bundle::{Bundle, FORMAT_NAME, FORMAT_VERSION, MIMETYPE, Manifest, load_template_json};
 pub use error::{BundleError, Result};
 pub use io::Limits;

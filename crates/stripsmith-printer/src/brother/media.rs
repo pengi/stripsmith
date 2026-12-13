@@ -6,7 +6,8 @@
 //! families share and the per-family `ESC i z` media type coding.
 
 use stripsmith_model::{
-    DeviceProfile, MediaKind, PrinterFamily, TapeFamily, TapeWidth, device_profiles, widths_match,
+    DeviceProfile, MaterialType, PrinterFamily, TapeFamily, TapeWidth, device_profiles,
+    widths_match,
 };
 
 /// `ESC i z` n2 and status byte 11 for laminated tape on the PT-P750W and
@@ -30,24 +31,28 @@ pub const MEDIA_HEAT_SHRINK_3TO1: u8 = 0x17;
 ///   09h in high resolution. The reference names no code for non-laminated
 ///   tape, so it goes unchecked.
 /// - Tubes: 11h (HS 2:1), 17h (HS 3:1) everywhere.
-pub fn media_type_code(profile: &DeviceProfile, media: &MediaKind, high_res: bool) -> Option<u8> {
+pub fn media_type_code(
+    profile: &DeviceProfile,
+    media: &MaterialType,
+    high_res: bool,
+) -> Option<u8> {
     let protocol = &profile.protocol;
     let flat = || match (high_res, protocol.media_type_high_res) {
         (true, Some(code)) => code,
         _ => protocol.media_type_tape,
     };
     match media {
-        MediaKind::Laminated => Some(match profile.family {
+        MaterialType::Laminated => Some(match profile.family {
             PrinterFamily::P750w | PrinterFamily::H500 => MEDIA_LAMINATED,
             PrinterFamily::P900 | PrinterFamily::E3e5 => flat(),
         }),
-        MediaKind::NonLaminated => match profile.family {
+        MaterialType::NonLaminated => match profile.family {
             PrinterFamily::P750w | PrinterFamily::H500 => Some(MEDIA_NON_LAMINATED),
             PrinterFamily::P900 => Some(flat()),
             PrinterFamily::E3e5 => None,
         },
-        MediaKind::HeatShrink => Some(MEDIA_HEAT_SHRINK_2TO1),
-        MediaKind::HeatShrink3To1 => Some(MEDIA_HEAT_SHRINK_3TO1),
+        MaterialType::HeatShrink => Some(MEDIA_HEAT_SHRINK_2TO1),
+        MaterialType::HeatShrink3To1 => Some(MEDIA_HEAT_SHRINK_3TO1),
         _ => None,
     }
 }
@@ -149,8 +154,8 @@ mod tests {
 
     #[test]
     fn media_codes_per_family() {
-        let lam = MediaKind::Laminated;
-        let non = MediaKind::NonLaminated;
+        let lam = MaterialType::Laminated;
+        let non = MaterialType::NonLaminated;
         let p750 = pt_p750w();
         let h500 = profile("brother-pt-h500");
         let p950 = profile("brother-pt-p950nw");
@@ -166,14 +171,14 @@ mod tests {
         assert_eq!(media_type_code(&e560, &non, false), None);
         for p in [&p750, &h500, &p950, &e560] {
             assert_eq!(
-                media_type_code(p, &MediaKind::HeatShrink, false),
+                media_type_code(p, &MaterialType::HeatShrink, false),
                 Some(0x11)
             );
             assert_eq!(
-                media_type_code(p, &MediaKind::HeatShrink3To1, false),
+                media_type_code(p, &MaterialType::HeatShrink3To1, false),
                 Some(0x17)
             );
-            assert_eq!(media_type_code(p, &MediaKind::Satin, false), None);
+            assert_eq!(media_type_code(p, &MaterialType::Satin, false), None);
         }
     }
 

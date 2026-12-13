@@ -33,10 +33,8 @@ pub enum BundleError {
     InvalidAssetPath(String),
     #[error("[format error]: Unknown format `{0}`, expected `stripsmith-template`")]
     UnknownFormat(String),
-    #[error("[format error]: Unsupported format version {found}, expected at most {supported}")]
+    #[error("[format error]: Unsupported format version {found}, expected {supported}")]
     UnsupportedVersion { found: u64, supported: u32 },
-    #[error("[format error]: Invalid format version {0}, expected at least 1")]
-    InvalidVersion(u64),
     #[error("[limit error]: Exceeded {what} limit of {limit}")]
     LimitExceeded { what: &'static str, limit: u64 },
     #[error("[json error]: Invalid `{entry}`: {source}")]

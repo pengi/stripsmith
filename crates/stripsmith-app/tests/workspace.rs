@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, json};
 use stripsmith_app::{AppError, ApplyOptions, DocId, PreviewRequest, Workspace, WorkspaceOptions};
 use stripsmith_model::{
-    Bounds, Color, Command, ElementKind, FontRef, FrameProps, LabelLength, Margins, TapeSpec,
-    TextProps,
+    AutoLayout, Cassette, Color, Command, ElementKind, FontRef, FontSize, FrameProps, LineLayout,
+    Point, Size, SizeRule, TextProps, WhenMissing,
 };
 use tempfile::TempDir;
 
@@ -32,7 +32,8 @@ fn text(content: &str, family: &str) -> Command {
             },
             ..TextProps::default()
         }),
-        bounds: Bounds::new(0.0, 0.0, 30.0, 5.0),
+        size: Size::<SizeRule>::fixed(30.0, 5.0),
+        position: Some(Point::new(0.0, 0.0)),
         name: None,
         id: None,
         index: None,
@@ -43,7 +44,8 @@ fn text(content: &str, family: &str) -> Command {
 fn rect() -> Command {
     Command::AddElement {
         kind: ElementKind::Frame(FrameProps::rectangle()),
-        bounds: Bounds::new(32.0, 0.0, 6.0, 6.0),
+        size: Size::<SizeRule>::fixed(6.0, 6.0),
+        position: Some(Point::new(32.0, 0.0)),
         name: None,
         id: None,
         index: None,
@@ -55,7 +57,7 @@ fn rect() -> Command {
 fn edit_undo_preview_save_open() {
     let dir = TempDir::new().unwrap();
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "Shelf");
+    let id = ws.new_document(12.0, 180, "Shelf").unwrap();
     assert_eq!(id.as_str(), "doc-1");
     assert!(!ws.list()[0].dirty);
 
@@ -108,7 +110,7 @@ fn edit_undo_preview_save_open() {
 #[test]
 fn failing_batch_changes_nothing() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "t");
+    let id = ws.new_document(12.0, 180, "t").unwrap();
     ws.apply(&id, vec![rect()]).unwrap();
     let before = ws.template(&id).unwrap().clone();
     let revision = ws.list()[0].revision;
@@ -136,7 +138,7 @@ fn failing_batch_changes_nothing() {
 fn embed_fonts_copies_used_faces() {
     let dir = TempDir::new().unwrap();
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "t");
+    let id = ws.new_document(12.0, 180, "t").unwrap();
     ws.apply(&id, vec![text("a", "DejaVu Sans"), text("b", "sans-serif")])
         .unwrap();
     let out = ws.embed_fonts(&id).unwrap();
@@ -172,7 +174,7 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
     let path = dir.path().join("embedded.strip");
     {
         let mut ws = workspace();
-        let id = ws.new_document(12.0, 180, "t");
+        let id = ws.new_document(12.0, 180, "t").unwrap();
         ws.apply(&id, vec![text("{{ name }}", "DejaVu Sans")])
             .unwrap();
         ws.apply(
@@ -197,7 +199,7 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
     let revision = ws.list()[0].revision;
 
     let mut edited = before.clone();
-    edited.elements[0].bounds.x = 10.0;
+    edited.elements[0].position.x = 10.0;
     let mut data = Map::new();
     data.insert("name".into(), json!("Ada"));
     let label = ws.render_template(&id, &edited, &data).unwrap();
@@ -241,10 +243,10 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
 #[test]
 fn validate_reports_tape_mismatch_and_rows() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "t");
+    let id = ws.new_document(12.0, 180, "t").unwrap();
     ws.apply(&id, vec![text("{{ name }}", "DejaVu Sans")])
         .unwrap();
-    let loaded = TapeSpec::laminated(9.0, Color::White, Color::Black);
+    let loaded = Cassette::laminated(9.0, Color::White, Color::Black);
     let issues = ws.validate(&id, &[], Some(&loaded)).unwrap().issues;
     let mismatch = issues
         .iter()
@@ -253,7 +255,7 @@ fn validate_reports_tape_mismatch_and_rows() {
     assert_eq!(mismatch.source, "validation");
     assert!(mismatch.to_string().starts_with("[validation error]: "));
     // A colour difference is a warning that printing may override.
-    let yellow = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+    let yellow = Cassette::laminated(12.0, Color::Yellow, Color::Black);
     let issues = ws.validate(&id, &[], Some(&yellow)).unwrap().issues;
     let attribute = issues
         .iter()
@@ -284,7 +286,8 @@ fn validate_reports_tape_mismatch_and_rows() {
         &id,
         vec![Command::AddElement {
             kind: ElementKind::Image(Default::default()),
-            bounds: Bounds::new(40.0, 0.0, 5.0, 5.0),
+            size: Size::<SizeRule>::fixed(5.0, 5.0),
+            position: Some(Point::new(40.0, 0.0)),
             name: None,
             id: None,
             index: None,
@@ -329,7 +332,7 @@ fn unknown_document_id() {
     );
     assert!(ws.template(&id).is_err());
     assert!(ws.close(&id).is_err());
-    let doc = ws.new_document(12.0, 180, "t");
+    let doc = ws.new_document(12.0, 180, "t").unwrap();
     assert!(
         ws.save(&doc, None)
             .unwrap_err()
@@ -373,7 +376,7 @@ fn save_keeps_directory_bundle_named_strip() {
 #[test]
 fn editor_document_cannot_close() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "gui");
+    let id = ws.new_document(12.0, 180, "gui").unwrap();
     ws.set_editor(Some(id.clone())).unwrap();
     assert_eq!(ws.editor(), Some(&id));
     assert!(ws.list()[0].pinned);
@@ -400,8 +403,8 @@ fn editor_alias_selection_and_unknown_ids() {
         ws.template(&alias).unwrap_err().to_string(),
         "[workspace error]: No editor window"
     );
-    let a = ws.new_document(12.0, 180, "a");
-    let b = ws.new_document(12.0, 180, "b");
+    let a = ws.new_document(12.0, 180, "a").unwrap();
+    let b = ws.new_document(12.0, 180, "b").unwrap();
     ws.set_editor(Some(b.clone())).unwrap();
     assert_eq!(ws.resolve(&alias).unwrap(), b);
     ws.apply(&alias, vec![rect()]).unwrap();
@@ -432,8 +435,8 @@ fn editor_alias_selection_and_unknown_ids() {
 #[test]
 fn show_in_editor_switches_clean_documents_only() {
     let mut ws = workspace();
-    let a = ws.new_document(12.0, 180, "a");
-    let b = ws.new_document(12.0, 180, "b");
+    let a = ws.new_document(12.0, 180, "a").unwrap();
+    let b = ws.new_document(12.0, 180, "b").unwrap();
     assert_eq!(
         ws.show_in_editor(&b).unwrap_err().to_string(),
         "[workspace error]: No editor window"
@@ -464,10 +467,11 @@ fn show_in_editor_switches_clean_documents_only() {
 #[test]
 fn labelled_apply_and_revision_conflict() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "t");
+    let id = ws.new_document(12.0, 180, "t").unwrap();
     let labelled = |label: &str, expected| ApplyOptions {
         label: Some(label.to_owned()),
         expected_revision: expected,
+        ..ApplyOptions::default()
     };
     ws.apply_with(&id, vec![rect()], labelled("AI: add box", Some(0)))
         .unwrap();
@@ -512,13 +516,13 @@ fn labelled_apply_and_revision_conflict() {
 #[test]
 fn validate_reports_facts_per_row() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "t");
+    let id = ws.new_document(12.0, 180, "t").unwrap();
     ws.apply(
         &id,
         vec![
             Command::AddField {
                 field: stripsmith_model::Field {
-                    default: Some("Ada".into()),
+                    when_missing: WhenMissing::Default("Ada".into()),
                     ..stripsmith_model::Field::new("name")
                 },
                 index: None,
@@ -554,39 +558,63 @@ fn validate_reports_facts_per_row() {
 #[test]
 fn layout_and_preview_facts() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "t");
+    let id = ws.new_document(12.0, 180, "t").unwrap();
     let layout = ws.layout(&id).unwrap();
     assert_eq!(layout.printable_dots, 70);
-    assert_eq!(layout.dpi, 180);
+    assert_eq!(layout.resolution, 180);
     // 70 pins at 180 dpi are 9.877 mm.
-    assert_eq!(layout.printable_height_mm, 9.87);
-    assert_eq!(layout.content_length_mm, None);
+    assert_eq!(layout.printable_height, 9.87);
+    assert_eq!(layout.content_length, None);
     let json = serde_json::to_value(layout).unwrap();
-    assert!(json.get("content_length_mm").is_none());
+    assert!(json.get("content_length").is_none());
 
     ws.apply(
         &id,
         vec![
-            Command::SetLength {
-                length: LabelLength::Fixed { mm: 30.0 },
-            },
-            Command::SetMargins {
-                margins: Margins {
-                    leading_mm: 2.0,
-                    trailing_mm: 3.0,
-                },
-            },
+            update_media(json!({"length": 30, "margins": {"leading": 2, "trailing": 3}})),
             text("Hi", "DejaVu Sans"),
         ],
     )
     .unwrap();
-    assert_eq!(ws.layout(&id).unwrap().content_length_mm, Some(25.0));
+    assert_eq!(ws.layout(&id).unwrap().content_length, Some(25.0));
     let preview = ws
         .render_preview(&id, &Map::new(), PreviewRequest::default())
         .unwrap();
     assert_eq!(preview.layout, ws.layout(&id).unwrap());
     assert_eq!(preview.facts.len(), 1);
     assert_eq!(preview.facts[0].element_id, "text-1");
+    assert_eq!(preview.bounds[0].element_id, "text-1");
+    assert_eq!(
+        preview.bounds[0].bounds,
+        stripsmith_model::Bounds::new(0.0, 0.0, 30.0, 5.0)
+    );
+
+    // Label media render nowhere: the layout fails with the model's error.
+    ws.apply(
+        &id,
+        vec![Command::SetMedia {
+            media: serde_json::from_value(json!({"type": "label", "width": 50, "height": 30}))
+                .unwrap(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        ws.layout(&id).unwrap_err().to_string(),
+        "[media error]: Unsupported media `label`, expected `tape`"
+    );
+    let err = ws
+        .render_preview(&id, &Map::new(), PreviewRequest::default())
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[media error]: Unsupported media `label`, expected `tape`"
+    );
+}
+
+fn update_media(properties: serde_json::Value) -> Command {
+    Command::UpdateMedia {
+        properties: properties.as_object().unwrap().clone(),
+    }
 }
 
 #[test]
@@ -595,16 +623,16 @@ fn tape_check_matches_print_refusals() {
     use stripsmith_model::{PT_P750W_ID, device_profile};
     use stripsmith_printer::{PrinterState, ProbeResult, ProbeSource};
 
-    let t = stripsmith_app::new_template("t", 12.0, 180);
+    let t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
     let profile = device_profile(PT_P750W_ID).unwrap();
     let state = PrinterStateFile::default();
 
     // Status block: a yellow 12 mm tape refuses a white target unless the
     // print allows the mismatch.
     let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
-    probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::Yellow, Color::Black));
+    probe.loaded_tape = Some(Cassette::laminated(12.0, Color::Yellow, Color::Black));
     probe.loaded_width_mm = Some(12.0);
-    let check = tape_check(&t, &profile, Some(&probe), &state);
+    let check = tape_check(&t, &profile, Some(&probe), &state).unwrap();
     assert_eq!(check.loaded.as_ref().unwrap().source, TapeSource::Detected);
     assert!(check.refused(false));
     assert!(!check.refused(true));
@@ -616,9 +644,9 @@ fn tape_check_matches_print_refusals() {
     );
 
     // A 9 mm tape refuses even with the override.
-    probe.loaded_tape = Some(TapeSpec::laminated(9.0, Color::Yellow, Color::Black));
+    probe.loaded_tape = Some(Cassette::laminated(9.0, Color::Yellow, Color::Black));
     probe.loaded_width_mm = Some(9.0);
-    let check = tape_check(&t, &profile, Some(&probe), &state);
+    let check = tape_check(&t, &profile, Some(&probe), &state).unwrap();
     assert!(check.refused(true));
     assert!(!check.needs_override());
 
@@ -626,7 +654,7 @@ fn tape_check_matches_print_refusals() {
     // override accepts too.
     probe.loaded_tape = None;
     probe.loaded_width_mm = Some(12.0);
-    let check = tape_check(&t, &profile, Some(&probe), &state);
+    let check = tape_check(&t, &profile, Some(&probe), &state).unwrap();
     assert!(check.refused(false));
     assert!(!check.refused(true));
     assert!(check.needs_override());
@@ -637,7 +665,7 @@ fn tape_check_matches_print_refusals() {
     );
 
     // No status channel: the template's tape is assumed.
-    let check = tape_check(&t, &profile, None, &state);
+    let check = tape_check(&t, &profile, None, &state).unwrap();
     assert_eq!(check.loaded.as_ref().unwrap().source, TapeSource::Assumed);
     assert!(!check.refused(false));
     assert!(!check.needs_override());
@@ -648,7 +676,7 @@ fn tape_check_matches_print_refusals() {
 #[test]
 fn new_element_ids_name_subtree_roots() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "Tree");
+    let id = ws.new_document(12.0, 180, "Tree").unwrap();
     ws.apply(&id, vec![rect(), text("a", "DejaVu Sans")])
         .unwrap();
     let out = ws
@@ -659,6 +687,7 @@ fn new_element_ids_name_subtree_roots() {
                 id: None,
                 name: None,
                 layout: None,
+                placements: Vec::new(),
             }],
         )
         .unwrap();
@@ -669,8 +698,8 @@ fn new_element_ids_name_subtree_roots() {
             vec![Command::DuplicateElement {
                 id: "frame-2".into(),
                 new_id: None,
-                dx_mm: 0.0,
-                dy_mm: 0.0,
+                dx: 0.0,
+                dy: 0.0,
             }],
         )
         .unwrap();
@@ -686,14 +715,14 @@ fn new_element_ids_name_subtree_roots() {
 #[test]
 fn measure_labels_follow_hugged_text_per_row() {
     let mut ws = workspace();
-    let id = ws.new_document(12.0, 180, "t");
+    let id = ws.new_document(12.0, 180, "t").unwrap();
     let mut hug = text("{{ name }}", "DejaVu Sans");
     if let Command::AddElement {
         kind: ElementKind::Text(t),
         ..
     } = &mut hug
     {
-        t.size = stripsmith_model::FontSize::Points { pt: 12.0 };
+        t.size = FontSize::Fixed(12.0);
     }
     ws.apply(
         &id,
@@ -703,13 +732,11 @@ fn measure_labels_follow_hugged_text_per_row() {
                 index: None,
             },
             hug,
-            Command::SetSizing {
+            Command::SetSize {
                 id: "text-1".into(),
-                sizing: stripsmith_model::Sizing::hug(),
+                size: Size::both(SizeRule::hug()),
             },
-            Command::SetLength {
-                length: LabelLength::Auto { min_mm: 0.0 },
-            },
+            update_media(json!({"length": {"mode": "auto", "min": 0}})),
         ],
     )
     .unwrap();
@@ -722,14 +749,14 @@ fn measure_labels_follow_hugged_text_per_row() {
     assert_eq!(measured.len(), 2);
     for (m, r) in measured.iter().zip(&rendered) {
         let m = m.as_ref().unwrap();
-        assert_eq!(m.length_mm, r.length_mm);
+        assert_eq!(m.length, r.length_mm);
         assert_eq!(m.bounds[0].element_id, "text-1");
-        // Hugged text replaces the stored 30 mm width.
-        assert_eq!(m.length_mm, 4.0 + m.bounds[0].w);
+        assert_eq!(m.bounds, r.bounds);
+        assert_eq!(m.length, 4.0 + m.bounds[0].bounds.width);
     }
     let lengths: Vec<f64> = measured
         .iter()
-        .map(|m| m.as_ref().unwrap().length_mm)
+        .map(|m| m.as_ref().unwrap().length)
         .collect();
     assert!(lengths[0] < lengths[1] && lengths[1] < 34.0, "{lengths:?}");
     // No rows: one row of field defaults, which fails without a default.
@@ -754,7 +781,7 @@ fn dynamic_layout_examples_measure_per_row() {
         let rendered = ws.render_labels(&id, &rows).unwrap();
         let lengths: Vec<f64> = measured
             .iter()
-            .map(|m| m.as_ref().unwrap().length_mm)
+            .map(|m| m.as_ref().unwrap().length)
             .collect();
         for (l, r) in lengths.iter().zip(&rendered) {
             assert_eq!(*l, r.length_mm);
@@ -765,4 +792,175 @@ fn dynamic_layout_examples_measure_per_row() {
             }
         }
     }
+}
+
+/// Returns a document with `text-1` (30 x 5 mm) and `frame-1` (6 x 6 mm) in
+/// the horizontal auto-layout frame `frame-2` with a 2 mm gap, at (3, 1).
+fn grouped() -> (Workspace, DocId) {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, 180, "t").unwrap();
+    ws.apply(
+        &id,
+        vec![
+            text("Hello", "DejaVu Sans"),
+            rect(),
+            Command::GroupElements {
+                ids: vec!["text-1".into(), "frame-1".into()],
+                id: None,
+                name: None,
+                layout: Some(AutoLayout::Horizontal(LineLayout {
+                    gap: 2.0,
+                    ..LineLayout::default()
+                })),
+                placements: Vec::new(),
+            },
+            Command::MoveElement {
+                id: "frame-2".into(),
+                dx: 3.0,
+                dy: 1.0,
+            },
+        ],
+    )
+    .unwrap();
+    (ws, id)
+}
+
+fn position(ws: &Workspace, doc: &DocId, id: &str) -> Option<Point> {
+    ws.template(doc).unwrap().element(id).unwrap().position()
+}
+
+/// Applies `cmd`, then checks that undo restores the template and redo the
+/// result exactly.
+fn apply_and_round_trip(ws: &mut Workspace, doc: &DocId, cmd: Command) {
+    let before = ws.template(doc).unwrap().clone();
+    ws.apply(doc, vec![cmd]).unwrap();
+    let after = ws.template(doc).unwrap().clone();
+    assert!(ws.undo(doc).unwrap());
+    assert_eq!(ws.template(doc).unwrap(), &before);
+    assert!(ws.redo(doc).unwrap());
+    assert_eq!(ws.template(doc).unwrap(), &after);
+}
+
+#[test]
+fn layout_off_without_placements_keeps_resolved_positions() {
+    let (mut ws, doc) = grouped();
+    let cmd = Command::SetLayout {
+        id: "frame-2".into(),
+        layout: None,
+        placements: Vec::new(),
+    };
+    let filled = ws.complete_commands(&doc, vec![cmd.clone()], None).unwrap();
+    let Command::SetLayout { placements, .. } = &filled[0] else {
+        panic!("{filled:?}");
+    };
+    // Relative to the frame, not to the label.
+    let at: Vec<(&str, Point)> = placements
+        .iter()
+        .map(|p| (p.id.as_str(), p.position))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("text-1", Point::new(0.0, 0.0)),
+            ("frame-1", Point::new(32.0, 0.0))
+        ]
+    );
+    apply_and_round_trip(&mut ws, &doc, cmd);
+    assert_eq!(position(&ws, &doc, "frame-1"), Some(Point::new(32.0, 0.0)));
+}
+
+#[test]
+fn ungroup_of_auto_frame_without_placements() {
+    let (mut ws, doc) = grouped();
+    apply_and_round_trip(
+        &mut ws,
+        &doc,
+        Command::Ungroup {
+            id: "frame-2".into(),
+            placements: Vec::new(),
+        },
+    );
+    assert_eq!(position(&ws, &doc, "text-1"), Some(Point::new(3.0, 1.0)));
+    assert_eq!(position(&ws, &doc, "frame-1"), Some(Point::new(35.0, 1.0)));
+}
+
+#[test]
+fn move_out_of_auto_frame_without_position() {
+    let (mut ws, doc) = grouped();
+    apply_and_round_trip(
+        &mut ws,
+        &doc,
+        Command::MoveToParent {
+            id: "frame-1".into(),
+            parent: None,
+            index: None,
+            position: None,
+            size: None,
+        },
+    );
+    assert_eq!(position(&ws, &doc, "frame-1"), Some(Point::new(35.0, 1.0)));
+}
+
+#[test]
+fn auto_layout_without_bounds_uses_the_given_row() {
+    let mut ws = workspace();
+    let doc = ws.new_document(12.0, 180, "t").unwrap();
+    let mut name = text("{{ name }}", "DejaVu Sans");
+    if let Command::AddElement { kind, .. } = &mut name
+        && let ElementKind::Text(t) = kind
+    {
+        t.size = FontSize::Fixed(12.0);
+    }
+    ws.apply(
+        &doc,
+        vec![
+            Command::AddField {
+                field: stripsmith_model::Field::new("name"),
+                index: None,
+            },
+            name,
+            Command::SetSize {
+                id: "text-1".into(),
+                size: Size::both(SizeRule::hug()),
+            },
+            rect(),
+        ],
+    )
+    .unwrap();
+    let cmd = || Command::AutoLayout {
+        ids: vec!["text-1".into(), "frame-1".into()],
+        bounds: Vec::new(),
+    };
+    let width = |ws: &mut Workspace, row: Option<&stripsmith_app::Row>| {
+        let filled = ws.complete_commands(&doc, vec![cmd()], row).unwrap();
+        let Command::AutoLayout { bounds, .. } = &filled[0] else {
+            panic!("{filled:?}");
+        };
+        // Only the hugging text depends on layout.
+        assert_eq!(bounds.len(), 1, "{bounds:?}");
+        assert_eq!(bounds[0].id, "text-1");
+        bounds[0].bounds.width
+    };
+    // Without a row, the required field lays out as its name.
+    let by_name = width(&mut ws, None);
+    let row = json!({ "name": "Grace Hopper" })
+        .as_object()
+        .unwrap()
+        .clone();
+    let by_row = width(&mut ws, Some(&row));
+    assert!(by_row > by_name, "{by_row} {by_name}");
+
+    let before = ws.template(&doc).unwrap().clone();
+    ws.apply_with(
+        &doc,
+        vec![cmd()],
+        ApplyOptions {
+            row: Some(row),
+            ..ApplyOptions::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(ws.template(&doc).unwrap(), &before);
+    assert!(ws.undo(&doc).unwrap());
+    assert_eq!(ws.template(&doc).unwrap(), &before);
 }

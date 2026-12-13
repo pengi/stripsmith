@@ -5,9 +5,9 @@ use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{Map, Value};
 
-use crate::element::Element;
+use crate::element::Node;
 use crate::error::ModelError;
-use crate::template::Template;
+use crate::template::{Template, WhenMissing};
 
 /// Template with every placeholder string replaced by its rendered value.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,8 +49,8 @@ pub fn placeholders(source: &str) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-/// Returns the variable names an element's template strings reference.
-pub fn element_placeholders(element: &Element) -> Result<BTreeSet<String>, ModelError> {
+/// Returns the variable names a node's template strings reference.
+pub fn element_placeholders(element: &Node) -> Result<BTreeSet<String>, ModelError> {
     let mut out = BTreeSet::new();
     for (_, source) in element.kind.template_strings() {
         let names = placeholders(source).map_err(|reason| ModelError::PlaceholderSyntax {
@@ -69,17 +69,17 @@ pub fn template_placeholders(
 ) -> Result<BTreeMap<String, BTreeSet<String>>, ModelError> {
     let mut out = BTreeMap::new();
     for n in template.walk() {
-        let names = element_placeholders(n.element)?;
+        let names = element_placeholders(n.element.node())?;
         if !names.is_empty() {
-            out.insert(n.element.id.clone(), names);
+            out.insert(n.element.id().to_owned(), names);
         }
     }
     Ok(out)
 }
 
-/// Returns the value of every declared field: from `data`, else the
-/// default, else an empty string for optional fields. Keys of `data` that
-/// are not fields are ignored; `null` counts as absent.
+/// Returns the value of every declared field: from `data`, else as the
+/// field's `when_missing` says. Keys of `data` that are not fields are
+/// ignored; `null` counts as absent.
 pub fn resolve_values(
     template: &Template,
     data: &Map<String, Value>,
@@ -88,12 +88,12 @@ pub fn resolve_values(
     for field in &template.fields {
         let value = match data.get(&field.name) {
             Some(v) if !v.is_null() => v.clone(),
-            _ => match &field.default {
-                Some(d) => Value::String(d.clone()),
-                None if field.required => {
+            _ => match &field.when_missing {
+                WhenMissing::Default(d) => Value::String(d.clone()),
+                WhenMissing::Required => {
                     return Err(ModelError::MissingValue(field.name.clone()));
                 }
-                None => Value::String(String::new()),
+                WhenMissing::Empty => Value::String(String::new()),
             },
         };
         values.insert(field.name.clone(), value);
@@ -109,7 +109,7 @@ pub fn bind(template: &Template, data: &Map<String, Value>) -> Result<BoundTempl
     let ctx = minijinja::Value::from(Serde(&values));
     let mut bound = template.clone();
     let mut result = Ok(());
-    bound.for_each_element_mut(|e| {
+    bound.for_each_node_mut(|e| {
         if result.is_ok() {
             result = bind_element(&env, &ctx, e);
         }
@@ -125,7 +125,7 @@ pub fn bind(template: &Template, data: &Map<String, Value>) -> Result<BoundTempl
 fn bind_element(
     env: &Environment<'_>,
     ctx: &minijinja::Value,
-    e: &mut Element,
+    e: &mut Node,
 ) -> Result<(), ModelError> {
     let id = e.id.clone();
     for source in e.kind.template_strings_mut() {

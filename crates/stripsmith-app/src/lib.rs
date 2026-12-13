@@ -7,7 +7,9 @@
 //!   ([`printing`]). Operations return structured outcomes; warnings and
 //!   template issues are data ([`Warning`], [`Issue`]).
 //! - Documents: [`Workspace`] holds open templates with undo history,
-//!   resources and a shared renderer for interactive front ends.
+//!   resources and a shared renderer for interactive front ends; commands
+//!   that leave out layout-derived values get them from the laid-out
+//!   label ([`complete`]).
 //! - Tape products: built-in catalogue plus `tapes.toml` ([`tapes`]).
 //! - Input: template loading ([`load`]) and data rows from CSV or JSON
 //!   ([`data`]).
@@ -17,6 +19,7 @@
 //! [`target::open`]).
 
 pub mod check;
+pub mod complete;
 pub mod config;
 pub mod data;
 pub mod discover;
@@ -31,6 +34,7 @@ pub mod target;
 pub mod workspace;
 
 pub use check::{RowFacts, ValidateOutcome, check_template, check_template_rows};
+pub use complete::{complete_commands, layout_row};
 pub use config::{
     AddPrinterOutcome, Config, DeviceChoice, PrinterEntry, add_printer, default_dpi,
     remove_printer, valid_name,

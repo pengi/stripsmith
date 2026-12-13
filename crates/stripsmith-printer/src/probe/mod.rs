@@ -14,7 +14,7 @@ pub mod snmp;
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use stripsmith_model::{DeviceProfile, TapeSpec};
+use stripsmith_model::{Cassette, DeviceProfile};
 
 use crate::brother::{cassette, status::Status};
 use crate::error::{Error, Result};
@@ -50,9 +50,9 @@ pub struct ProbeResult {
     /// Raster status block (manual pp. 23–30) read over SNMP, when the
     /// printer served one. Kept for display while the printer is stopped.
     pub cassette: Option<Status>,
-    /// Tape the status block describes: width, media and colours. Cleared
+    /// Cassette the status block describes: size, material and colours. Cleared
     /// with `loaded_width_mm` while the printer is stopped or blocked.
-    pub loaded_tape: Option<TapeSpec>,
+    pub loaded_tape: Option<Cassette>,
     /// IPP `printer-make-and-model`, e.g. `Brother PT-P750W`.
     pub make_and_model: Option<String>,
 }
@@ -117,7 +117,7 @@ impl ProbeResult {
             cassette::loaded_tape(s, profile.as_ref(), hint)
         });
         if let Some(t) = &self.loaded_tape {
-            self.loaded_width_mm = Some(t.width_mm);
+            self.loaded_width_mm = Some(t.size);
         }
         self.cassette = status;
         self.without_width_if_blocked()

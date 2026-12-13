@@ -2,7 +2,7 @@
 //! to other elements. Works in mm; the caller converts the screen-pixel
 //! threshold.
 
-use stripsmith_model::{Bounds, LabelLength, Node, Template};
+use stripsmith_model::{Bounds, Template};
 
 /// Pointer distance within which an edge or centre snaps, screen points.
 pub const SNAP_POINTS: f32 = 6.0;
@@ -20,32 +20,32 @@ pub struct Targets {
 /// the leading margin edge (x = 0), with a fixed length the trailing margin
 /// edge and the content centre, and the edges and centres of all elements
 /// at their `bounds` in label coordinates, except those in `exclude` and
-/// their descendants.
+/// their descendants and those without a box.
 pub fn targets(
     template: &Template,
     printable_h: f64,
     exclude: &[String],
-    bounds: impl Fn(&Node<'_>) -> Bounds,
+    bounds: impl Fn(&str) -> Option<Bounds>,
 ) -> Targets {
     let mut t = Targets {
         xs: vec![0.0],
         ys: vec![0.0, printable_h / 2.0, printable_h],
     };
-    if let LabelLength::Fixed { .. } = template.length
-        && let Some(len) = template.fixed_content_length_mm()
-    {
+    if let Some(len) = template.fixed_content_length() {
         t.xs.extend([len / 2.0, len]);
     }
     let mut excluded: Vec<&str> = Vec::new();
     for n in template.walk() {
-        let id = n.element.id.as_str();
+        let id = n.element.id();
         if exclude.iter().any(|x| x == id) || n.parent.is_some_and(|p| excluded.contains(&p)) {
             excluded.push(id);
             continue;
         }
-        let f = bounds(&n);
-        t.xs.extend([f.x, f.x + f.w / 2.0, f.right()]);
-        t.ys.extend([f.y, f.y + f.h / 2.0, f.bottom()]);
+        let Some(f) = bounds(id) else {
+            continue;
+        };
+        t.xs.extend([f.x, f.x + f.width / 2.0, f.right()]);
+        t.ys.extend([f.y, f.y + f.height / 2.0, f.bottom()]);
     }
     t
 }

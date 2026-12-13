@@ -1,5 +1,5 @@
-//! Inference of auto-layout frames from the geometry of sibling elements,
-//! for [`crate::Command::AutoLayout`].
+//! Inference of auto-layout frames from the boxes of sibling elements, for
+//! [`crate::Command::AutoLayout`].
 //!
 //! Rules:
 //! - Elements whose vertical extents (y to bottom) overlap, directly or
@@ -13,15 +13,19 @@
 //!   the selection stays unchanged.
 //! - Each frame's gap is the median of its measured gaps (between
 //!   consecutive items or lines), rounded to 0.1 mm, at least 0.
-//! - Texts with a size in points and the new frames get hug sizing on both
-//!   axes. Frame bounds enclose their children, so the outer
-//!   frame keeps the position of the selection's bounds.
+//! - Texts with a fixed font size and the new frames hug their content on
+//!   both axes; other items keep their size rules. In a free parent the
+//!   outer frame sits at the top-left corner of the boxes.
 
+use crate::command::{ChildBounds, check_finite, sibling_indices};
 use crate::element::{
-    AutoLayout, Bounds, CrossAlign, Element, ElementKind, FontSize, FrameProps, Justify,
-    LayoutDirection, SizeMode,
+    Arrangement, AutoLayout, ColumnAlign, ElementKind, FontSize, FrameProps, Justify, Node,
+    RowAlign,
 };
 use crate::error::ModelError;
+use crate::placement::{
+    AutoChild, Axis, Bounds, Element, ElementRef, FreeChild, FreeRule, Size, SizeRule,
+};
 use crate::template::{IdAllocator, Template};
 
 /// Overlap below this, in mm, counts as touching, not overlapping.
@@ -30,36 +34,31 @@ const EPS_MM: f64 = 1e-6;
 /// One line of items side by side along the tape.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Line {
-    /// Indices into the input bounds, left to right.
+    /// Indices into the input boxes, left to right.
     pub items: Vec<usize>,
     /// Gap between consecutive items in mm.
-    pub gap_mm: f64,
+    pub gap: f64,
 }
 
 /// Lines stacked across the tape.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Arrangement {
+pub(crate) struct Lines {
     /// Lines top to bottom.
     pub lines: Vec<Line>,
     /// Gap between consecutive lines in mm.
-    pub gap_mm: f64,
+    pub gap: f64,
 }
 
-/// Returns the box enclosing all `bounds`, unrotated; `None` for none.
+/// Returns the box enclosing all `bounds`; `None` for none.
 pub(crate) fn enclosing(bounds: impl IntoIterator<Item = Bounds>) -> Option<Bounds> {
-    bounds.into_iter().fold(None, |acc, f| {
-        Some(match acc {
-            None => Bounds::new(f.x, f.y, f.w, f.h),
-            Some(b) => {
-                let (x, y) = (b.x.min(f.x), b.y.min(f.y));
-                Bounds::new(
-                    x,
-                    y,
-                    b.right().max(f.right()) - x,
-                    b.bottom().max(f.bottom()) - y,
-                )
-            }
-        })
+    bounds.into_iter().reduce(|b, f| {
+        let (x, y) = (b.x.min(f.x), b.y.min(f.y));
+        Bounds::new(
+            x,
+            y,
+            b.right().max(f.right()) - x,
+            b.bottom().max(f.bottom()) - y,
+        )
     })
 }
 
@@ -83,7 +82,7 @@ fn gap(mut gaps: Vec<f64>) -> f64 {
 
 /// Groups `bounds` into lines. Fails with the indices of two items of one
 /// line that overlap along the tape.
-pub(crate) fn infer(bounds: &[Bounds]) -> Result<Arrangement, (usize, usize)> {
+pub(crate) fn infer(bounds: &[Bounds]) -> Result<Lines, (usize, usize)> {
     let mut order: Vec<usize> = (0..bounds.len()).collect();
     order.sort_by(|&a, &b| {
         bounds[a]
@@ -116,7 +115,7 @@ pub(crate) fn infer(bounds: &[Bounds]) -> Result<Arrangement, (usize, usize)> {
             gaps.push(b.x - a.right());
         }
         out.push(Line {
-            gap_mm: gap(gaps),
+            gap: gap(gaps),
             items,
         });
     }
@@ -125,93 +124,80 @@ pub(crate) fn infer(bounds: &[Bounds]) -> Result<Arrangement, (usize, usize)> {
         .filter_map(|l| enclosing(l.items.iter().map(|&i| bounds[i])))
         .collect();
     let gaps = extents.windows(2).map(|p| p[1].y - p[0].bottom()).collect();
-    Ok(Arrangement {
+    Ok(Lines {
         lines: out,
-        gap_mm: gap(gaps),
+        gap: gap(gaps),
     })
 }
 
-/// Returns a hug frame named `name` around `children`, whose bounds are in
-/// the parent's coordinates: the frame's bounds enclose theirs, and their
-/// bounds become relative to it.
-fn frame(id: String, name: &str, layout: AutoLayout, mut children: Vec<Element>) -> Element {
-    let bounds =
-        enclosing(children.iter().map(|c| c.bounds)).unwrap_or(Bounds::new(0.0, 0.0, 0.0, 0.0));
-    for c in &mut children {
-        c.bounds.x -= bounds.x;
-        c.bounds.y -= bounds.y;
+/// Returns a frame named `name` that hugs `children` placed by `layout`.
+fn frame(id: String, name: &str, layout: AutoLayout, children: Vec<AutoChild>) -> AutoChild {
+    AutoChild {
+        size: Size::both(SizeRule::hug()),
+        node: Node {
+            id,
+            name: Some(name.to_owned()),
+            kind: ElementKind::Frame(FrameProps::container(Arrangement::Auto {
+                layout,
+                children,
+            })),
+        },
     }
-    let mut g = Element::new(
-        id,
-        bounds,
-        ElementKind::Frame(FrameProps {
-            layout: Some(layout),
-            ..FrameProps::default()
-        }),
-    );
-    g.name = Some(name.to_owned());
-    g.sizing = crate::element::Sizing::hug();
-    g.children = children;
-    g
 }
 
-/// Builds the auto-layout tree for `items` (sibling elements, bounds in
-/// their parent's coordinates) as arranged by `arrangement`. `next_id`
-/// yields frame ids, outer frame first. Returns `None` for a single item.
+/// Builds the auto-layout tree for `items` (sibling elements) as arranged
+/// by `lines`. `next_id` yields frame ids, outer frame first. Returns
+/// `None` for a single item.
 pub(crate) fn build(
-    items: Vec<Element>,
-    arrangement: &Arrangement,
+    items: Vec<ElementRef<'_>>,
+    lines: &Lines,
     mut next_id: impl FnMut() -> String,
-) -> Option<Element> {
+) -> Option<AutoChild> {
     if items.len() < 2 {
         return None;
     }
-    let mut items: Vec<Option<Element>> = items
+    let mut items: Vec<Option<AutoChild>> = items
         .into_iter()
-        .map(|mut e| {
-            if matches!(&e.kind, ElementKind::Text(t) if matches!(t.size, FontSize::Points { .. }))
-            {
-                e.sizing.width.mode = SizeMode::Hug;
-                e.sizing.height.mode = SizeMode::Hug;
-            }
-            Some(e)
+        .map(|e| {
+            let fixed_text = matches!(
+                e.kind(),
+                ElementKind::Text(t) if matches!(t.size, FontSize::Fixed(_))
+            );
+            Some(AutoChild {
+                size: if fixed_text {
+                    Size::both(SizeRule::hug())
+                } else {
+                    e.size()
+                },
+                node: e.node().clone(),
+            })
         })
         .collect();
-    let stack_id = (arrangement.lines.len() > 1).then(&mut next_id);
-    let mut lines = Vec::with_capacity(arrangement.lines.len());
-    for line in &arrangement.lines {
-        let mut members: Vec<Element> =
+    let stack_id = (lines.lines.len() > 1).then(&mut next_id);
+    let mut rows = Vec::with_capacity(lines.lines.len());
+    for line in &lines.lines {
+        let mut members: Vec<AutoChild> =
             line.items.iter().filter_map(|&i| items[i].take()).collect();
         if members.len() == 1 {
-            lines.extend(members.pop());
+            rows.extend(members.pop());
             continue;
         }
         let all_text = members
             .iter()
-            .all(|e| matches!(e.kind, ElementKind::Text(_)));
-        let layout = AutoLayout {
-            direction: LayoutDirection::Horizontal,
-            gap_mm: line.gap_mm,
-            align: if all_text {
-                CrossAlign::Baseline
-            } else {
-                CrossAlign::Center
-            },
-            ..AutoLayout::default()
+            .all(|e| matches!(e.node.kind, ElementKind::Text(_)));
+        let align = if all_text {
+            RowAlign::Baseline
+        } else {
+            RowAlign::Center
         };
-        lines.push(frame(next_id(), "Row", layout, members));
+        let layout = AutoLayout::row(line.gap, Justify::Start, align);
+        rows.push(frame(next_id(), "Row", layout, members));
     }
     match stack_id {
-        None => lines.pop(),
+        None => rows.pop(),
         Some(id) => {
-            let layout = AutoLayout {
-                direction: LayoutDirection::Vertical,
-                gap_mm: arrangement.gap_mm,
-                justify: Justify::Start,
-                align: CrossAlign::Start,
-                ..AutoLayout::default()
-            };
-            Some(frame(id, "Stack", layout, lines))
+            let layout = AutoLayout::column(lines.gap, Justify::Start, ColumnAlign::Start);
+            Some(frame(id, "Stack", layout, rows))
         }
     }
 }
@@ -224,28 +210,62 @@ pub struct AutoLayoutProposal {
     pub parent: Option<String>,
     /// Indices of the elements among the parent's children, ascending.
     pub indices: Vec<usize>,
-    /// The new outer frame with the elements in its subtree, its bounds in
-    /// the parent's coordinates and its ids as the command would generate
-    /// them; `None` for a single element, which stays unchanged.
+    /// The new outer frame with the elements in its subtree, placed for the
+    /// parent and with its ids as the command would generate them; `None`
+    /// for a single element, which stays unchanged.
     pub frame: Option<Element>,
 }
 
+/// Returns the box of `e` in its parent: from `given`, else from its
+/// stored position and the sizes that hold without layout.
+fn item_bounds(e: ElementRef<'_>, given: &[ChildBounds]) -> Result<Bounds, ModelError> {
+    if let Some(b) = given.iter().find(|b| b.id == e.id()) {
+        let b = b.bounds;
+        check_finite("bounds", &[b.x, b.y, b.width, b.height])?;
+        return Ok(b);
+    }
+    let missing = || ModelError::MissingBounds(e.id().to_owned());
+    let p = e.position().ok_or_else(missing)?;
+    let width = e.known_size(Axis::X).ok_or_else(missing)?;
+    let height = e.known_size(Axis::Y).ok_or_else(missing)?;
+    Ok(Bounds::new(p.x, p.y, width, height))
+}
+
 /// Returns the auto-layout frames [`Command::AutoLayout`](crate::Command::AutoLayout)
-/// would build for the sibling elements `ids` of `t`. Fails as the command
-/// does: on unknown or duplicate ids, elements of different parents, no
-/// ids, and two items of one row that overlap along the tape.
-pub fn propose_auto_layout(t: &Template, ids: &[String]) -> Result<AutoLayoutProposal, ModelError> {
-    let (parent, mut indices) = crate::command::sibling_indices(t, ids)?;
-    let siblings = t.siblings(parent.as_deref())?;
-    let items: Vec<Element> = indices.iter().map(|&i| siblings[i].clone()).collect();
-    let bounds: Vec<Bounds> = items.iter().map(|e| e.bounds).collect();
-    let arrangement = infer(&bounds).map_err(|(a, b)| ModelError::LayoutOverlap {
-        a: items[a].id.clone(),
-        b: items[b].id.clone(),
+/// would build for the sibling elements `ids` of `t`, with `bounds` for the
+/// boxes that depend on layout. Fails as the command does: on unknown or
+/// duplicate ids, elements of different parents, no ids, missing boxes, and
+/// two items of one row that overlap along the tape.
+pub fn propose_auto_layout(
+    t: &Template,
+    ids: &[String],
+    bounds: &[ChildBounds],
+) -> Result<AutoLayoutProposal, ModelError> {
+    let (parent, mut indices) = sibling_indices(t, ids)?;
+    let siblings = t.children(parent.as_deref())?;
+    let items: Vec<ElementRef<'_>> = indices.iter().filter_map(|&i| siblings.get(i)).collect();
+    let boxes = items
+        .iter()
+        .map(|&e| item_bounds(e, bounds))
+        .collect::<Result<Vec<_>, _>>()?;
+    let lines = infer(&boxes).map_err(|(a, b)| ModelError::LayoutOverlap {
+        a: items[a].id().to_owned(),
+        b: items[b].id().to_owned(),
     })?;
     let mut alloc = IdAllocator::new(t);
     let kind = ElementKind::Frame(FrameProps::default());
-    let frame = build(items, &arrangement, || alloc.next(&kind));
+    let outer = build(items, &lines, || alloc.next(&kind));
+    let frame = outer.map(|outer| {
+        if siblings.is_auto() {
+            return Element::Auto(outer);
+        }
+        let corner = enclosing(boxes.iter().copied()).unwrap_or_default();
+        Element::Free(FreeChild {
+            position: corner.position(),
+            size: Size::both(FreeRule::hug()),
+            node: outer.node,
+        })
+    });
     indices.sort_unstable();
     Ok(AutoLayoutProposal {
         parent,
@@ -257,6 +277,8 @@ pub fn propose_auto_layout(t: &Template, ids: &[String]) -> Result<AutoLayoutPro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::element::TextProps;
+    use crate::placement::Point;
 
     #[test]
     fn lines_and_gaps() {
@@ -271,8 +293,8 @@ mod tests {
         assert_eq!(a.lines[0].items, [1]);
         assert_eq!(a.lines[1].items, [2, 0, 3]);
         // Gaps 2.0 and 2.04: median 2.02, rounded 2.0.
-        assert_eq!(a.lines[1].gap_mm, 2.0);
-        assert_eq!(a.gap_mm, 1.0);
+        assert_eq!(a.lines[1].gap, 2.0);
+        assert_eq!(a.gap, 1.0);
     }
 
     #[test]
@@ -305,58 +327,70 @@ mod tests {
             Bounds::new(2.0, 4.0, 10.0, 4.0),
         ];
         let a = infer(&bounds).unwrap();
-        let items = bounds
+        let items: Vec<FreeChild> = bounds
             .iter()
             .enumerate()
-            .map(|(i, f)| {
-                Element::new(
-                    format!("text-{i}"),
-                    *f,
-                    ElementKind::Text(Default::default()),
-                )
+            .map(|(i, f)| FreeChild {
+                position: f.position(),
+                size: Size::<FreeRule>::fixed(f.width, f.height),
+                node: Node::new(format!("text-{i}"), ElementKind::Text(TextProps::default())),
             })
             .collect();
         let mut n = 0;
-        let g = build(items, &a, || {
+        let g = build(items.iter().map(ElementRef::Free).collect(), &a, || {
             n += 1;
             format!("frame-{n}")
         })
         .unwrap();
-        assert_eq!(g.id, "frame-1");
-        assert_eq!(g.name.as_deref(), Some("Stack"));
-        assert_eq!(g.bounds, Bounds::new(0.0, 0.0, 12.0, 8.0));
-        assert_eq!(g.children.len(), 2);
-        assert_eq!(g.children[1].bounds, Bounds::new(2.0, 4.0, 10.0, 4.0));
-        assert_eq!(g.auto_layout().unwrap().gap_mm, 0.0);
+        assert_eq!(g.node.id, "frame-1");
+        assert_eq!(g.node.name.as_deref(), Some("Stack"));
+        assert_eq!(g.size, Size::both(SizeRule::hug()));
+        let children = g.node.children();
+        assert_eq!(children.len(), 2);
+        // Fit-box text keeps its fixed size.
+        assert_eq!(
+            children.get(1).unwrap().size(),
+            Size::<SizeRule>::fixed(10.0, 4.0)
+        );
+        assert_eq!(g.node.auto_layout().unwrap().gap(), 0.0);
     }
 
     #[test]
     fn proposal_matches_the_command_without_applying() {
-        let mut t = Template::new("t", crate::TapeSpec::default());
+        let mut t = Template::new("t", crate::Media::default());
         for (i, x) in [0.0, 12.0].into_iter().enumerate() {
-            t.elements.push(Element::new(
-                format!("frame-{}", i + 1),
-                Bounds::new(x, 0.0, 10.0, 4.0),
-                ElementKind::Frame(Default::default()),
-            ));
+            t.elements.push(FreeChild {
+                position: Point::new(x, 0.0),
+                size: Size::<FreeRule>::fixed(10.0, 4.0),
+                node: Node::new(
+                    format!("frame-{}", i + 1),
+                    ElementKind::Frame(FrameProps::default()),
+                ),
+            });
         }
         let ids = vec!["frame-1".to_owned(), "frame-2".to_owned()];
         let before = t.clone();
-        let p = propose_auto_layout(&t, &ids).unwrap();
+        let p = propose_auto_layout(&t, &ids, &[]).unwrap();
         assert_eq!(t, before);
         assert_eq!((p.parent, p.indices), (None, vec![0, 1]));
         let frame = p.frame.unwrap();
-        assert_eq!(frame.id, "frame-3");
-        assert_eq!(frame.auto_layout().unwrap().gap_mm, 2.0);
-        crate::Command::AutoLayout { ids: ids.clone() }
-            .apply(&mut t)
-            .unwrap();
+        assert_eq!(frame.id(), "frame-3");
+        assert_eq!(frame.node().auto_layout().unwrap().gap(), 2.0);
+        crate::Command::AutoLayout {
+            ids: ids.clone(),
+            bounds: Vec::new(),
+        }
+        .apply(&mut t)
+        .unwrap();
+        let Element::Free(frame) = frame else {
+            panic!("expected free frame");
+        };
         assert_eq!(t.elements, [frame]);
 
-        let single = propose_auto_layout(&before, &ids[..1]).unwrap();
+        let single = propose_auto_layout(&before, &ids[..1], &[]).unwrap();
         assert_eq!(single.frame, None);
         assert_eq!(
-            propose_auto_layout(&before, &[]),
+            propose_auto_layout(&before, &[], &[]),
             Err(ModelError::EmptySelection)
         );
     }

@@ -18,7 +18,7 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use serde_json::Value;
 use stripsmith_app::{DocId, Row, read_rows, write_csv};
-use stripsmith_model::Template;
+use stripsmith_model::{Template, WhenMissing};
 use stripsmith_render::PreviewOptions;
 
 use crate::field_drag::FieldDrag;
@@ -182,7 +182,7 @@ pub fn refresh_lengths(editor: &mut Editor) {
         let results: Vec<Result<f64, String>> = match measured {
             Ok(labels) => labels
                 .into_iter()
-                .map(|m| m.map(|m| m.length_mm).map_err(|e| e.to_string()))
+                .map(|m| m.map(|m| m.length).map_err(|e| e.to_string()))
                 .collect(),
             Err(e) => vec![Err(e.to_string()); rows.len()],
         };
@@ -206,7 +206,7 @@ pub fn refresh_lengths(editor: &mut Editor) {
 pub fn missing_fields<'a>(t: &'a Template, row: &Row) -> Vec<&'a str> {
     t.fields
         .iter()
-        .filter(|f| f.required && f.default.is_none() && cell(row, &f.name).trim().is_empty())
+        .filter(|f| f.when_missing == WhenMissing::Required && cell(row, &f.name).trim().is_empty())
         .map(|f| f.name.as_str())
         .collect()
 }
@@ -504,7 +504,7 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                     ui.label("");
                     for f in &fields {
                         let mut text = RichText::new(&f.name).family(theme::semibold());
-                        if f.required && f.default.is_none() {
+                        if f.when_missing == WhenMissing::Required {
                             text = RichText::new(format!("{} *", f.name)).family(theme::semibold());
                         }
                         let mut hover = if f.label.is_empty() {
@@ -516,10 +516,10 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                             hover.push('\n');
                             hover.push_str(&f.description);
                         }
-                        if let Some(d) = &f.default {
-                            hover.push_str(&format!("\nDefault: {d}"));
-                        } else if f.required {
-                            hover.push_str("\nRequired, no default");
+                        match &f.when_missing {
+                            WhenMissing::Default(d) => hover.push_str(&format!("\nDefault: {d}")),
+                            WhenMissing::Required => hover.push_str("\nRequired, no default"),
+                            WhenMissing::Empty => {}
                         }
                         // Past the drag threshold a press becomes a drag of
                         // the field onto the canvas.
@@ -568,11 +568,11 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                         for f in &fields {
                             let mut value = cell(&data.rows[i], &f.name);
                             let missing =
-                                f.required && f.default.is_none() && value.trim().is_empty();
+                                f.when_missing == WhenMissing::Required && value.trim().is_empty();
                             let mut edit = TextEdit::singleline(&mut value)
                                 .id_salt(("data-cell", i, &f.name))
                                 .desired_width(CELL_WIDTH);
-                            if let Some(d) = &f.default {
+                            if let Some(d) = f.default_value() {
                                 edit = edit.hint_text(RichText::new(d).color(p.text_weak));
                             }
                             if missing {
@@ -837,9 +837,9 @@ mod tests {
 
     #[test]
     fn empty_cells_fall_back_to_defaults() {
-        let mut t = stripsmith_app::new_template("t", 12.0, 180);
+        let mut t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
         let mut name = Field::new("name");
-        name.default = Some("Ada".into());
+        name.when_missing = WhenMissing::Default("Ada".into());
         t.fields = vec![name, Field::new("dept")];
         let mut row = Row::new();
         row.insert("name".into(), Value::String(String::new()));

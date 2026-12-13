@@ -72,6 +72,7 @@ impl Issue {
             .unwrap_or_else(|| ("render".to_owned(), text.clone()));
         let code = match error {
             RenderError::Bind(_) => "bind_failed",
+            RenderError::Media(_) => "unsupported_media",
             _ => "render_failed",
         };
         Self {

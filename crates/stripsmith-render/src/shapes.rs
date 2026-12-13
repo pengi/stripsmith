@@ -49,8 +49,9 @@ pub(crate) fn draw_rect(cov: &mut Coverage, props: &FrameProps, dots_per_mm: f64
         return;
     };
     let (w, h) = (cov.width() as f32, cov.height() as f32);
-    let radius = (props.corner_radius_mm * dots_per_mm) as f32;
-    let stroke = (props.stroke_mm.max(0.0) * dots_per_mm) as f32;
+    let radius = (props.corner_radius * dots_per_mm) as f32;
+    let width = props.stroke.map_or(0.0, |s| s.width.max(0.0));
+    let stroke = (width * dots_per_mm) as f32;
     if props.fill || stroke * 2.0 >= w.min(h) {
         if let Some(path) = rounded_rect(0.0, 0.0, w, h, radius) {
             pm.fill_path(
@@ -76,7 +77,7 @@ pub(crate) fn draw_rect(cov: &mut Coverage, props: &FrameProps, dots_per_mm: f64
 
 /// Draws a line across the content box in the given direction.
 pub(crate) fn draw_line(cov: &mut Coverage, props: &LineProps, dots_per_mm: f64) {
-    let stroke = (props.stroke_mm * dots_per_mm) as f32;
+    let stroke = (props.stroke.width * dots_per_mm) as f32;
     if stroke <= 0.0 {
         return;
     }
@@ -143,6 +144,10 @@ mod tests {
 
     const DPM: f64 = 180.0 / 25.4;
 
+    fn stroke_model(width: f64) -> stripsmith_model::Stroke {
+        stripsmith_model::Stroke::new(width)
+    }
+
     fn ink_count(c: &Coverage) -> usize {
         (0..c.height())
             .flat_map(|y| (0..c.width()).map(move |x| (x, y)))
@@ -168,11 +173,10 @@ mod tests {
     fn outline_stays_inside() {
         let mut c = Coverage::new(30, 20);
         // 2 dots wide.
-        let stroke_mm = 2.0 / DPM;
         draw_rect(
             &mut c,
             &FrameProps {
-                stroke_mm,
+                stroke: Some(stroke_model(2.0 / DPM)),
                 ..FrameProps::default()
             },
             DPM,
@@ -187,7 +191,7 @@ mod tests {
         draw_line(
             &mut c,
             &LineProps {
-                stroke_mm: 2.0 / DPM,
+                stroke: stroke_model(2.0 / DPM),
                 direction: LineDirection::Horizontal,
             },
             DPM,

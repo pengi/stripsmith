@@ -9,7 +9,7 @@ use stripsmith_app::{
     AppError, ApplyOptions, PrintOptions, PrinterTape, Row, TapeSetRequest, TapeSource, finish,
     printer_tape, start, state_name, status, tape_products, tape_set,
 };
-use stripsmith_model::{Color, Command, MediaKind, Severity, TapeSpec, adapt_to_printer};
+use stripsmith_model::{Cassette, Color, Command, MaterialType, Media, Severity, adapt_to_printer};
 
 use crate::StripsmithServer;
 use crate::document_tools::ai_label;
@@ -28,14 +28,14 @@ pub struct TapeParams {
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
     /// Catalogue product code (see `list_tape_products`), e.g. `TZe-241`;
-    /// supplies width, media and colours not given here.
+    /// supplies width, material type and colours not given here.
     product: Option<String>,
     /// Width of the loaded tape in mm. Defaults to the width the printer
     /// reports.
     width_mm: Option<f64>,
-    /// Media: `laminated` (default), `non_laminated`, `fabric`,
+    /// Material type: `laminated` (default), `non_laminated`, `fabric`,
     /// `heat_shrink`, `heat_shrink_3to1`, `flexible_id`, `satin`.
-    media: Option<MediaKind>,
+    media: Option<MaterialType>,
     /// Background colour of the loaded tape; default white.
     tape_color: Option<Color>,
     /// Ink colour of the loaded tape; default black.
@@ -49,9 +49,9 @@ pub struct UseTapeParams {
     doc: String,
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
-    /// Scale bounds and font sizes with the printable height when the
-    /// tape width changes (as `convert_to_tape`); false sets the tape only
-    /// (as `set_tape`). Default true, as the editor's "Scale layout".
+    /// Scale positions, sizes and font sizes with the printable size when
+    /// the tape changes (as `convert_media`); false sets the media only (as
+    /// `set_media`). Default true, as the editor's "Scale layout".
     scale: Option<bool>,
 }
 
@@ -62,16 +62,16 @@ struct UsedTape {
     /// The template already had the loaded tape and the printer's
     /// resolution; nothing applied.
     changed: bool,
-    /// Loaded tape, now the target tape.
-    tape: TapeSpec,
+    /// Loaded tape cassette, now the media's size and material.
+    tape: Cassette,
     tape_source: TapeSource,
     /// Catalogue products that hold the loaded tape.
     products: Vec<String>,
-    /// Printer resolution, now the template's.
-    dpi: u32,
-    previous_tape: TapeSpec,
-    previous_dpi: u32,
-    /// The layout scaled with the printable height (`convert_to_tape`).
+    /// Printer resolution, now the media's.
+    resolution: u32,
+    /// Media of the template before the change.
+    previous_media: Media,
+    /// The layout scaled with the printable size (`convert_media`).
     scaled: bool,
     issues: Vec<stripsmith_app::Issue>,
     revision: u64,
@@ -230,7 +230,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Confirm loaded tape",
-        description = "Confirms which tape is loaded (width, media, colours, or a catalogue `product`). Needed only when the printer serves no status block (printer_status `detected_tape` null); a detected tape takes precedence. Print jobs are refused when the loaded tape does not satisfy the template. Refuses a width that differs from the detected one.",
+        description = "Confirms which tape is loaded (width, material type `media`, colours, or a catalogue `product`). Needed only when the printer serves no status block (printer_status `detected_tape` null); a detected tape takes precedence. Print jobs are refused when the loaded tape does not satisfy the template. Refuses a width that differs from the detected one.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -254,7 +254,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Use loaded tape",
-        description = "Probes the printer, then makes its loaded tape the document's target tape and its resolution the template's, as one undo step (`AI: Use loaded tape`). With `scale` (default true) a tape of another printable height scales the layout. Returns the tape, its source (`detected` from the status block or `confirmed` with set_loaded_tape), matching product codes, the dpi, the previous tape and dpi, whether the layout scaled and `changed` (false when the template already matched). Refuses when the printer reports a width but no colours: call set_loaded_tape first. Refuses an unreachable or stopped printer and an unsupported model (with `issue_url` to show the user). Contacts the printer.",
+        description = "Probes the printer, then makes its loaded tape the size and material of the document's media and its resolution the media's, as one undo step (`AI: Use loaded tape`). With `scale` (default true) a tape of another printable size scales the layout. Returns the tape cassette, its source (`detected` from the status block or `confirmed` with set_loaded_tape), matching product codes, the `resolution`, the previous media (`previous_media`), whether the layout scaled and `changed` (false when the template already matched). Refuses label media. Refuses when the printer reports a width but no colours: call set_loaded_tape first. Refuses an unreachable or stopped printer and an unsupported model (with `issue_url` to show the user). Contacts the printer.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -290,16 +290,17 @@ impl StripsmithServer {
             let mut ws = self.lock();
             let id = ws.resolve(&Self::doc_id(&p.doc))?;
             let t = ws.template(&id)?;
-            let (previous_tape, previous_dpi) = (t.tape.clone(), t.dpi);
-            let cmd = adapt_to_printer(t, &spec, &profile, p.scale.unwrap_or(true));
+            let previous_media = t.media.clone();
+            let cmd = adapt_to_printer(t, &spec, &profile, p.scale.unwrap_or(true))
+                .map_err(AppError::from)?;
             let scaled = matches!(&cmd, Some(Command::Batch { commands })
-                if commands.iter().any(|c| matches!(c, Command::ConvertToTape { .. })));
+                if commands.iter().any(|c| matches!(c, Command::ConvertMedia { .. })));
             let changed = cmd.is_some();
             let issues = match cmd {
                 Some(cmd) => {
                     let options = ApplyOptions {
                         label: Some(ai_label(Some("Use loaded tape"))),
-                        expected_revision: None,
+                        ..ApplyOptions::default()
                     };
                     ws.apply_with(&id, vec![cmd], options)?.issues
                 }
@@ -312,9 +313,8 @@ impl StripsmithServer {
                 tape: spec,
                 tape_source: source,
                 products,
-                dpi: profile.dpi(),
-                previous_tape,
-                previous_dpi,
+                resolution: profile.dpi(),
+                previous_media,
                 scaled,
                 issues,
                 revision,

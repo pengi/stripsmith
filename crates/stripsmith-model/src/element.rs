@@ -1,46 +1,36 @@
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
-/// Element placed on the label, a node of the element tree.
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::number_or::{NumberOr, number_or_schema};
+use crate::placement::{AutoChild, Element, Elements, FreeChild};
+
+/// Element of the tree without its placement: id, display name and content.
 ///
-/// Draw order is depth-first: siblings later in their list draw on top of
-/// earlier ones, and a frame draws its own stroke and fill before its
-/// children.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Element {
-    /// Stable id, unique in the whole template tree, prefixed by kind (e.g.
-    /// `text-1`).
+/// Draw order is depth-first: later siblings draw over earlier ones, and a
+/// frame draws its outline and fill before its children.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Node {
+    /// Stable id, unique in the whole tree, prefixed by kind (`text-1`).
     pub id: String,
-    /// Optional display name for the layer list.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional display name for the outline.
     pub name: Option<String>,
-    /// Box of the element. Top-level bounds are in label coordinates; a
-    /// child's bounds are relative to its parent's bounds origin (x, y).
-    pub bounds: Bounds,
-    /// Size rules per axis. Absent: fixed on both axes.
-    #[serde(default, skip_serializing_if = "Sizing::is_fixed")]
-    pub sizing: Sizing,
     pub kind: ElementKind,
-    /// Child elements in draw order. Only `frame` elements have children.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<Element>,
 }
 
-impl Element {
-    /// Returns an element with fixed sizing and no children.
-    pub fn new(id: impl Into<String>, bounds: Bounds, kind: ElementKind) -> Self {
+impl Node {
+    /// Returns a node without display name.
+    pub fn new(id: impl Into<String>, kind: ElementKind) -> Self {
         Self {
             id: id.into(),
             name: None,
-            bounds,
-            sizing: Sizing::default(),
             kind,
-            children: Vec::new(),
         }
     }
 
-    /// Returns whether the element is a frame.
+    /// Returns whether the node is a frame.
     pub fn is_frame(&self) -> bool {
         matches!(self.kind, ElementKind::Frame(_))
     }
@@ -48,165 +38,107 @@ impl Element {
     /// Returns the frame's auto layout, `None` for other kinds and frames
     /// without one.
     pub fn auto_layout(&self) -> Option<&AutoLayout> {
-        match &self.kind {
-            ElementKind::Frame(f) => f.layout.as_ref(),
-            _ => None,
-        }
+        self.kind.auto_layout()
     }
 
-    /// Calls `f` on the element and every descendant, depth-first in draw
+    /// Returns the children; empty for elements other than frames.
+    pub fn children(&self) -> Elements<'_> {
+        self.kind.children()
+    }
+
+    /// Returns the content rotation; `R0` for frames and lines.
+    pub fn rotation(&self) -> Rotation {
+        self.kind.rotation()
+    }
+
+    /// Calls `f` on the node and every descendant, depth-first in draw
     /// order.
-    pub fn for_each(&self, f: &mut impl FnMut(&Element)) {
+    pub fn for_each(&self, f: &mut impl FnMut(&Node)) {
         f(self);
-        for c in &self.children {
-            c.for_each(f);
+        for c in self.children() {
+            c.node().for_each(f);
         }
     }
 
-    /// Calls `f` on the element and every descendant, depth-first in draw
+    /// Calls `f` on the node and every descendant, depth-first in draw
     /// order, mutably.
-    pub fn for_each_mut(&mut self, f: &mut impl FnMut(&mut Element)) {
+    pub fn for_each_mut(&mut self, f: &mut impl FnMut(&mut Node)) {
         f(self);
-        for c in &mut self.children {
-            c.for_each_mut(f);
+        if let ElementKind::Frame(frame) = &mut self.kind {
+            frame.arrangement.for_each_node_mut(|n| n.for_each_mut(f));
         }
     }
 }
 
-/// Size rules of an element per axis: width (x) and height (y).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct Sizing {
-    /// Rule for the width (x, along the tape).
-    #[serde(skip_serializing_if = "SizeRule::is_fixed")]
-    pub width: SizeRule,
-    /// Rule for the height (y, across the tape).
-    #[serde(skip_serializing_if = "SizeRule::is_fixed")]
-    pub height: SizeRule,
-}
-
-impl Sizing {
-    /// Returns hug on both axes without limits.
-    pub fn hug() -> Self {
-        Self {
-            width: SizeRule::new(SizeMode::Hug),
-            height: SizeRule::new(SizeMode::Hug),
-        }
-    }
-
-    /// Returns whether both axes are fixed without limits, the default.
-    pub fn is_fixed(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Scales the limits by `s`.
-    pub fn scale(&mut self, s: f64) {
-        for rule in [&mut self.width, &mut self.height] {
-            for v in [&mut rule.min_mm, &mut rule.max_mm].into_iter().flatten() {
-                *v *= s;
-            }
-        }
-    }
-}
-
-/// Size rule of one axis, e.g. `{"mode": "hug", "max_mm": 40}`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct SizeRule {
-    pub mode: SizeMode,
-    /// Lower limit of the resolved size in mm (hug and fill).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_mm: Option<f64>,
-    /// Upper limit of the resolved size in mm (hug and fill).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_mm: Option<f64>,
-}
-
-impl SizeRule {
-    /// Returns a rule of `mode` without limits.
-    pub fn new(mode: SizeMode) -> Self {
-        Self {
-            mode,
-            min_mm: None,
-            max_mm: None,
-        }
-    }
-
-    /// Returns whether the rule is fixed without limits, the default.
-    pub fn is_fixed(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// How an element's size on one axis is found.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SizeMode {
-    /// The bounds' `w` (width) or `h` (height).
-    #[default]
-    Fixed,
-    /// The content's natural size: text with a size in points, QR with
-    /// `module_dots`, and frames with children (their extent plus padding).
-    /// Other elements, empty frames included, have no natural size and act
-    /// as fixed.
-    Hug,
-    /// The space left on the main axis of an auto-layout parent, shared
-    /// among the fill children, or the parent's inner size on its cross
-    /// axis. A parent that hugs counts the element with its content size,
-    /// then the element takes the parent's space. Outside an auto-layout
-    /// parent acts as fixed.
-    Fill,
-}
-
-/// Axis-aligned box on the label in mm. x runs along the tape from the end of
-/// the leading margin, y across the tape from the top of the printable area.
-///
-/// `rotation` turns the content clockwise inside the box; the box itself
-/// stays axis-aligned, so for `r90` and `r270` the content's own width runs
-/// along `h`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Bounds {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-    #[serde(default)]
-    pub rotation: Rotation,
-}
-
-impl Bounds {
-    /// Returns unrotated bounds.
-    pub fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
-        Self {
-            x,
-            y,
-            w,
-            h,
-            rotation: Rotation::R0,
-        }
-    }
-
-    /// Returns the right edge (x + w).
-    pub fn right(&self) -> f64 {
-        self.x + self.w
-    }
-
-    /// Returns the bottom edge (y + h).
-    pub fn bottom(&self) -> f64 {
-        self.y + self.h
-    }
-}
-
-/// Clockwise rotation of element content in degrees.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+/// Clockwise rotation of element content in degrees: 0, 90, 180 or 270.
+/// The box stays axis-aligned; at 90 and 270 the content's own width runs
+/// along the box's height.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Rotation {
     #[default]
     R0,
     R90,
     R180,
     R270,
+}
+
+impl Rotation {
+    /// Returns the angle in degrees.
+    pub fn degrees(self) -> u16 {
+        match self {
+            Rotation::R0 => 0,
+            Rotation::R90 => 90,
+            Rotation::R180 => 180,
+            Rotation::R270 => 270,
+        }
+    }
+
+    /// Returns the rotation of `degrees`, `None` for other angles.
+    pub fn from_degrees(degrees: u64) -> Option<Self> {
+        match degrees {
+            0 => Some(Rotation::R0),
+            90 => Some(Rotation::R90),
+            180 => Some(Rotation::R180),
+            270 => Some(Rotation::R270),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the content stays upright.
+    pub fn is_zero(&self) -> bool {
+        *self == Rotation::R0
+    }
+}
+
+impl Serialize for Rotation {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u16(self.degrees())
+    }
+}
+
+impl<'de> Deserialize<'de> for Rotation {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let degrees = u64::deserialize(d)?;
+        Rotation::from_degrees(degrees).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid rotation {degrees}, expected 0, 90, 180 or 270"
+            ))
+        })
+    }
+}
+
+impl JsonSchema for Rotation {
+    fn schema_name() -> Cow<'static, str> {
+        "Rotation".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Clockwise rotation of the content in degrees. The box stays axis-aligned; at 90 and 270 the content runs along the box's height.",
+            "type": "integer",
+            "enum": [0, 90, 180, 270]
+        })
+    }
 }
 
 /// Content of an element. Strings documented as templates accept
@@ -236,6 +168,35 @@ impl ElementKind {
         }
     }
 
+    /// Returns the content rotation; `R0` for frames and lines, which have
+    /// none.
+    pub fn rotation(&self) -> Rotation {
+        match self {
+            ElementKind::Text(t) => t.rotation,
+            ElementKind::Barcode(b) => b.rotation,
+            ElementKind::Qr(q) => q.rotation,
+            ElementKind::Image(i) => i.rotation,
+            ElementKind::Frame(_) | ElementKind::Line(_) => Rotation::R0,
+        }
+    }
+
+    /// Returns the children; empty for kinds other than frames.
+    pub fn children(&self) -> Elements<'_> {
+        match self {
+            ElementKind::Frame(f) => f.arrangement.children(),
+            _ => Elements::empty(),
+        }
+    }
+
+    /// Returns the frame's auto layout, `None` for other kinds and frames
+    /// without one.
+    pub fn auto_layout(&self) -> Option<&AutoLayout> {
+        match self {
+            ElementKind::Frame(f) => f.arrangement.layout(),
+            _ => None,
+        }
+    }
+
     /// Returns the placeholder-capable strings with their property names.
     pub fn template_strings(&self) -> Vec<(&'static str, &str)> {
         match self {
@@ -259,17 +220,27 @@ impl ElementKind {
         }
     }
 
-    /// Scales every length (stroke widths, radii, font sizes) by `s`.
+    /// Scales the lengths of the kind itself by `s`: font sizes, stroke
+    /// widths, corner radii, layout gap and padding. Children are not
+    /// visited.
     pub fn scale(&mut self, s: f64) {
         match self {
             ElementKind::Text(t) => {
                 t.size = match t.size {
-                    FontSize::Points { pt } => FontSize::Points { pt: pt * s },
-                    FontSize::FitFrame { max_pt } => FontSize::FitFrame { max_pt: max_pt * s },
+                    FontSize::Fixed(pt) => FontSize::Fixed(pt * s),
+                    FontSize::FitBox { max } => FontSize::FitBox { max: max * s },
                 };
             }
-            ElementKind::Frame(f) => f.scale(s),
-            ElementKind::Line(l) => l.stroke_mm *= s,
+            ElementKind::Frame(f) => {
+                if let Some(stroke) = &mut f.stroke {
+                    stroke.width *= s;
+                }
+                f.corner_radius *= s;
+                if let Arrangement::Auto { layout, .. } = &mut f.arrangement {
+                    layout.scale(s);
+                }
+            }
+            ElementKind::Line(l) => l.stroke.width *= s,
             ElementKind::Barcode(_) | ElementKind::Qr(_) | ElementKind::Image(_) => {}
         }
     }
@@ -282,10 +253,13 @@ pub struct TextProps {
     pub content: String,
     pub font: FontRef,
     pub size: FontSize,
-    pub align_h: AlignH,
-    pub align_v: AlignV,
+    /// Position of the text in the box.
+    pub align: TextAlign,
     /// Line height as a multiple of the font size.
     pub line_spacing: f64,
+    /// At 90 and 270 the text runs along the box's height.
+    #[serde(skip_serializing_if = "Rotation::is_zero")]
+    pub rotation: Rotation,
 }
 
 impl Default for TextProps {
@@ -293,13 +267,18 @@ impl Default for TextProps {
         Self {
             content: String::new(),
             font: FontRef::default(),
-            size: FontSize::FitFrame { max_pt: 72.0 },
-            align_h: AlignH::Left,
-            align_v: AlignV::Center,
+            size: FontSize::FitBox {
+                max: DEFAULT_MAX_FONT_SIZE,
+            },
+            align: TextAlign::default(),
             line_spacing: 1.0,
+            rotation: Rotation::R0,
         }
     }
 }
+
+/// Largest font size in points of text that fits its box, by default.
+pub const DEFAULT_MAX_FONT_SIZE: f64 = 72.0;
 
 /// Font face lookup: bundle fonts first, then system fonts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -322,14 +301,63 @@ impl Default for FontRef {
     }
 }
 
-/// Font size rule.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+/// Font size of text.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FontSize {
-    /// Fixed size in typographic points (1 pt = 1/72 inch).
-    Points { pt: f64 },
-    /// Largest size up to `max_pt` at which the text fits the bounds.
-    FitFrame { max_pt: f64 },
+    /// Fixed size in points (1/72 inch).
+    Fixed(f64),
+    /// Largest size up to `max` points at which the text fits the box.
+    FitBox { max: f64 },
+}
+
+/// Object form of a font size.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum FontSizeMode {
+    /// Largest size up to `max` points at which the text fits the box.
+    FitBox {
+        #[serde(default = "default_max_font_size")]
+        max: f64,
+    },
+}
+
+fn default_max_font_size() -> f64 {
+    DEFAULT_MAX_FONT_SIZE
+}
+
+type FontSizeRepr = NumberOr<f64, FontSizeMode>;
+
+impl Serialize for FontSize {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let repr: FontSizeRepr = match *self {
+            FontSize::Fixed(pt) => NumberOr::Number(pt),
+            FontSize::FitBox { max } => NumberOr::Object(FontSizeMode::FitBox { max }),
+        };
+        repr.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for FontSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match FontSizeRepr::deserialize(d)? {
+            NumberOr::Number(pt) => FontSize::Fixed(pt),
+            NumberOr::Object(FontSizeMode::FitBox { max }) => FontSize::FitBox { max },
+        })
+    }
+}
+
+number_or_schema!(
+    FontSize,
+    FontSizeRepr,
+    "Font size: a number is the size in points; `{\"mode\": \"fit_box\", \"max\"}` the largest size up to `max` points at which the text fits the box."
+);
+
+/// Position of text in its box.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TextAlign {
+    pub horizontal: AlignH,
+    pub vertical: AlignV,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -354,18 +382,21 @@ pub enum AlignV {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct BarcodeProps {
-    pub symbology: Symbology,
     pub data: String,
+    pub symbology: Symbology,
     /// Prints the human-readable text below the bars.
     pub show_text: bool,
+    #[serde(skip_serializing_if = "Rotation::is_zero")]
+    pub rotation: Rotation,
 }
 
 impl Default for BarcodeProps {
     fn default() -> Self {
         Self {
-            symbology: Symbology::Code128,
             data: String::new(),
+            symbology: Symbology::Code128,
             show_text: true,
+            rotation: Rotation::R0,
         }
     }
 }
@@ -429,18 +460,16 @@ impl Symbology {
 #[serde(default, deny_unknown_fields)]
 pub struct QrProps {
     pub data: String,
-    pub ecc: QrEcc,
-    /// Blank modules kept on each side inside the bounds, 0 to 4. ISO/IEC
-    /// 18004 asks for 4; with less, keep the surroundings of the bounds clear.
+    pub error_correction: QrEcc,
+    #[serde(skip_serializing_if = "ModuleSize::is_fit_box")]
+    pub module_size: ModuleSize,
+    /// Blank modules on each side inside the box, 0 to 4. ISO/IEC 18004
+    /// asks for 4; with less, keep the surroundings clear.
     #[serde(skip_serializing_if = "is_default_quiet_zone")]
     #[schemars(range(min = 0, max = 4))]
     pub quiet_zone: u8,
-    /// Printer dots per module, 1 to 8: the code keeps its size whatever
-    /// the bounds and is centred in it. Absent or `null`: the largest whole
-    /// number of dots at which the code fits the bounds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1, max = 8))]
-    pub module_dots: Option<u8>,
+    #[serde(skip_serializing_if = "Rotation::is_zero")]
+    pub rotation: Rotation,
 }
 
 /// Quiet zone of ISO/IEC 18004 in modules, the default of
@@ -450,8 +479,8 @@ pub const QR_STANDARD_QUIET_ZONE: u8 = 4;
 /// Largest [`QrProps::quiet_zone`].
 pub const QR_MAX_QUIET_ZONE: u8 = 4;
 
-/// Largest [`QrProps::module_dots`].
-pub const QR_MAX_MODULE_DOTS: u8 = 8;
+/// Largest fixed [`ModuleSize`] in printer dots.
+pub const QR_MAX_MODULE_SIZE: u8 = 8;
 
 fn is_default_quiet_zone(v: &u8) -> bool {
     *v == QR_STANDARD_QUIET_ZONE
@@ -461,10 +490,81 @@ impl Default for QrProps {
     fn default() -> Self {
         Self {
             data: String::new(),
-            ecc: QrEcc::Medium,
+            error_correction: QrEcc::Medium,
+            module_size: ModuleSize::FitBox,
             quiet_zone: QR_STANDARD_QUIET_ZONE,
-            module_dots: None,
+            rotation: Rotation::R0,
         }
+    }
+}
+
+/// Size of one QR module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ModuleSize {
+    /// Printer dots per module, 1 to [`QR_MAX_MODULE_SIZE`]: the code keeps
+    /// its size and is centred in the box.
+    Fixed(u8),
+    /// Largest whole number of dots per module at which the code fits the
+    /// box.
+    #[default]
+    FitBox,
+}
+
+impl ModuleSize {
+    /// Returns whether the code fits the box.
+    pub fn is_fit_box(&self) -> bool {
+        *self == ModuleSize::FitBox
+    }
+}
+
+/// Object form of a module size.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum ModuleSizeMode {
+    /// Largest whole number of dots per module at which the code fits the
+    /// box.
+    FitBox,
+}
+
+type ModuleSizeRepr = NumberOr<u8, ModuleSizeMode>;
+
+impl Serialize for ModuleSize {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let repr: ModuleSizeRepr = match *self {
+            ModuleSize::Fixed(dots) => NumberOr::Number(dots),
+            ModuleSize::FitBox => NumberOr::Object(ModuleSizeMode::FitBox),
+        };
+        repr.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModuleSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match ModuleSizeRepr::deserialize(d)? {
+            NumberOr::Number(dots) if (1..=QR_MAX_MODULE_SIZE).contains(&dots) => {
+                Ok(ModuleSize::Fixed(dots))
+            }
+            NumberOr::Number(dots) => Err(serde::de::Error::custom(format!(
+                "invalid module size {dots}, expected 1 to {QR_MAX_MODULE_SIZE} dots"
+            ))),
+            NumberOr::Object(ModuleSizeMode::FitBox) => Ok(ModuleSize::FitBox),
+        }
+    }
+}
+
+impl JsonSchema for ModuleSize {
+    fn schema_name() -> Cow<'static, str> {
+        "ModuleSize".into()
+    }
+
+    fn json_schema(g: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "QR module size: a number, 1 to 8, is printer dots per module, the code keeps its size and is centred in the box; `{\"mode\": \"fit_box\"}` the largest whole number of dots at which the code fits the box.",
+            "anyOf": [
+                {"type": "integer", "minimum": 1, "maximum": QR_MAX_MODULE_SIZE},
+                g.subschema_for::<ModuleSizeMode>()
+            ]
+        })
     }
 }
 
@@ -489,17 +589,19 @@ pub struct ImageProps {
     pub dither: Dither,
     /// Swaps black and white after conversion to 1 bit.
     pub invert: bool,
+    #[serde(skip_serializing_if = "Rotation::is_zero")]
+    pub rotation: Rotation,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageFit {
-    /// Scales to fit inside the bounds, keeping aspect ratio.
+    /// Scales to fit inside the box, keeping aspect ratio.
     #[default]
     Contain,
-    /// Scales to cover the bounds, keeping aspect ratio, cropping overflow.
+    /// Scales to cover the box, keeping aspect ratio, cropping overflow.
     Cover,
-    /// Scales to the bounds, ignoring aspect ratio.
+    /// Scales to the box, ignoring aspect ratio.
     Stretch,
 }
 
@@ -515,25 +617,43 @@ pub enum Dither {
     None,
 }
 
-/// Straight line across the bounds.
+/// Line or outline stroke.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Stroke {
+    /// Stroke width in mm.
+    pub width: f64,
+}
+
+impl Stroke {
+    /// Returns a stroke of `width` mm.
+    pub fn new(width: f64) -> Self {
+        Self { width }
+    }
+}
+
+/// Stroke width in mm of new lines and of frames drawn as rectangles.
+pub const DEFAULT_STROKE_WIDTH: f64 = 0.3;
+
+/// Straight line through the box.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct LineProps {
-    pub stroke_mm: f64,
     pub direction: LineDirection,
+    pub stroke: Stroke,
 }
 
 impl Default for LineProps {
     fn default() -> Self {
         Self {
-            stroke_mm: 0.3,
             direction: LineDirection::Horizontal,
+            stroke: Stroke::new(DEFAULT_STROKE_WIDTH),
         }
     }
 }
 
-/// Path of a line inside its bounds. A direction instead of endpoints keeps
-/// the line tied to the bounds when the bounds move or scale.
+/// Path of a line through its box. A direction instead of endpoints keeps
+/// the line tied to the box when the box moves or scales.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LineDirection {
@@ -548,101 +668,390 @@ pub enum LineDirection {
     DiagonalUp,
 }
 
-/// Box filling the bounds, drawn with optional outline and fill below its
-/// children. Without children it draws a rectangle; without outline and
-/// fill it only holds its children. Its rotation is always `r0`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default, deny_unknown_fields)]
+/// Box with optional outline and fill, drawn below its children. Without
+/// outline and fill it only holds its children.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrameProps {
-    /// Arranges the children in a row or column. Absent: children keep their
-    /// bounds.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub layout: Option<AutoLayout>,
-    /// Outline width in mm, drawn inside the bounds; 0 for no outline.
-    pub stroke_mm: f64,
+    /// Outline drawn inside the box; `None` for no outline.
+    pub stroke: Option<Stroke>,
     pub fill: bool,
-    pub corner_radius_mm: f64,
+    /// Radius of the outline and fill corners in mm.
+    pub corner_radius: f64,
+    pub arrangement: Arrangement,
 }
-
-/// Outline width in mm of a new frame drawn as a rectangle.
-pub const RECTANGLE_STROKE_MM: f64 = 0.3;
 
 impl FrameProps {
     /// Returns the props of a frame drawn as a rectangle: an outline of
-    /// [`RECTANGLE_STROKE_MM`], no fill, square corners.
+    /// [`DEFAULT_STROKE_WIDTH`], no fill, square corners, no children.
     pub fn rectangle() -> Self {
         Self {
-            stroke_mm: RECTANGLE_STROKE_MM,
+            stroke: Some(Stroke::new(DEFAULT_STROKE_WIDTH)),
             ..Self::default()
         }
     }
 
-    /// Scales stroke, corner radius, and the layout's gap and padding by `s`.
-    pub fn scale(&mut self, s: f64) {
-        self.stroke_mm *= s;
-        self.corner_radius_mm *= s;
-        if let Some(l) = &mut self.layout {
-            l.gap_mm *= s;
-            let p = &mut l.padding;
-            for v in [
-                &mut p.left_mm,
-                &mut p.right_mm,
-                &mut p.top_mm,
-                &mut p.bottom_mm,
-            ] {
-                *v *= s;
-            }
+    /// Returns an invisible frame holding `arrangement`.
+    pub fn container(arrangement: Arrangement) -> Self {
+        Self {
+            arrangement,
+            ..Self::default()
         }
     }
 }
 
-/// Arrangement of a frame's children in one line, horizontal (a row) or
-/// vertical (a column).
-///
-/// Inside an auto-layout frame, the stored bounds x/y of each child, and w/h
-/// on its hug or fill axes, are hints: the layout replaces them at render
-/// time.
+/// Placement of a frame's children.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arrangement {
+    /// Children at their stored positions.
+    Free { children: Vec<FreeChild> },
+    /// Children placed in one line by `layout`.
+    Auto {
+        layout: AutoLayout,
+        children: Vec<AutoChild>,
+    },
+}
+
+impl Default for Arrangement {
+    fn default() -> Self {
+        Arrangement::Free {
+            children: Vec::new(),
+        }
+    }
+}
+
+impl Arrangement {
+    /// Returns the auto layout, `None` for free children.
+    pub fn layout(&self) -> Option<&AutoLayout> {
+        match self {
+            Arrangement::Free { .. } => None,
+            Arrangement::Auto { layout, .. } => Some(layout),
+        }
+    }
+
+    pub fn children(&self) -> Elements<'_> {
+        match self {
+            Arrangement::Free { children } => Elements::Free(children),
+            Arrangement::Auto { children, .. } => Elements::Auto(children),
+        }
+    }
+
+    pub(crate) fn children_mut(&mut self) -> crate::placement::ElementsMut<'_> {
+        match self {
+            Arrangement::Free { children } => crate::placement::ElementsMut::Free(children),
+            Arrangement::Auto { children, .. } => crate::placement::ElementsMut::Auto(children),
+        }
+    }
+
+    /// Calls `f` on each child node, without descending further.
+    pub fn for_each_node_mut(&mut self, mut f: impl FnMut(&mut Node)) {
+        match self {
+            Arrangement::Free { children } => children.iter_mut().for_each(|c| f(&mut c.node)),
+            Arrangement::Auto { children, .. } => children.iter_mut().for_each(|c| f(&mut c.node)),
+        }
+    }
+}
+
+/// Frame object as in the file.
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields, rename = "FrameProps")]
+#[allow(dead_code)]
+struct FrameSchema {
+    /// Outline drawn inside the box. Absent: no outline.
+    #[serde(default)]
+    stroke: Option<Stroke>,
+    /// Fills the box.
+    #[serde(default)]
+    fill: bool,
+    /// Radius of the outline and fill corners in mm.
+    #[serde(default)]
+    corner_radius: f64,
+    /// Auto layout of the children. Absent: the children carry a
+    /// `position`.
+    #[serde(default)]
+    layout: Option<AutoLayout>,
+    /// Child elements in draw order: with `position` without `layout`,
+    /// without `position` with `layout`.
+    #[serde(default)]
+    children: Vec<Element>,
+}
+
+/// Frame object as read: the children wait for `layout`, which decides
+/// their placement type.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrameRaw {
+    #[serde(default)]
+    stroke: Option<Stroke>,
+    #[serde(default)]
+    fill: bool,
+    #[serde(default)]
+    corner_radius: f64,
+    #[serde(default)]
+    layout: Option<AutoLayout>,
+    #[serde(default)]
+    children: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// Parses the children of a frame with or without `layout`. A position
+/// where the layout places the child, or none where nothing does, names
+/// the child in the error.
+fn parse_children<T: serde::de::DeserializeOwned>(
+    children: Vec<serde_json::Map<String, serde_json::Value>>,
+    auto: bool,
+) -> Result<Vec<T>, String> {
+    children
+        .into_iter()
+        .map(|c| {
+            let id = c.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+            match (auto, c.contains_key("position")) {
+                (true, true) => Err(format!("invalid position of `{id}` in auto-layout frame")),
+                (false, false) => Err(format!(
+                    "missing position of `{id}` in frame without layout"
+                )),
+                _ => {
+                    serde_json::from_value(serde_json::Value::Object(c)).map_err(|e| e.to_string())
+                }
+            }
+        })
+        .collect()
+}
+
+impl TryFrom<FrameRaw> for FrameProps {
+    type Error = String;
+
+    fn try_from(r: FrameRaw) -> Result<Self, String> {
+        let arrangement = match r.layout {
+            None => Arrangement::Free {
+                children: parse_children(r.children, false)?,
+            },
+            Some(layout) => Arrangement::Auto {
+                layout,
+                children: parse_children(r.children, true)?,
+            },
+        };
+        Ok(Self {
+            stroke: r.stroke,
+            fill: r.fill,
+            corner_radius: r.corner_radius,
+            arrangement,
+        })
+    }
+}
+
+impl Serialize for FrameProps {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut st = s.serialize_struct("FrameProps", 5)?;
+        match &self.stroke {
+            Some(stroke) => st.serialize_field("stroke", stroke)?,
+            None => st.skip_field("stroke")?,
+        }
+        st.serialize_field("fill", &self.fill)?;
+        st.serialize_field("corner_radius", &self.corner_radius)?;
+        match &self.arrangement {
+            Arrangement::Free { children } => {
+                st.skip_field("layout")?;
+                if children.is_empty() {
+                    st.skip_field("children")?;
+                } else {
+                    st.serialize_field("children", children)?;
+                }
+            }
+            Arrangement::Auto { layout, children } => {
+                st.serialize_field("layout", layout)?;
+                if children.is_empty() {
+                    st.skip_field("children")?;
+                } else {
+                    st.serialize_field("children", children)?;
+                }
+            }
+        }
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for FrameProps {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        FrameRaw::deserialize(d)?
+            .try_into()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for FrameProps {
+    fn schema_name() -> Cow<'static, str> {
+        FrameSchema::schema_name()
+    }
+
+    fn json_schema(g: &mut SchemaGenerator) -> Schema {
+        FrameSchema::json_schema(g)
+    }
+}
+
+/// Arrangement of a frame's children in one line: a row (`horizontal`) or
+/// a column (`vertical`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "direction", rename_all = "snake_case")]
+pub enum AutoLayout {
+    /// A row, left to right along the tape.
+    Horizontal(LineLayout<RowAlign>),
+    /// A column, top to bottom across the tape.
+    Vertical(LineLayout<ColumnAlign>),
+}
+
+impl Default for AutoLayout {
+    fn default() -> Self {
+        AutoLayout::Horizontal(LineLayout::default())
+    }
+}
+
+/// Spacing and alignment of an [`AutoLayout`]; `A` is the alignment the
+/// direction offers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-pub struct AutoLayout {
-    /// Main axis.
-    pub direction: LayoutDirection,
-    /// Space between consecutive children on the main axis in mm.
-    pub gap_mm: f64,
-    /// Space between the frame's bounds and its children.
+#[schemars(bound = "A: JsonSchema + Default + Serialize")]
+pub struct LineLayout<A> {
+    /// Space between consecutive children along the direction in mm.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gap: f64,
+    /// Space between the frame's box and its children.
+    #[serde(skip_serializing_if = "Padding::is_zero")]
     pub padding: Padding,
-    /// Distribution of the children on the main axis.
+    /// Distribution along the direction, when the frame has space left.
     pub justify: Justify,
-    /// Position of each child on the cross axis.
-    pub align: CrossAlign,
+    /// Position of each child across the direction.
+    pub align: A,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// Main axis of an [`AutoLayout`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutDirection {
     /// Left to right (x, along the tape): a row.
-    #[default]
     Horizontal,
     /// Top to bottom (y, across the tape): a column.
     Vertical,
+}
+
+impl AutoLayout {
+    /// Returns a row with `gap` between the children.
+    pub fn row(gap: f64, justify: Justify, align: RowAlign) -> Self {
+        AutoLayout::Horizontal(LineLayout {
+            gap,
+            padding: Padding::default(),
+            justify,
+            align,
+        })
+    }
+
+    /// Returns a column with `gap` between the children.
+    pub fn column(gap: f64, justify: Justify, align: ColumnAlign) -> Self {
+        AutoLayout::Vertical(LineLayout {
+            gap,
+            padding: Padding::default(),
+            justify,
+            align,
+        })
+    }
+
+    pub fn direction(&self) -> LayoutDirection {
+        match self {
+            AutoLayout::Horizontal(_) => LayoutDirection::Horizontal,
+            AutoLayout::Vertical(_) => LayoutDirection::Vertical,
+        }
+    }
+
+    pub fn gap(&self) -> f64 {
+        match self {
+            AutoLayout::Horizontal(l) => l.gap,
+            AutoLayout::Vertical(l) => l.gap,
+        }
+    }
+
+    pub fn padding(&self) -> Padding {
+        match self {
+            AutoLayout::Horizontal(l) => l.padding,
+            AutoLayout::Vertical(l) => l.padding,
+        }
+    }
+
+    pub fn justify(&self) -> Justify {
+        match self {
+            AutoLayout::Horizontal(l) => l.justify,
+            AutoLayout::Vertical(l) => l.justify,
+        }
+    }
+
+    /// Returns the alignment across the direction in the common form.
+    pub fn align(&self) -> CrossAlign {
+        match self {
+            AutoLayout::Horizontal(l) => match l.align {
+                RowAlign::Start => CrossAlign::Start,
+                RowAlign::Center => CrossAlign::Center,
+                RowAlign::End => CrossAlign::End,
+                RowAlign::Baseline => CrossAlign::Baseline,
+            },
+            AutoLayout::Vertical(l) => match l.align {
+                ColumnAlign::Start => CrossAlign::Start,
+                ColumnAlign::Center => CrossAlign::Center,
+                ColumnAlign::End => CrossAlign::End,
+            },
+        }
+    }
+
+    /// Scales gap and padding by `s`.
+    pub fn scale(&mut self, s: f64) {
+        let (gap, padding) = match self {
+            AutoLayout::Horizontal(l) => (&mut l.gap, &mut l.padding),
+            AutoLayout::Vertical(l) => (&mut l.gap, &mut l.padding),
+        };
+        *gap *= s;
+        for v in [
+            &mut padding.left,
+            &mut padding.right,
+            &mut padding.top,
+            &mut padding.bottom,
+        ] {
+            *v *= s;
+        }
+    }
 }
 
 /// Inner space of an auto-layout frame in mm.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Padding {
-    /// Left of the children.
-    pub left_mm: f64,
-    /// Right of the children.
-    pub right_mm: f64,
-    /// Above the children.
-    pub top_mm: f64,
-    /// Below the children.
-    pub bottom_mm: f64,
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub bottom: f64,
 }
 
-/// Distribution of children on the main axis of an [`AutoLayout`].
+impl Padding {
+    /// Returns the same padding on all sides.
+    pub fn uniform(v: f64) -> Self {
+        Self {
+            left: v,
+            right: v,
+            top: v,
+            bottom: v,
+        }
+    }
+
+    /// Returns whether all sides are 0.
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Returns the sides in the order left, right, top, bottom.
+    pub fn values(&self) -> [f64; 4] {
+        [self.left, self.right, self.top, self.bottom]
+    }
+}
+
+/// Distribution of children along the direction of an [`AutoLayout`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Justify {
@@ -651,19 +1060,38 @@ pub enum Justify {
     Center,
     End,
     /// First child at the start, last at the end, equal space between;
-    /// `gap_mm` is the least space.
+    /// `gap` is the least space.
     SpaceBetween,
 }
 
-/// Position of children on the cross axis of an [`AutoLayout`].
+/// Position of children across a row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum CrossAlign {
+pub enum RowAlign {
     #[default]
     Start,
     Center,
     End,
-    /// First text baselines on one line. Meaningful for `horizontal` only;
-    /// `vertical` treats it as `start`.
+    /// First text baselines on one line.
+    Baseline,
+}
+
+/// Position of children across a column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// Alignment across the direction of any [`AutoLayout`], for readers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrossAlign {
+    Start,
+    Center,
+    End,
+    /// Rows only.
     Baseline,
 }

@@ -9,7 +9,7 @@ use eframe::egui::{
     self, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, ThemePreference, ViewportCommand,
 };
 use stripsmith_app::{Workspace, WorkspaceOptions};
-use stripsmith_model::{DeviceProfile, TapeSpec, adapt_to_printer};
+use stripsmith_model::{Cassette, DEFAULT_RESOLUTION, DeviceProfile, adapt_to_printer};
 
 use crate::actions::{self, EditAction};
 use crate::files::{self, Action, FileState, UNTITLED};
@@ -21,7 +21,7 @@ use crate::print_dialog::PrintDialog;
 use crate::printer_dialogs::ConfirmTapeDialog;
 use crate::printer_panel::{PanelAction, PrinterPanel};
 use crate::settings::SettingsState;
-use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View};
+use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View, template_cassette};
 use crate::toasts::{Level, Link};
 use crate::{
     canvas, data_panel, field_drag, fields, inspector, print_dialog, printer_dialogs, products,
@@ -83,11 +83,18 @@ impl StripsmithApp {
         // The panel's configuration is empty with printer integration off,
         // so tests never read the user's default printer.
         let printer_dpi = printers.config.default_printer_dpi();
-        let doc = workspace.new_document(
-            DEFAULT_TAPE_WIDTH_MM,
-            printer_dpi.unwrap_or(stripsmith_model::DEFAULT_DPI),
-            UNTITLED,
-        );
+        // A printer resolution without a pin table entry for the default
+        // tape falls back to the default resolution.
+        let doc = workspace
+            .new_document(
+                DEFAULT_TAPE_WIDTH_MM,
+                printer_dpi.unwrap_or(DEFAULT_RESOLUTION),
+                UNTITLED,
+            )
+            .or_else(|_| {
+                workspace.new_document(DEFAULT_TAPE_WIDTH_MM, DEFAULT_RESOLUTION, UNTITLED)
+            })
+            .expect("default tape exists at the default resolution");
         let mut editor = Editor::new(Arc::new(Mutex::new(workspace)), doc);
         for e in errors {
             editor.report(e);
@@ -149,24 +156,29 @@ impl StripsmithApp {
     /// template that matches already gets an info toast; a change shows in
     /// the inspector and the status pill, without a message. Without a
     /// profile only the tape changes.
-    fn use_printer_tape(&mut self, tape: &TapeSpec, profile: Option<&DeviceProfile>) {
+    fn use_printer_tape(&mut self, tape: &Cassette, profile: Option<&DeviceProfile>) {
         let name = self.printers.selected.clone().unwrap_or_default();
         let scale = self.editor.inspector.scale_on_width_change;
         let t = self.editor.template();
         let Some(profile) = profile else {
-            let cmd = products::spec_command(t, tape.clone(), scale);
-            self.editor.apply(vec![cmd]);
+            match products::spec_command(t, tape.clone(), scale) {
+                Ok(cmd) => {
+                    self.editor.apply(vec![cmd]);
+                }
+                Err(e) => self.editor.report(e),
+            }
             return;
         };
         match adapt_to_printer(t, tape, profile, scale) {
-            None => self
+            Ok(None) => self
                 .editor
                 .toasts
                 .push(Level::Info, format!("Already matches the tape in {name}")),
-            // A failure shows as an error toast.
-            Some(cmd) => {
+            // A failure to apply shows as an error toast.
+            Ok(Some(cmd)) => {
                 self.editor.apply(vec![cmd]);
             }
+            Err(e) => self.editor.report(e),
         }
     }
 
@@ -195,8 +207,8 @@ impl StripsmithApp {
             Answer::Apply { tape, profile } => self.use_printer_tape(&tape, Some(&profile)),
             // The dialog says what is missing; no toast repeats it.
             Answer::Confirm(width) => {
-                let t = self.editor.template();
-                let mut dialog = ConfirmTapeDialog::new(name, width, &t.tape);
+                let target = template_cassette(self.editor.template()).unwrap_or_default();
+                let mut dialog = ConfirmTapeDialog::new(name, width, &target);
                 dialog.adapt_template = true;
                 self.printers.confirm = Some(dialog);
             }

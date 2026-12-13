@@ -72,7 +72,7 @@ pub fn inline(ui: &mut Ui, issues: &[&Issue]) {
 fn element_text(template: &Template, id: &str) -> String {
     template
         .element(id)
-        .and_then(|e| e.name.clone())
+        .and_then(|e| e.name().map(str::to_owned))
         .unwrap_or_else(|| id.to_owned())
 }
 

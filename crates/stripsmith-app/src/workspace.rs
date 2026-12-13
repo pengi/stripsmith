@@ -16,14 +16,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_bundle::{Bundle, load_template_json};
 use stripsmith_model::{
-    Command, DeviceProfile, Document, ElementKind, FontRef, TapeSpec, Template, validate,
+    Cassette, Command, DeviceProfile, Document, ElementKind, FontRef, Media, Template, validate,
 };
 use stripsmith_render::{
-    ElementFacts, FontFamilyInfo, FontSample, MeasuredLabel, MemoryResources, PreviewOptions,
-    RenderedLabel, Renderer, RendererOptions, Resources, encode_png,
+    ElementBounds, ElementFacts, FontFamilyInfo, FontSample, MeasuredLabel, MemoryResources,
+    PreviewOptions, RenderedLabel, Renderer, RendererOptions, Resources, encode_png,
 };
 
 use crate::check::{ValidateOutcome, check_template_rows};
+use crate::complete::{complete_commands, layout_row};
 use crate::data::Row;
 use crate::error::{AppError, Failure, Result};
 use crate::issue::Issue;
@@ -131,9 +132,8 @@ pub struct DocumentInfo {
     /// Label of the step redo restores next, if it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redo_label: Option<String>,
-    pub tape_width_mm: f64,
-    /// Resolution the template is designed for, dots per inch.
-    pub dpi: u32,
+    /// Media the template is designed for.
+    pub media: Media,
     /// The editor document, shown in the host editor window (the GUI); the
     /// user sees changes live, and the document cannot be closed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -152,22 +152,27 @@ pub struct ApplyOptions {
     /// Refuses the change unless the document is at this revision, so a
     /// client does not overwrite edits it has not seen.
     pub expected_revision: Option<u64>,
+    /// Data row whose layout fills in the layout-derived values the
+    /// commands leave out (see [`crate::complete`]); absent fields take
+    /// [`layout_row`] values.
+    pub row: Option<Row>,
 }
 
 /// Printable area of a document's tape at the template's resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct LayoutFacts {
-    /// Height of the printable area across the tape, in mm: the pins at
-    /// `dpi`, rounded down to 0.01 mm, so bounds ending here lie inside.
-    pub printable_height_mm: f64,
+    /// Height of the printable area across the tape in mm: the pins at
+    /// `resolution`, rounded down to 0.01 mm, so boxes ending here lie
+    /// inside.
+    pub printable_height: f64,
     /// Printhead pins across the printable height.
     pub printable_dots: u32,
     /// Dots per inch across the tape: the template's resolution.
-    pub dpi: u32,
-    /// Room for elements along a fixed-length label: length minus margins.
-    /// `None` for automatic length.
+    pub resolution: u32,
+    /// Room for elements along a fixed-length label in mm: length minus
+    /// margins. Absent for an automatic length.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_length_mm: Option<f64>,
+    pub content_length: Option<f64>,
 }
 
 /// Result of [`Workspace::apply`].
@@ -222,6 +227,8 @@ pub struct PreviewOutcome {
     pub issues: Vec<Issue>,
     /// Resolved sizes of text, barcode and QR elements.
     pub facts: Vec<ElementFacts>,
+    /// Resolved boxes of all elements in label coordinates.
+    pub bounds: Vec<ElementBounds>,
     pub layout: LayoutFacts,
 }
 
@@ -312,23 +319,26 @@ fn profile_of(template: &Template) -> Result<DeviceProfile> {
 }
 
 /// Returns the printable area of the template's tape at its resolution.
+/// Fails for media other than horizontal `brother_ptouch` tape.
 fn layout_of(template: &Template) -> Result<LayoutFacts> {
+    let tape = template.media.brother_tape()?;
+    let cassette = tape.cassette();
     let profile = profile_of(template)?;
     let unsupported = || {
         AppError::workspace(format!(
-            "Unsupported tape width {} mm at {} dpi",
-            template.tape.width_mm, template.dpi
+            "Unsupported tape size {} mm at {} dpi",
+            cassette.size, tape.common.resolution
         ))
     };
-    let width = profile.tape_for(&template.tape).ok_or_else(unsupported)?;
+    let width = profile.tape_for(&cassette).ok_or_else(unsupported)?;
     let height = profile
-        .reported_height_for(&template.tape)
+        .reported_height_for(&cassette)
         .ok_or_else(unsupported)?;
     Ok(LayoutFacts {
-        printable_height_mm: height,
+        printable_height: height,
         printable_dots: width.pin_count,
-        dpi: profile.dpi_y,
-        content_length_mm: template.fixed_content_length_mm(),
+        resolution: profile.dpi_y,
+        content_length: tape.fixed_content_length(),
     })
 }
 
@@ -377,6 +387,7 @@ fn preview_outcome(
             .map(|i| Issue::from_render(i, None))
             .collect(),
         facts: label.facts,
+        bounds: label.bounds,
         layout,
     })
 }
@@ -462,10 +473,11 @@ impl Workspace {
         profile_of(self.template(id)?)
     }
 
-    /// Creates an empty, unsaved document for laminated tape at `dpi`
-    /// (front ends pass [`crate::config::default_dpi`]).
-    pub fn new_document(&mut self, tape_width_mm: f64, dpi: u32, name: &str) -> DocId {
-        self.insert(OpenDocument::new(new_template(name, tape_width_mm, dpi)))
+    /// Creates an empty, unsaved document for laminated Brother tape of
+    /// `size` mm at `resolution` (front ends pass
+    /// [`crate::config::default_dpi`]).
+    pub fn new_document(&mut self, size: f64, resolution: u32, name: &str) -> Result<DocId> {
+        Ok(self.insert(OpenDocument::new(new_template(name, size, resolution)?)))
     }
 
     /// Opens a `.strip` ZIP, a bundle directory or a bare `.json` template.
@@ -637,8 +649,7 @@ impl Workspace {
                     can_redo: d.document.can_redo(),
                     undo_label: d.document.undo_label().map(str::to_owned),
                     redo_label: d.document.redo_label().map(str::to_owned),
-                    tape_width_mm: d.document.template.tape.width_mm,
-                    dpi: d.document.template.dpi,
+                    media: d.document.template.media.clone(),
                     pinned: is_editor,
                     selection: is_editor.then(|| self.editor_selection.clone()),
                 }
@@ -654,7 +665,9 @@ impl Workspace {
 
     /// Applies commands as one undo step carrying `options.label`. With
     /// `options.expected_revision` set, refuses a document at another
-    /// revision. On error nothing changes.
+    /// revision. Layout-derived values the commands leave out are filled
+    /// in from the layout of `options.row` first (see
+    /// [`Workspace::complete_commands`]). On error nothing changes.
     pub fn apply_with(
         &mut self,
         id: &DocId,
@@ -662,18 +675,19 @@ impl Workspace {
         options: ApplyOptions,
     ) -> Result<ApplyOutcome> {
         let idx = self.index(id)?;
-        let doc = &mut self.docs[idx].1;
-        let actual = doc.document.revision();
+        let actual = self.docs[idx].1.document.revision();
         if let Some(expected) = options.expected_revision
             && expected != actual
         {
             return Err(AppError::Conflict { expected, actual });
         }
+        let commands = self.complete_at(idx, commands, options.row.as_ref())?;
+        let doc = &mut self.docs[idx].1;
         let before: BTreeSet<String> = doc
             .document
             .template
             .walk()
-            .map(|n| n.element.id.clone())
+            .map(|n| n.element.id().to_owned())
             .collect();
         let cmd = match commands.len() {
             0 => None,
@@ -689,14 +703,53 @@ impl Workspace {
         let new_element_ids = template
             .walk()
             .filter(|n| {
-                !before.contains(&n.element.id) && n.parent.is_none_or(|p| before.contains(p))
+                !before.contains(n.element.id()) && n.parent.is_none_or(|p| before.contains(p))
             })
-            .map(|n| n.element.id.clone())
+            .map(|n| n.element.id().to_owned())
             .collect();
         Ok(ApplyOutcome {
             new_element_ids,
             issues: self.static_issues(idx),
         })
+    }
+
+    /// Returns `commands` with the layout-derived values they leave out
+    /// filled in from the document's layout for `row` (absent fields:
+    /// [`layout_row`] values), without applying them: placements of
+    /// children that leave an auto-layout frame, positions and fill sizes
+    /// of `move_to_parent`, and boxes of `auto_layout`. See
+    /// [`crate::complete`]. [`Workspace::apply_with`] calls this itself.
+    pub fn complete_commands(
+        &mut self,
+        id: &DocId,
+        commands: Vec<Command>,
+        row: Option<&Row>,
+    ) -> Result<Vec<Command>> {
+        let idx = self.index(id)?;
+        self.complete_at(idx, commands, row)
+    }
+
+    fn complete_at(
+        &mut self,
+        idx: usize,
+        commands: Vec<Command>,
+        row: Option<&Row>,
+    ) -> Result<Vec<Command>> {
+        let doc = &self.docs[idx].1;
+        let template = &doc.document.template;
+        let row = layout_row(template, row);
+        let resources = Layered {
+            doc: &doc.resources,
+            extra: &self.extra_fonts,
+        };
+        let renderer = &mut self.renderer;
+        let mut measure = |t: &Template| -> Result<MeasuredLabel> {
+            let profile = profile_of(t)?;
+            let mut out =
+                renderer.measure_labels(t, std::slice::from_ref(&row), &profile, &resources);
+            Ok(out.remove(0)?)
+        };
+        complete_commands(template, commands, &mut measure)
     }
 
     /// Returns model validation issues and missing assets.
@@ -778,7 +831,7 @@ impl Workspace {
         let idx = self.index(id)?;
         let mut refs: Vec<FontRef> = Vec::new();
         for n in self.docs[idx].1.document.template.walk() {
-            if let ElementKind::Text(t) = &n.element.kind
+            if let ElementKind::Text(t) = n.element.kind()
                 && !refs.contains(&t.font)
             {
                 refs.push(t.font.clone());
@@ -955,7 +1008,7 @@ impl Workspace {
         &mut self,
         id: &DocId,
         rows: &[Row],
-        loaded_tape: Option<&TapeSpec>,
+        loaded_tape: Option<&Cassette>,
     ) -> Result<ValidateOutcome> {
         let idx = self.index(id)?;
         let doc = &self.docs[idx].1;

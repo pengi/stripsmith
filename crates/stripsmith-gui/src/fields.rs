@@ -4,7 +4,7 @@
 use eframe::egui::{self, Id, Modal, RichText, Ui};
 use egui_phosphor::regular as icon;
 use serde_json::{Map, Value};
-use stripsmith_model::{Command, Field, Template, element_placeholders};
+use stripsmith_model::{Command, Field, Template, WhenMissing, element_placeholders};
 
 use crate::files;
 use crate::inspector::{Form, grid, row_label};
@@ -24,8 +24,8 @@ pub struct RenamePrompt {
 /// Elements with invalid placeholder syntax count as not using it.
 pub fn elements_using(t: &Template, name: &str) -> Vec<String> {
     t.walk()
-        .filter(|n| element_placeholders(n.element).is_ok_and(|names| names.contains(name)))
-        .map(|n| n.element.id.clone())
+        .filter(|n| element_placeholders(n.element.node()).is_ok_and(|names| names.contains(name)))
+        .map(|n| n.element.id().to_owned())
         .collect()
 }
 
@@ -58,6 +58,10 @@ fn field_update(name: &str, key: &str, value: Value) -> Command {
     }
 }
 
+fn when_missing_value(when_missing: &WhenMissing) -> Value {
+    serde_json::to_value(when_missing).expect("when_missing serializes")
+}
+
 /// Returns the commands renaming field `old` to `new`; with `placeholders`
 /// also the element updates that rewrite `{{ old }}` to `{{ new }}`.
 /// Applied together they form one undo step.
@@ -68,7 +72,7 @@ pub fn rename_commands(t: &Template, old: &str, new: &str, placeholders: bool) -
     }
     for e in t.walk().map(|n| n.element) {
         let mut properties = Map::new();
-        for (key, source) in e.kind.template_strings() {
+        for (key, source) in e.kind().template_strings() {
             let renamed = rename_placeholder(source, old, new);
             if renamed != source {
                 properties.insert(key.to_owned(), Value::String(renamed));
@@ -76,7 +80,7 @@ pub fn rename_commands(t: &Template, old: &str, new: &str, placeholders: bool) -
         }
         if !properties.is_empty() {
             commands.push(Command::UpdateElement {
-                id: e.id.clone(),
+                id: e.id().to_owned(),
                 properties,
             });
         }
@@ -189,7 +193,7 @@ pub(crate) fn section(ui: &mut Ui, form: &mut Form<'_>, t: &Template) {
             {
                 form.immediate.push(Command::AddField {
                     field: Field {
-                        required: false,
+                        when_missing: WhenMissing::Empty,
                         ..Field::new(unused_name(t))
                     },
                     index: None,
@@ -267,29 +271,46 @@ fn field_card(ui: &mut Ui, form: &mut Form<'_>, t: &Template, i: usize, f: &Fiel
         form.text(
             ui,
             ("field-default", i),
-            f.default.as_deref().unwrap_or(""),
+            f.default_value().unwrap_or(""),
             false,
             |s| {
-                let v = if s.is_empty() {
-                    Value::Null
+                let when_missing = if s.is_empty() {
+                    WhenMissing::Empty
                 } else {
-                    Value::String(s)
+                    WhenMissing::Default(s)
                 };
-                field_update(name, "default", v)
+                field_update(name, "when_missing", when_missing_value(&when_missing))
             },
         )
         .labelled_by(label)
         .on_hover_text("Empty means no default");
         ui.end_row();
         row_label(ui, "");
-        let mut required = f.required;
+        // A default fills every missing value, so a field with one cannot
+        // also be required.
+        let mut required = f.when_missing == WhenMissing::Required;
+        let has_default = f.default_value().is_some();
+        let hover = if has_default {
+            "The default fills missing values"
+        } else {
+            "Printing fails without a value or default"
+        };
         if ui
-            .checkbox(&mut required, "Required")
-            .on_hover_text("Printing fails without a value or default")
+            .add_enabled(!has_default, egui::Checkbox::new(&mut required, "Required"))
+            .on_hover_text(hover)
+            .on_disabled_hover_text(hover)
             .changed()
         {
-            form.immediate
-                .push(field_update(name, "required", Value::Bool(required)));
+            let when_missing = if required {
+                WhenMissing::Required
+            } else {
+                WhenMissing::Empty
+            };
+            form.immediate.push(field_update(
+                name,
+                "when_missing",
+                when_missing_value(&when_missing),
+            ));
         }
         ui.end_row();
     });

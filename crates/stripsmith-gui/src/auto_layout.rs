@@ -6,12 +6,13 @@
 use eframe::egui::{self, Align2, Id, Painter, Shape, Stroke, pos2};
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
-    AutoLayoutProposal, Bounds, Command, Element, LayoutDirection, propose_auto_layout,
+    AutoLayoutProposal, Axis, Bounds, ChildBounds, Command, Element, ElementRef, LayoutDirection,
+    Point, propose_auto_layout,
 };
 
 use crate::layout_overlay::{format_mm, pill};
 use crate::mapping::Mapping;
-use crate::state::{Editor, outermost, round_mm};
+use crate::state::{Editor, outermost};
 use crate::theme::Palette;
 
 /// Reason the action refuses fewer than two elements.
@@ -28,8 +29,7 @@ const TAG_GAP: f32 = 3.0;
 pub struct Preview {
     /// Parent of the selected elements (`None`: the top level).
     pub parent: Option<String>,
-    /// The proposed outer frame; its bounds are in the parent's
-    /// coordinates.
+    /// The proposed outer frame, placed for the parent.
     pub group: Element,
 }
 
@@ -50,10 +50,10 @@ pub struct PreviewBox {
 pub struct Plan {
     /// The selection's outermost elements, in draw order.
     pub ids: Vec<String>,
-    /// Bounds changes that store what the canvas shows for elements whose
-    /// stored bounds differ (hug texts after a style change): the
-    /// inference then works on the positions and sizes the user sees.
-    pub sync: Vec<Command>,
+    /// Boxes in the parent of the elements whose box depends on layout,
+    /// as the canvas shows them: the inference works on what the user
+    /// sees, and the action applies what the preview showed.
+    pub bounds: Vec<ChildBounds>,
     pub proposal: AutoLayoutProposal,
     /// The proposed outer frame, taken from `proposal`.
     pub group: Element,
@@ -71,37 +71,52 @@ pub fn plan(editor: &Editor) -> Result<Plan, String> {
     if ids.iter().any(|id| parent(id) != parent(&ids[0])) {
         return Err(SIBLINGS_ONLY.to_owned());
     }
-    let sync = sync_commands(editor, &ids);
-    let mut draft = t.clone();
-    for c in &sync {
-        c.apply(&mut draft).map_err(|e| headline(&e.to_string()))?;
-    }
-    let mut proposal = propose_auto_layout(&draft, &ids).map_err(|e| headline(&e.to_string()))?;
+    let bounds = shown_bounds(editor, &ids);
+    let mut proposal =
+        propose_auto_layout(t, &ids, &bounds).map_err(|e| headline(&e.to_string()))?;
     let group = proposal.frame.take().ok_or_else(|| NEEDS_TWO.to_owned())?;
     Ok(Plan {
         ids,
-        sync,
+        bounds,
         proposal,
         group,
     })
 }
 
-/// Returns `SetBounds` commands that store the bounds the canvas shows for
-/// each of `ids` whose stored bounds differ from it.
-fn sync_commands(editor: &Editor, ids: &[String]) -> Vec<Command> {
+/// Rounds to 1e-6 mm: differences of resolved boxes carry float tails.
+fn micro(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+/// Returns the boxes in their parent, as the canvas shows them, of those
+/// of `ids` whose box depends on layout: placed by an auto layout, or with
+/// a size only the layout gives. The others have their box stored.
+fn shown_bounds(editor: &Editor, ids: &[String]) -> Vec<ChildBounds> {
     let t = editor.template();
     ids.iter()
         .filter_map(|id| {
-            let shown = editor.bounds(id)?;
-            if t.absolute_bounds(id) == Some(shown) {
+            let e = t.element(id)?;
+            let stored = e.position().is_some()
+                && e.known_size(Axis::X).is_some()
+                && e.known_size(Axis::Y).is_some();
+            if stored {
                 return None;
             }
-            let mut bounds = editor.stored_bounds(id, shown);
-            bounds.w = round_mm(bounds.w);
-            bounds.h = round_mm(bounds.h);
-            (t.element(id)?.bounds != bounds).then(|| Command::SetBounds {
+            let shown = editor.bounds(id)?;
+            let position = match e.position() {
+                Some(p) => p,
+                None => {
+                    let parent = t.location(id).ok()?.parent;
+                    let origin = match parent {
+                        Some(p) => editor.bounds(&p)?.position(),
+                        None => Point::default(),
+                    };
+                    Point::new(micro(shown.x - origin.x), micro(shown.y - origin.y))
+                }
+            };
+            Some(ChildBounds {
                 id: id.clone(),
-                bounds,
+                bounds: Bounds::new(position.x, position.y, shown.width, shown.height),
             })
         })
         .collect()
@@ -128,9 +143,11 @@ pub fn perform(editor: &mut Editor) {
             return;
         }
     };
-    let mut commands = plan.sync;
-    commands.push(Command::AutoLayout { ids: plan.ids });
-    if let Some(new_ids) = editor.apply_ids(commands)
+    let command = Command::AutoLayout {
+        ids: plan.ids,
+        bounds: plan.bounds,
+    };
+    if let Some(new_ids) = editor.apply_ids(vec![command])
         && !new_ids.is_empty()
     {
         editor.selection = new_ids;
@@ -169,30 +186,30 @@ pub fn update_preview(ctx: &egui::Context, editor: &mut Editor) {
 /// so the preview follows the canvas rather than the stored bounds.
 pub fn boxes(group: &Element, bounds_of: &dyn Fn(&str) -> Option<Bounds>) -> Vec<PreviewBox> {
     let mut out = Vec::new();
-    collect(group, 0, bounds_of, &mut out);
+    collect(group.as_ref(), 0, bounds_of, &mut out);
     out
 }
 
 /// Appends the boxes of `e` and its nested frames; returns the bounds of
 /// `e`'s elements, `None` when none has bounds.
 fn collect(
-    e: &Element,
+    e: ElementRef<'_>,
     depth: usize,
     bounds_of: &dyn Fn(&str) -> Option<Bounds>,
     out: &mut Vec<PreviewBox>,
 ) -> Option<Bounds> {
-    let Some(layout) = e.auto_layout() else {
-        return bounds_of(&e.id);
+    let Some(layout) = e.node().auto_layout() else {
+        return bounds_of(e.id());
     };
     let at = out.len();
     out.push(PreviewBox {
         bounds: Bounds::new(0.0, 0.0, 0.0, 0.0),
-        direction: layout.direction,
-        gap_mm: layout.gap_mm,
+        direction: layout.direction(),
+        gap_mm: layout.gap(),
         depth,
     });
     let bounds: Vec<Bounds> = e
-        .children
+        .children()
         .iter()
         .filter_map(|c| collect(c, depth + 1, bounds_of, out))
         .collect();
@@ -261,14 +278,16 @@ pub fn paint(painter: &Painter, mapping: &Mapping, editor: &Editor, p: &Palette)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolved::stored_bounds;
+    use crate::test_tree::free;
     use stripsmith_model::{ElementKind, FontSize, TextProps};
 
-    fn text(id: &str, x: f64, y: f64, w: f64, h: f64) -> Element {
-        Element::new(
+    fn text(id: &str, b: [f64; 4]) -> stripsmith_model::FreeChild {
+        free(
             id,
-            Bounds::new(x, y, w, h),
+            b,
             ElementKind::Text(TextProps {
-                size: FontSize::Points { pt: 14.0 },
+                size: FontSize::Fixed(14.0),
                 ..TextProps::default()
             }),
         )
@@ -276,18 +295,18 @@ mod tests {
 
     #[test]
     fn preview_boxes_follow_the_proposal() {
-        let mut t = stripsmith_app::new_template("t", 24.0, 180);
+        let mut t = crate::test_tree::template(24.0);
         t.elements = vec![
-            text("text-1", 2.0, 1.0, 20.0, 7.0),
-            text("text-2", 2.0, 9.0, 15.0, 5.0),
-            text("text-3", 18.5, 9.2, 12.0, 5.0),
+            text("text-1", [2.0, 1.0, 20.0, 7.0]),
+            text("text-2", [2.0, 9.0, 15.0, 5.0]),
+            text("text-3", [18.5, 9.2, 12.0, 5.0]),
         ];
         let before = t.clone();
         let ids: Vec<String> = ["text-1", "text-2", "text-3"].map(String::from).into();
-        let proposal = propose_auto_layout(&t, &ids).unwrap();
+        let proposal = propose_auto_layout(&t, &ids, &[]).unwrap();
         assert_eq!(t, before, "a proposal leaves the template unchanged");
         let group = proposal.frame.unwrap();
-        let bounds_of = |id: &str| t.absolute_bounds(id);
+        let bounds_of = |id: &str| stored_bounds(&t, id);
         let b = boxes(&group, &bounds_of);
         assert_eq!(b.len(), 2);
         assert_eq!(
@@ -295,9 +314,14 @@ mod tests {
             (LayoutDirection::Vertical, 1.0, 0)
         );
         let near = |a: Bounds, b: Bounds| {
-            [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)]
-                .iter()
-                .all(|(u, v)| (u - v).abs() < 1e-9)
+            [
+                (a.x, b.x),
+                (a.y, b.y),
+                (a.width, b.width),
+                (a.height, b.height),
+            ]
+            .iter()
+            .all(|(u, v)| (u - v).abs() < 1e-9)
         };
         assert!(
             near(b[0].bounds, Bounds::new(2.0, 1.0, 28.5, 13.2)),
@@ -311,12 +335,18 @@ mod tests {
 
         let applied = {
             let mut t = t.clone();
-            Command::AutoLayout { ids }.apply(&mut t).unwrap();
+            Command::AutoLayout {
+                ids,
+                bounds: Vec::new(),
+            }
+            .apply(&mut t)
+            .unwrap();
             t
         };
+        assert_eq!(applied.elements.len(), 1);
         assert_eq!(
-            applied.elements,
-            vec![group],
+            Element::Free(applied.elements[0].clone()),
+            group,
             "the command builds the proposal"
         );
     }

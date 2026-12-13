@@ -1,5 +1,5 @@
-//! Element tree: frames, sizing, tree commands with their inverses, layout
-//! inference, tree helpers and validation of nested elements.
+//! Element tree: frames, placements, tree commands with their inverses,
+//! layout inference, tree helpers and validation of nested elements.
 
 use serde_json::{Map, Value, json};
 use stripsmith_model::*;
@@ -21,49 +21,88 @@ fn props(v: Value) -> Map<String, Value> {
     }
 }
 
-fn text(id: &str, content: &str, bounds: Bounds, pt: Option<f64>) -> Element {
+/// Returns a text node; `pt` gives it a fixed font size.
+fn text(id: &str, content: &str, pt: Option<f64>) -> Node {
     let mut props = TextProps {
         content: content.to_owned(),
         ..TextProps::default()
     };
     if let Some(pt) = pt {
-        props.size = FontSize::Points { pt };
+        props.size = FontSize::Fixed(pt);
     }
-    Element::new(id, bounds, ElementKind::Text(props))
+    Node::new(id, ElementKind::Text(props))
 }
 
-fn group(id: &str, bounds: Bounds, layout: Option<AutoLayout>, children: Vec<Element>) -> Element {
-    let mut g = Element::new(
-        id,
-        bounds,
-        ElementKind::Frame(FrameProps {
-            layout,
-            ..FrameProps::default()
-        }),
-    );
-    g.children = children;
-    g
+fn free(node: Node, x: f64, y: f64, w: f64, h: f64) -> FreeChild {
+    FreeChild {
+        position: Point::new(x, y),
+        size: Size::<FreeRule>::fixed(w, h),
+        node,
+    }
 }
 
-/// Sample plus `group-1` at a float-unfriendly origin holding `text-2` and
-/// `text-3`, so re-basing bounds does not round-trip exactly.
+fn auto(node: Node, size: Size<SizeRule>) -> AutoChild {
+    AutoChild { size, node }
+}
+
+fn frame(id: &str, arrangement: Arrangement) -> Node {
+    Node::new(id, ElementKind::Frame(FrameProps::container(arrangement)))
+}
+
+fn hug() -> Size<SizeRule> {
+    Size::both(SizeRule::hug())
+}
+
+/// Sample plus `group-1`, a row at a float-unfriendly position holding
+/// `text-2` (fixed font size, hugging) and `text-3` (fit box, fixed size).
 fn grouped() -> Template {
     let mut t = sample();
-    t.elements.push(group(
-        "group-1",
-        Bounds::new(20.1, 0.7, 20.0, 6.0),
-        Some(AutoLayout::default()),
-        vec![
-            text(
-                "text-2",
-                "{{ name }}",
-                Bounds::new(0.2, 0.1, 8.0, 4.0),
-                Some(8.0),
-            ),
-            text("text-3", "b", Bounds::new(10.3, 0.1, 8.0, 4.0), None),
-        ],
+    t.elements.push(free(
+        frame(
+            "group-1",
+            Arrangement::Auto {
+                layout: AutoLayout::default(),
+                children: vec![
+                    auto(text("text-2", "{{ name }}", Some(8.0)), hug()),
+                    auto(text("text-3", "b", None), Size::<SizeRule>::fixed(8.0, 4.0)),
+                ],
+            },
+        ),
+        20.1,
+        0.7,
+        20.0,
+        6.0,
     ));
     t
+}
+
+/// Like [`grouped`], with `group-1` free: its children at stored positions.
+fn free_grouped() -> Template {
+    let mut t = sample();
+    t.elements.push(free(
+        frame(
+            "group-1",
+            Arrangement::Free {
+                children: vec![
+                    free(text("text-2", "{{ name }}", Some(8.0)), 0.2, 0.1, 8.0, 4.0),
+                    free(text("text-3", "b", None), 10.3, 0.1, 8.0, 4.0),
+                ],
+            },
+        ),
+        20.1,
+        0.7,
+        20.0,
+        6.0,
+    ));
+    t
+}
+
+fn group_1(t: &Template) -> Elements<'_> {
+    t.children(Some("group-1")).unwrap()
+}
+
+fn ids(list: Elements<'_>) -> Vec<&str> {
+    list.iter().map(|e| e.id()).collect()
 }
 
 /// Applies `cmd` to `original`, then the inverse, then the inverse of
@@ -93,28 +132,27 @@ fn check_inverts(original: &Template, cmd: &Command) -> Template {
 fn user_case() -> Template {
     let mut t = sample();
     t.elements = vec![
-        text(
-            "text-1",
-            "room",
-            Bounds::new(2.0, 0.5, 20.0, 4.0),
-            Some(10.0),
-        ),
-        text("text-2", "rack", Bounds::new(2.0, 5.5, 8.0, 4.0), Some(8.0)),
-        text(
-            "text-3",
-            "shelf",
-            Bounds::new(12.3, 5.5, 9.0, 4.0),
-            Some(8.0),
-        ),
+        free(text("text-1", "room", Some(10.0)), 2.0, 0.5, 20.0, 4.0),
+        free(text("text-2", "rack", Some(8.0)), 2.0, 5.5, 8.0, 4.0),
+        free(text("text-3", "shelf", Some(8.0)), 12.3, 5.5, 9.0, 4.0),
     ];
     t
+}
+
+fn placement(id: &str, x: f64, y: f64, size: Option<Size<FreeRule>>) -> Placement {
+    Placement {
+        id: id.into(),
+        position: Point::new(x, y),
+        size,
+    }
 }
 
 fn tree_commands() -> Vec<Command> {
     vec![
         Command::AddElement {
             kind: ElementKind::Frame(FrameProps::default()),
-            bounds: Bounds::new(0.1, 0.2, 3.0, 3.0),
+            size: Size::<SizeRule>::fixed(3.0, 3.0),
+            position: None,
             name: None,
             id: None,
             index: Some(1),
@@ -123,12 +161,23 @@ fn tree_commands() -> Vec<Command> {
         Command::InsertElement {
             parent: None,
             index: Some(0),
-            element: group(
-                "group-9",
-                Bounds::new(1.0, 1.0, 5.0, 5.0),
-                None,
-                vec![text("text-9", "x", Bounds::new(0.0, 0.0, 2.0, 2.0), None)],
-            ),
+            element: Element::Free(free(
+                frame(
+                    "group-9",
+                    Arrangement::Free {
+                        children: vec![free(text("text-9", "x", None), 0.0, 0.0, 2.0, 2.0)],
+                    },
+                ),
+                1.0,
+                1.0,
+                5.0,
+                5.0,
+            )),
+        },
+        Command::InsertElement {
+            parent: Some("group-1".into()),
+            index: None,
+            element: Element::Auto(auto(text("text-9", "x", Some(6.0)), hug())),
         },
         Command::RemoveElement {
             id: "group-1".into(),
@@ -139,36 +188,48 @@ fn tree_commands() -> Vec<Command> {
         Command::DuplicateElement {
             id: "group-1".into(),
             new_id: None,
-            dx_mm: 0.1,
-            dy_mm: 0.2,
+            dx: 0.1,
+            dy: 0.2,
         },
-        Command::SetBounds {
+        Command::DuplicateElement {
             id: "text-2".into(),
-            bounds: Bounds::new(0.3, 0.3, 5.0, 3.0),
+            new_id: None,
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Command::SetPosition {
+            id: "group-1".into(),
+            position: Point::new(0.3, 0.3),
         },
         Command::MoveElement {
             id: "group-1".into(),
-            dx_mm: 0.1,
-            dy_mm: 0.2,
+            dx: 0.1,
+            dy: 0.2,
         },
-        Command::SetSizing {
+        Command::SetSize {
             id: "text-2".into(),
-            sizing: Sizing {
-                width: SizeRule {
-                    mode: SizeMode::Fill,
-                    min_mm: Some(2.0),
-                    max_mm: None,
-                },
-                ..Sizing::hug()
+            size: Size {
+                width: SizeRule::Fill(Limits {
+                    min: Some(2.0),
+                    max: None,
+                }),
+                height: SizeRule::hug(),
+            },
+        },
+        Command::SetSize {
+            id: "group-1".into(),
+            size: Size {
+                width: SizeRule::hug(),
+                height: SizeRule::Fixed(6.0),
             },
         },
         Command::UpdateElement {
             id: "group-1".into(),
-            properties: props(json!({"layout": {"gap_mm": 2.0, "padding": {"left_mm": 1.0}}})),
+            properties: props(json!({"layout": {"gap": 2.0, "padding": {"left": 1.0}}})),
         },
         Command::UpdateElement {
             id: "group-1".into(),
-            properties: props(json!({"layout": null, "stroke_mm": 0.2})),
+            properties: props(json!({"stroke": {"width": 0.2}, "fill": true})),
         },
         Command::ReorderElement {
             id: "text-3".into(),
@@ -178,35 +239,78 @@ fn tree_commands() -> Vec<Command> {
             id: "text-1".into(),
             parent: Some("group-1".into()),
             index: Some(0),
-            bounds: None,
+            position: None,
+            size: None,
         },
         Command::MoveToParent {
             id: "text-2".into(),
             parent: None,
             index: None,
-            bounds: None,
+            position: Some(Point::new(1.0, 2.0)),
+            size: None,
+        },
+        Command::SetLayout {
+            id: "group-1".into(),
+            layout: None,
+            placements: vec![
+                placement("text-2", 0.0, 0.3, None),
+                placement("text-3", 9.1, 0.0, None),
+            ],
+        },
+        Command::SetLayout {
+            id: "group-1".into(),
+            layout: Some(AutoLayout::column(1.0, Justify::Center, ColumnAlign::End)),
+            placements: Vec::new(),
         },
         Command::GroupElements {
             ids: vec!["text-1".into(), "qr-1".into()],
             id: None,
             name: Some("Pair".into()),
             layout: None,
+            placements: Vec::new(),
         },
         Command::GroupElements {
             ids: vec!["text-3".into(), "text-2".into()],
             id: Some("inner".into()),
             name: None,
             layout: Some(AutoLayout::default()),
+            placements: Vec::new(),
+        },
+        Command::GroupElements {
+            ids: vec!["text-3".into(), "text-2".into()],
+            id: Some("inner".into()),
+            name: None,
+            layout: None,
+            placements: vec![
+                placement("text-2", 0.0, 0.3, None),
+                placement("text-3", 9.1, 0.0, None),
+            ],
         },
         Command::Ungroup {
             id: "group-1".into(),
+            placements: vec![
+                placement("text-2", 0.0, 0.3, None),
+                placement("text-3", 9.1, 0.0, None),
+            ],
         },
         Command::AutoLayout {
             ids: vec!["text-2".into(), "text-3".into()],
+            bounds: vec![
+                ChildBounds {
+                    id: "text-2".into(),
+                    bounds: Bounds::new(0.0, 0.3, 9.0, 3.2),
+                },
+                ChildBounds {
+                    id: "text-3".into(),
+                    bounds: Bounds::new(9.1, 0.0, 8.0, 4.0),
+                },
+            ],
         },
-        Command::ConvertToTape {
-            tape: TapeSpec::laminated(24.0, Color::White, Color::Black),
+        Command::AutoLayout {
+            ids: vec!["qr-1".into(), "text-1".into()],
+            bounds: Vec::new(),
         },
+        Command::ConvertMedia { media: tape24() },
     ]
 }
 
@@ -219,21 +323,244 @@ fn tree_commands_invert_exactly() {
     }
     for op in [
         "insert_element",
-        "set_sizing",
+        "set_size",
         "move_to_parent",
+        "set_layout",
         "group_elements",
         "ungroup",
         "auto_layout",
     ] {
         assert!(ops.contains(op), "{op} covered");
     }
+    // In free frames the model knows every position.
+    for cmd in [
+        Command::SetLayout {
+            id: "group-1".into(),
+            layout: Some(AutoLayout::default()),
+            placements: Vec::new(),
+        },
+        Command::Ungroup {
+            id: "group-1".into(),
+            placements: Vec::new(),
+        },
+        Command::MoveToParent {
+            id: "text-1".into(),
+            parent: Some("group-1".into()),
+            index: None,
+            position: None,
+            size: None,
+        },
+        Command::GroupElements {
+            ids: vec!["text-3".into(), "text-2".into()],
+            id: None,
+            name: None,
+            layout: None,
+            placements: Vec::new(),
+        },
+        Command::DuplicateElement {
+            id: "text-2".into(),
+            new_id: None,
+            dx: 1.0,
+            dy: 0.5,
+        },
+        Command::SetPosition {
+            id: "text-3".into(),
+            position: Point::new(1.0, 1.0),
+        },
+    ] {
+        check_inverts(&free_grouped(), &cmd);
+    }
     let after = check_inverts(
         &user_case(),
         &Command::AutoLayout {
             ids: vec!["text-3".into(), "text-1".into(), "text-2".into()],
+            bounds: Vec::new(),
         },
     );
     assert_eq!(after.elements.len(), 1);
+}
+
+#[test]
+fn set_layout_off_takes_placements_and_undoes_exactly() {
+    let mut original = grouped();
+    Command::SetSize {
+        id: "text-3".into(),
+        size: Size {
+            width: SizeRule::Fill(Limits {
+                min: Some(2.0),
+                max: None,
+            }),
+            height: SizeRule::Fixed(4.0),
+        },
+    }
+    .apply(&mut original)
+    .unwrap();
+
+    // A fill axis has no size in a free frame: the placement must give one.
+    let mut t = original.clone();
+    let missing_size = Command::SetLayout {
+        id: "group-1".into(),
+        layout: None,
+        placements: vec![
+            placement("text-2", 0.0, 0.3, None),
+            placement("text-3", 9.1, 0.0, None),
+        ],
+    };
+    assert_eq!(
+        missing_size.apply(&mut t).unwrap_err().to_string(),
+        "[model error]: Invalid fill size of `text-3`, parent without auto layout"
+    );
+    let missing_position = Command::SetLayout {
+        id: "group-1".into(),
+        layout: None,
+        placements: vec![placement("text-3", 9.1, 0.0, None)],
+    };
+    assert_eq!(
+        missing_position.apply(&mut t).unwrap_err().to_string(),
+        "[model error]: Missing position of `text-2`, expected in free parent"
+    );
+    assert_eq!(t, original);
+
+    let cmd = Command::SetLayout {
+        id: "group-1".into(),
+        layout: None,
+        placements: vec![
+            placement("text-2", 0.0, 0.3, None),
+            placement("text-3", 9.1, 0.0, Some(Size::<FreeRule>::fixed(10.9, 4.0))),
+        ],
+    };
+    let after = check_inverts(&original, &cmd);
+    let children = group_1(&after);
+    assert!(!children.is_auto());
+    let text2 = children.get(0).unwrap();
+    assert_eq!(text2.position(), Some(Point::new(0.0, 0.3)));
+    assert_eq!(text2.size(), hug());
+    let text3 = children.get(1).unwrap();
+    assert_eq!(text3.position(), Some(Point::new(9.1, 0.0)));
+    assert_eq!(text3.size(), Size::<SizeRule>::fixed(10.9, 4.0));
+    let abs = after.absolute_position("text-3").unwrap();
+    assert!((abs.x - 29.2).abs() < 1e-9 && (abs.y - 0.7).abs() < 1e-9);
+
+    // Turning the layout on again drops the positions and keeps the sizes.
+    let mut on = after.clone();
+    Command::SetLayout {
+        id: "group-1".into(),
+        layout: Some(AutoLayout::default()),
+        placements: Vec::new(),
+    }
+    .apply(&mut on)
+    .unwrap();
+    let children = group_1(&on);
+    assert!(children.is_auto());
+    assert_eq!(children.get(1).unwrap().position(), None);
+    assert_eq!(
+        children.get(1).unwrap().size(),
+        Size::<SizeRule>::fixed(10.9, 4.0)
+    );
+
+    // On a frame with layout, a layout replaces it whole.
+    let mut t = grouped();
+    let column = AutoLayout::column(2.0, Justify::End, ColumnAlign::Center);
+    let inverse = Command::SetLayout {
+        id: "group-1".into(),
+        layout: Some(column.clone()),
+        placements: Vec::new(),
+    }
+    .apply(&mut t)
+    .unwrap();
+    assert_eq!(t.node("group-1").unwrap().auto_layout(), Some(&column));
+    assert_eq!(
+        inverse,
+        Command::SetLayout {
+            id: "group-1".into(),
+            layout: Some(AutoLayout::default()),
+            placements: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn move_to_parent_from_auto_to_free_and_undo() {
+    let mut original = grouped();
+    Command::SetSize {
+        id: "text-2".into(),
+        size: Size {
+            width: SizeRule::fill(),
+            height: SizeRule::hug(),
+        },
+    }
+    .apply(&mut original)
+    .unwrap();
+
+    let mut t = original.clone();
+    let cases = [
+        (
+            Command::MoveToParent {
+                id: "text-2".into(),
+                parent: None,
+                index: None,
+                position: None,
+                size: None,
+            },
+            "[model error]: Missing position of `text-2`, expected in free parent",
+        ),
+        (
+            Command::MoveToParent {
+                id: "text-2".into(),
+                parent: None,
+                index: None,
+                position: Some(Point::new(1.0, 1.0)),
+                size: None,
+            },
+            "[model error]: Invalid fill size of `text-2`, parent without auto layout",
+        ),
+        (
+            Command::MoveToParent {
+                id: "qr-1".into(),
+                parent: Some("group-1".into()),
+                index: None,
+                position: Some(Point::new(1.0, 1.0)),
+                size: None,
+            },
+            "[model error]: Invalid position of `qr-1`, parent has auto layout",
+        ),
+    ];
+    for (cmd, message) in cases {
+        assert_eq!(cmd.apply(&mut t).unwrap_err().to_string(), message);
+        assert_eq!(t, original);
+    }
+
+    let cmd = Command::MoveToParent {
+        id: "text-2".into(),
+        parent: None,
+        index: Some(1),
+        position: Some(Point::new(1.5, 2.5)),
+        size: Some(Size {
+            width: SizeRule::Fixed(12.0),
+            height: SizeRule::hug(),
+        }),
+    };
+    let after = check_inverts(&original, &cmd);
+    let moved = after.element("text-2").unwrap();
+    assert_eq!(after.element_index("text-2").unwrap(), 1);
+    assert_eq!(moved.position(), Some(Point::new(1.5, 2.5)));
+    assert_eq!(moved.size_rule(Axis::X), SizeRule::Fixed(12.0));
+    assert_eq!(ids(group_1(&after)), ["text-3"]);
+
+    // Into an auto-layout frame the position goes; the size stays.
+    let into = check_inverts(
+        &original,
+        &Command::MoveToParent {
+            id: "qr-1".into(),
+            parent: Some("group-1".into()),
+            index: None,
+            position: None,
+            size: None,
+        },
+    );
+    let qr = into.element("qr-1").unwrap();
+    assert_eq!(qr.position(), None);
+    assert_eq!(qr.size(), Size::<SizeRule>::fixed(9.0, 9.0));
 }
 
 #[test]
@@ -241,7 +568,8 @@ fn add_and_insert_into_group() {
     let mut t = grouped();
     Command::AddElement {
         kind: ElementKind::Frame(FrameProps::default()),
-        bounds: Bounds::new(1.0, 1.0, 2.0, 2.0),
+        size: Size::<SizeRule>::fixed(2.0, 2.0),
+        position: None,
         name: None,
         id: None,
         index: None,
@@ -249,8 +577,7 @@ fn add_and_insert_into_group() {
     }
     .apply(&mut t)
     .unwrap();
-    let g = t.element("group-1").unwrap();
-    assert_eq!(g.children[2].id, "frame-1");
+    assert_eq!(group_1(&t).get(2).unwrap().id(), "frame-1");
     assert_eq!(t.parent_of("frame-1").unwrap().unwrap().id, "group-1");
     assert_eq!(
         t.location("frame-1").unwrap(),
@@ -274,8 +601,8 @@ fn add_and_insert_into_group() {
     else {
         panic!("expected insert_element, got {inverse:?}");
     };
-    assert_eq!(element.children.len(), 3);
-    assert!(t.element("text-2").is_none());
+    assert_eq!(element.node().children().len(), 3);
+    assert!(t.node("text-2").is_none());
 }
 
 #[test]
@@ -284,73 +611,76 @@ fn duplicate_gives_descendants_fresh_ids() {
     Command::DuplicateElement {
         id: "group-1".into(),
         new_id: None,
-        dx_mm: 1.0,
-        dy_mm: 0.0,
+        dx: 1.0,
+        dy: 0.0,
     }
     .apply(&mut t)
     .unwrap();
     let copy = &t.elements[4];
-    assert_eq!(copy.id, "frame-1");
-    let ids: Vec<&str> = copy.children.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["text-4", "text-5"]);
-    // Children keep their relative bounds; only the copy's origin moves.
-    assert_eq!(copy.children[0].bounds, Bounds::new(0.2, 0.1, 8.0, 4.0));
-    assert_eq!(copy.bounds.x, 21.1);
+    assert_eq!(copy.node.id, "frame-1");
+    assert_eq!(ids(copy.node.children()), ["text-4", "text-5"]);
+    // Children keep their sizes; only the copy's position moves.
+    assert_eq!(copy.node.children().get(0).unwrap().size(), hug());
+    assert_eq!(copy.position.x, 21.1);
 
     // A given id names the copy; descendants still get generated ids.
     Command::DuplicateElement {
         id: "group-1".into(),
         new_id: Some("text-7".into()),
-        dx_mm: 0.0,
-        dy_mm: 0.0,
+        dx: 0.0,
+        dy: 0.0,
     }
     .apply(&mut t)
     .unwrap();
-    let ids: Vec<&str> = t.elements[4]
-        .children
-        .iter()
-        .map(|c| c.id.as_str())
-        .collect();
-    assert_eq!(ids, ["text-8", "text-9"]);
+    assert_eq!(ids(t.elements[4].node.children()), ["text-8", "text-9"]);
+
+    // The layout places a copy in an auto-layout frame: no offset.
+    let err = Command::DuplicateElement {
+        id: "text-2".into(),
+        new_id: None,
+        dx: 1.0,
+        dy: 0.0,
+    }
+    .apply(&mut t)
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[model error]: Invalid position of `text-2`, parent has auto layout"
+    );
 }
 
 #[test]
 fn move_to_parent_keeps_position_and_refuses_cycles() {
-    let mut t = grouped();
-    let before = t.absolute_bounds("text-1").unwrap();
+    let mut t = free_grouped();
+    let before = t.absolute_position("text-1").unwrap();
     Command::MoveToParent {
         id: "text-1".into(),
         parent: Some("group-1".into()),
         index: None,
-        bounds: None,
+        position: None,
+        size: None,
     }
     .apply(&mut t)
     .unwrap();
     assert_eq!(t.parent_of("text-1").unwrap().unwrap().id, "group-1");
-    let after = t.absolute_bounds("text-1").unwrap();
+    let after = t.absolute_position("text-1").unwrap();
     assert!((after.x - before.x).abs() < 1e-9 && (after.y - before.y).abs() < 1e-9);
     assert_eq!(t.element_index("text-1").unwrap(), 2);
 
     // Within the same parent, the index counts after the element left, and
-    // the stored bounds stay exactly.
-    let bounds = t.element("text-2").unwrap().bounds;
+    // the stored position stays exactly.
+    let position = t.element("text-2").unwrap().position();
     Command::MoveToParent {
         id: "text-2".into(),
         parent: Some("group-1".into()),
         index: Some(2),
-        bounds: None,
+        position: None,
+        size: None,
     }
     .apply(&mut t)
     .unwrap();
-    let ids: Vec<&str> = t
-        .element("group-1")
-        .unwrap()
-        .children
-        .iter()
-        .map(|c| c.id.as_str())
-        .collect();
-    assert_eq!(ids, ["text-3", "text-1", "text-2"]);
-    assert_eq!(t.element("text-2").unwrap().bounds, bounds);
+    assert_eq!(ids(group_1(&t)), ["text-3", "text-1", "text-2"]);
+    assert_eq!(t.element("text-2").unwrap().position(), position);
 
     let mut nested = t.clone();
     Command::GroupElements {
@@ -358,6 +688,7 @@ fn move_to_parent_keeps_position_and_refuses_cycles() {
         id: Some("inner".into()),
         name: None,
         layout: None,
+        placements: Vec::new(),
     }
     .apply(&mut nested)
     .unwrap();
@@ -365,7 +696,8 @@ fn move_to_parent_keeps_position_and_refuses_cycles() {
         id: "group-1".into(),
         parent: Some("inner".into()),
         index: None,
-        bounds: None,
+        position: None,
+        size: None,
     }
     .apply(&mut nested.clone())
     .unwrap_err();
@@ -377,7 +709,8 @@ fn move_to_parent_keeps_position_and_refuses_cycles() {
         id: "text-3".into(),
         parent: Some("qr-1".into()),
         index: None,
-        bounds: None,
+        position: None,
+        size: None,
     }
     .apply(&mut t)
     .unwrap_err();
@@ -394,48 +727,99 @@ fn group_and_ungroup() {
         id: None,
         name: Some("Box".into()),
         layout: None,
+        placements: Vec::new(),
     }
     .apply(&mut t)
     .unwrap();
-    let ids: Vec<&str> = t.elements.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["qr-1", "frame-1"]);
+    assert_eq!(ids(t.top_level()), ["qr-1", "frame-1"]);
     let g = &t.elements[1];
-    assert_eq!(g.name.as_deref(), Some("Box"));
-    // The wrapping frame draws nothing of its own.
-    assert_eq!(g.kind, ElementKind::Frame(FrameProps::default()));
-    assert_eq!(g.bounds, Bounds::new(0.0, 0.0, 50.0, 9.8));
-    let ids: Vec<&str> = g.children.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["rect-1", "text-1"]);
-    assert_eq!(
-        g.children[1].bounds,
-        sample().element("text-1").unwrap().bounds
-    );
+    assert_eq!(g.node.name.as_deref(), Some("Box"));
+    // The wrapping frame draws nothing of its own and hugs its children.
+    let ElementKind::Frame(f) = &g.node.kind else {
+        panic!("expected frame");
+    };
+    assert_eq!((f.stroke, f.fill, f.corner_radius), (None, false, 0.0));
+    assert_eq!(g.position, Point::new(0.0, 0.0));
+    assert_eq!(g.size, Size::both(FreeRule::hug()));
+    assert!(g.node.has_natural_size());
+    assert_eq!(ids(g.node.children()), ["rect-1", "text-1"]);
+    assert_eq!(g.node.children().get(1), sample().element("text-1"));
 
     Command::Ungroup {
         id: "frame-1".into(),
+        placements: Vec::new(),
     }
     .apply(&mut t)
     .unwrap();
-    let ids: Vec<&str> = t.elements.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["qr-1", "rect-1", "text-1"]);
+    assert_eq!(ids(t.top_level()), ["qr-1", "rect-1", "text-1"]);
 
     // Ungroup re-bases the children to the parent.
-    let mut t = grouped();
+    let mut t = free_grouped();
     Command::Ungroup {
         id: "group-1".into(),
+        placements: Vec::new(),
     }
     .apply(&mut t)
     .unwrap();
-    assert!((t.element("text-3").unwrap().bounds.x - 30.4).abs() < 1e-9);
+    let p = t.element("text-3").unwrap().position().unwrap();
+    assert!((p.x - 30.4).abs() < 1e-9 && (p.y - 0.8).abs() < 1e-9);
+
+    // Children of an auto-layout frame need placements in a free parent;
+    // the placement is relative to the frame.
+    let mut t = grouped();
+    let err = Command::Ungroup {
+        id: "group-1".into(),
+        placements: Vec::new(),
+    }
+    .apply(&mut t)
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "[model error]: Missing position of `text-2`, expected in free parent"
+    );
+    Command::Ungroup {
+        id: "group-1".into(),
+        placements: vec![
+            placement("text-2", 0.0, 1.0, None),
+            placement("text-3", 9.0, 1.0, None),
+        ],
+    }
+    .apply(&mut t)
+    .unwrap();
+    let p = t.element("text-3").unwrap().position().unwrap();
+    assert!((p.x - 29.1).abs() < 1e-9 && (p.y - 1.7).abs() < 1e-9);
+
+    // Grouping in an auto-layout parent: the frame is placed by the layout.
+    let mut t = grouped();
+    Command::GroupElements {
+        ids: vec!["text-2".into(), "text-3".into()],
+        id: Some("inner".into()),
+        name: None,
+        layout: None,
+        placements: vec![
+            placement("text-2", 1.0, 0.5, None),
+            placement("text-3", 10.0, 0.0, None),
+        ],
+    }
+    .apply(&mut t)
+    .unwrap();
+    let inner = t.element("inner").unwrap();
+    assert_eq!(inner.position(), None);
+    assert_eq!(inner.size(), hug());
+    let children = inner.children();
+    assert_eq!(
+        children.get(0).unwrap().position(),
+        Some(Point::new(0.0, 0.5))
+    );
+    assert_eq!(
+        children.get(1).unwrap().position(),
+        Some(Point::new(9.0, 0.0))
+    );
 }
 
 #[test]
 fn tree_errors_leave_template_unchanged() {
     let original = grouped();
-    let rotated = Bounds {
-        rotation: Rotation::R90,
-        ..Bounds::new(0.0, 0.0, 5.0, 5.0)
-    };
     let cases: Vec<(Command, &str)> = vec![
         (
             Command::GroupElements {
@@ -443,6 +827,7 @@ fn tree_errors_leave_template_unchanged() {
                 id: None,
                 name: None,
                 layout: None,
+                placements: Vec::new(),
             },
             "[model error]: Expected sibling elements for group",
         ),
@@ -452,19 +837,56 @@ fn tree_errors_leave_template_unchanged() {
                 id: None,
                 name: None,
                 layout: None,
+                placements: Vec::new(),
             },
             "[model error]: Missing element ids, expected at least one",
         ),
         (
-            Command::Ungroup { id: "qr-1".into() },
+            Command::GroupElements {
+                ids: vec!["text-2".into(), "text-3".into()],
+                id: None,
+                name: None,
+                layout: None,
+                placements: Vec::new(),
+            },
+            "[model error]: Missing position of `text-2`, expected in free parent",
+        ),
+        (
+            Command::Ungroup {
+                id: "qr-1".into(),
+                placements: Vec::new(),
+            },
             "[model error]: Expected frame, got `qr-1`",
         ),
         (
-            Command::SetBounds {
-                id: "group-1".into(),
-                bounds: rotated,
+            Command::SetLayout {
+                id: "qr-1".into(),
+                layout: None,
+                placements: Vec::new(),
             },
-            "[model error]: Invalid rotation of frame `group-1`, expected r0",
+            "[model error]: Expected frame, got `qr-1`",
+        ),
+        (
+            Command::SetPosition {
+                id: "text-2".into(),
+                position: Point::default(),
+            },
+            "[model error]: Invalid position of `text-2`, parent has auto layout",
+        ),
+        (
+            Command::MoveElement {
+                id: "text-3".into(),
+                dx: 1.0,
+                dy: 0.0,
+            },
+            "[model error]: Invalid position of `text-3`, parent has auto layout",
+        ),
+        (
+            Command::SetSize {
+                id: "group-1".into(),
+                size: Size::both(SizeRule::fill()),
+            },
+            "[model error]: Invalid fill size of `group-1`, parent without auto layout",
         ),
         (
             Command::ReplaceElementKind {
@@ -474,6 +896,22 @@ fn tree_errors_leave_template_unchanged() {
             "[model error]: Cannot change kind of frame `group-1` with children: ungroup first",
         ),
         (
+            Command::ReplaceElementKind {
+                id: "group-1".into(),
+                kind: ElementKind::Frame(FrameProps::default()),
+            },
+            "[model error]: Cannot switch layout of `group-1` through its kind: use set_layout",
+        ),
+        (
+            Command::ReplaceElementKind {
+                id: "qr-1".into(),
+                kind: ElementKind::Frame(FrameProps::container(Arrangement::Free {
+                    children: vec![free(text("text-8", "", None), 0.0, 0.0, 1.0, 1.0)],
+                })),
+            },
+            "[model error]: Cannot change children of `qr-1` through its kind",
+        ),
+        (
             Command::UpdateElement {
                 id: "group-1".into(),
                 properties: props(json!({"type": "text"})),
@@ -481,20 +919,24 @@ fn tree_errors_leave_template_unchanged() {
             "[model error]: Cannot change kind of frame `group-1` with children: ungroup first",
         ),
         (
-            Command::AddElement {
-                kind: ElementKind::Frame(FrameProps::default()),
-                bounds: rotated,
-                name: None,
-                id: None,
-                index: None,
-                parent: None,
+            Command::UpdateElement {
+                id: "group-1".into(),
+                properties: props(json!({"layout": null})),
             },
-            "[model error]: Invalid rotation of frame `frame-1`, expected r0",
+            "[model error]: Cannot switch layout of `group-1` through its kind: use set_layout",
+        ),
+        (
+            Command::UpdateElement {
+                id: "group-1".into(),
+                properties: props(json!({"children": []})),
+            },
+            "[model error]: Cannot change children of `group-1` through its kind",
         ),
         (
             Command::AddElement {
                 kind: ElementKind::Frame(FrameProps::default()),
-                bounds: Bounds::new(0.0, 0.0, 1.0, 1.0),
+                size: Size::<SizeRule>::fixed(1.0, 1.0),
+                position: Some(Point::default()),
                 name: None,
                 id: None,
                 index: None,
@@ -503,40 +945,65 @@ fn tree_errors_leave_template_unchanged() {
             "[model error]: Expected frame, got `text-1`",
         ),
         (
+            Command::AddElement {
+                kind: ElementKind::Frame(FrameProps::default()),
+                size: Size::<SizeRule>::fixed(1.0, 1.0),
+                position: Some(Point::default()),
+                name: None,
+                id: None,
+                index: None,
+                parent: Some("group-1".into()),
+            },
+            "[model error]: Invalid position of `frame-1`, parent has auto layout",
+        ),
+        (
             Command::InsertElement {
                 parent: None,
                 index: None,
-                element: group(
-                    "group-5",
-                    Bounds::new(0.0, 0.0, 1.0, 1.0),
-                    None,
-                    vec![text("text-3", "", Bounds::new(0.0, 0.0, 1.0, 1.0), None)],
-                ),
+                element: Element::Free(free(
+                    frame(
+                        "group-5",
+                        Arrangement::Free {
+                            children: vec![free(text("text-3", "", None), 0.0, 0.0, 1.0, 1.0)],
+                        },
+                    ),
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                )),
             },
             "[model error]: Duplicate element id `text-3`",
         ),
         (
             Command::InsertElement {
+                parent: Some("group-1".into()),
+                index: None,
+                element: Element::Free(free(text("text-5", "", None), 0.0, 0.0, 1.0, 1.0)),
+            },
+            "[model error]: Invalid position of `text-5`, parent has auto layout",
+        ),
+        (
+            Command::InsertElement {
                 parent: None,
                 index: None,
-                element: {
-                    let mut r = Element::new(
-                        "line-5",
-                        Bounds::new(0.0, 0.0, 1.0, 1.0),
-                        ElementKind::Line(LineProps::default()),
-                    );
-                    r.children
-                        .push(text("text-5", "", Bounds::new(0.0, 0.0, 1.0, 1.0), None));
-                    r
-                },
+                element: Element::Auto(auto(text("text-5", "", None), hug())),
             },
-            "[model error]: Invalid children of `line-5`, expected frame",
+            "[model error]: Missing position of `text-5`, expected in free parent",
         ),
         (
             Command::AutoLayout {
                 ids: vec!["rect-1".into(), "text-1".into()],
+                bounds: Vec::new(),
             },
             "[model error]: Cannot infer layout of `rect-1` and `text-1`: overlapping in one row",
+        ),
+        (
+            Command::AutoLayout {
+                ids: vec!["text-2".into(), "text-3".into()],
+                bounds: Vec::new(),
+            },
+            "[model error]: Missing bounds of `text-2`, size depends on layout",
         ),
         (
             Command::ReorderElement {
@@ -559,55 +1026,36 @@ fn tree_errors_leave_template_unchanged() {
 #[test]
 fn auto_layout_infers_stack_of_rows() {
     let mut t = user_case();
-    let before: Vec<(String, Bounds)> = t
-        .walk()
-        .map(|n| (n.element.id.clone(), n.absolute))
-        .collect();
     Command::AutoLayout {
         ids: vec!["text-3".into(), "text-2".into(), "text-1".into()],
+        bounds: Vec::new(),
     }
     .apply(&mut t)
     .unwrap();
     assert_eq!(t.elements.len(), 1);
     let stack = &t.elements[0];
-    assert_eq!(stack.id, "frame-1");
-    assert_eq!(stack.name.as_deref(), Some("Stack"));
-    assert_eq!(stack.bounds, Bounds::new(2.0, 0.5, 20.0, 9.0));
-    assert_eq!(stack.sizing, Sizing::hug());
+    assert_eq!(stack.node.id, "frame-1");
+    assert_eq!(stack.node.name.as_deref(), Some("Stack"));
+    assert_eq!(stack.position, Point::new(2.0, 0.5));
+    assert_eq!(stack.size, Size::both(FreeRule::hug()));
     assert_eq!(
-        stack.auto_layout().unwrap(),
-        &AutoLayout {
-            direction: LayoutDirection::Vertical,
-            gap_mm: 1.0,
-            justify: Justify::Start,
-            align: CrossAlign::Start,
-            ..AutoLayout::default()
-        }
+        stack.node.auto_layout().unwrap(),
+        &AutoLayout::column(1.0, Justify::Start, ColumnAlign::Start)
     );
-    assert_eq!(stack.children[0].id, "text-1");
-    assert_eq!(stack.children[0].bounds, Bounds::new(0.0, 0.0, 20.0, 4.0));
-    assert_eq!(stack.children[0].sizing, Sizing::hug());
+    let children = stack.node.children();
+    assert_eq!(children.get(0).unwrap().id(), "text-1");
+    assert_eq!(children.get(0).unwrap().size(), hug());
 
-    let row = &stack.children[1];
-    assert_eq!(row.id, "frame-2");
-    assert_eq!(row.name.as_deref(), Some("Row"));
-    assert_eq!(row.sizing, Sizing::hug());
-    let layout = row.auto_layout().unwrap();
-    assert_eq!(layout.direction, LayoutDirection::Horizontal);
-    assert_eq!(layout.align, CrossAlign::Baseline);
-    assert_eq!(layout.justify, Justify::Start);
-    assert!((layout.gap_mm - 2.3).abs() < 1e-12);
-    let ids: Vec<&str> = row.children.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["text-2", "text-3"]);
-
-    // Every element keeps its position on the label.
-    for (id, bounds) in before {
-        let now = t.absolute_bounds(&id).unwrap();
-        assert!(
-            (now.x - bounds.x).abs() < 1e-9 && (now.y - bounds.y).abs() < 1e-9,
-            "{id}: {now:?} vs {bounds:?}"
-        );
-    }
+    let row = children.get(1).unwrap();
+    assert_eq!(row.id(), "frame-2");
+    assert_eq!(row.name(), Some("Row"));
+    assert_eq!(row.size(), hug());
+    let layout = row.node().auto_layout().unwrap();
+    assert_eq!(layout.direction(), LayoutDirection::Horizontal);
+    assert_eq!(layout.align(), CrossAlign::Baseline);
+    assert_eq!(layout.justify(), Justify::Start);
+    assert!((layout.gap() - 2.3).abs() < 1e-12);
+    assert_eq!(ids(row.children()), ["text-2", "text-3"]);
 }
 
 #[test]
@@ -616,26 +1064,51 @@ fn auto_layout_of_one_row_and_one_element() {
     let mut t = sample();
     Command::AutoLayout {
         ids: vec!["qr-1".into(), "text-1".into()],
+        bounds: Vec::new(),
     }
     .apply(&mut t)
     .unwrap();
-    let row = t.element("frame-1").unwrap();
+    let row = t.node("frame-1").unwrap();
     assert_eq!(row.name.as_deref(), Some("Row"));
-    assert_eq!(row.auto_layout().unwrap().align, CrossAlign::Center);
-    assert_eq!(row.auto_layout().unwrap().gap_mm, 1.5);
-    // Fit-frame text cannot hug and keeps fixed sizing.
-    assert!(t.element("text-1").unwrap().sizing.is_fixed());
+    assert_eq!(row.auto_layout().unwrap().align(), CrossAlign::Center);
+    assert_eq!(row.auto_layout().unwrap().gap(), 1.5);
+    // Fit-box text cannot hug and keeps its fixed size.
+    assert_eq!(
+        t.element("text-1").unwrap().size(),
+        Size::<SizeRule>::fixed(37.0, 8.0)
+    );
     assert_eq!(t.elements.len(), 2);
 
     // A single element needs no frame: nothing changes.
     let mut t = sample();
     let inverse = Command::AutoLayout {
         ids: vec!["qr-1".into()],
+        bounds: Vec::new(),
     }
     .apply(&mut t)
     .unwrap();
     assert_eq!(t, sample());
     assert_eq!(inverse, Command::Batch { commands: vec![] });
+
+    // A hugging text needs its resolved box.
+    let mut t = user_case();
+    t.elements[0].size = Size::both(FreeRule::hug());
+    let ids = vec!["text-1".to_owned(), "text-2".to_owned()];
+    assert_eq!(
+        propose_auto_layout(&t, &ids, &[]).unwrap_err().to_string(),
+        "[model error]: Missing bounds of `text-1`, size depends on layout"
+    );
+    let bounds = [ChildBounds {
+        id: "text-1".into(),
+        bounds: Bounds::new(2.0, 0.5, 15.0, 3.5),
+    }];
+    let p = propose_auto_layout(&t, &ids, &bounds).unwrap();
+    let frame = p.frame.unwrap();
+    assert_eq!(frame.as_ref().position(), Some(Point::new(2.0, 0.5)));
+    assert_eq!(
+        frame.node().auto_layout().unwrap().direction(),
+        LayoutDirection::Vertical
+    );
 }
 
 #[test]
@@ -648,187 +1121,207 @@ fn update_element_patches_nested_layout() {
             properties: props(v),
         }
         .apply(&mut t)
-        .unwrap();
-        t.element(&id).unwrap().auto_layout().cloned()
+        .map(|_| t.node(&id).unwrap().auto_layout().cloned().unwrap())
     };
-    let l = update(json!({"layout": {"gap_mm": 2.0, "direction": "vertical"}})).unwrap();
-    assert_eq!((l.gap_mm, l.direction), (2.0, LayoutDirection::Vertical));
-    let l = update(json!({"layout": {"padding": {"top_mm": 1.0}, "align": "baseline"}})).unwrap();
+    let l = update(json!({"layout": {"gap": 2.0, "direction": "vertical"}})).unwrap();
+    assert_eq!((l.gap(), l.direction()), (2.0, LayoutDirection::Vertical));
+    let l = update(json!({"layout": {"padding": {"top": 1.0}, "align": "end"}})).unwrap();
     assert_eq!(
-        (l.gap_mm, l.padding.top_mm, l.align),
-        (2.0, 1.0, CrossAlign::Baseline)
+        (l.gap(), l.padding().top, l.align()),
+        (2.0, 1.0, CrossAlign::End)
     );
-    assert!(update(json!({"layout": null})).is_none());
-    let l = update(json!({"layout": {}})).unwrap();
-    assert_eq!(l, AutoLayout::default());
+    // Baseline belongs to rows.
+    let err = update(json!({"layout": {"align": "baseline"}})).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown variant `baseline`"),
+        "{err}"
+    );
+    let l = update(json!({"layout": {"direction": "horizontal", "align": "baseline"}})).unwrap();
+    assert_eq!(l.align(), CrossAlign::Baseline);
+
+    // An empty frame may switch its layout through its kind.
+    let mut t = sample();
+    Command::UpdateElement {
+        id: "rect-1".into(),
+        properties: props(json!({"layout": {"direction": "vertical"}})),
+    }
+    .apply(&mut t)
+    .unwrap();
+    assert!(t.node("rect-1").unwrap().auto_layout().is_some());
 }
 
 #[test]
 fn walk_and_helpers() {
     let t = grouped();
-    let nodes: Vec<(&str, usize, Option<&str>)> = t
+    let nodes: Vec<(&str, usize, Option<&str>, Option<Point>)> = t
         .walk()
-        .map(|n| (n.element.id.as_str(), n.depth, n.parent))
+        .map(|n| (n.element.id(), n.depth, n.parent, n.absolute))
         .collect();
     assert_eq!(
         nodes,
         [
-            ("rect-1", 0, None),
-            ("qr-1", 0, None),
-            ("text-1", 0, None),
-            ("group-1", 0, None),
-            ("text-2", 1, Some("group-1")),
-            ("text-3", 1, Some("group-1")),
+            ("rect-1", 0, None, Some(Point::new(0.0, 0.0))),
+            ("qr-1", 0, None, Some(Point::new(0.5, 0.4))),
+            ("text-1", 0, None, Some(Point::new(11.0, 0.9))),
+            ("group-1", 0, None, Some(Point::new(20.1, 0.7))),
+            ("text-2", 1, Some("group-1"), None),
+            ("text-3", 1, Some("group-1"), None),
         ]
     );
-    let abs = t.absolute_bounds("text-3").unwrap();
-    assert!((abs.x - 30.4).abs() < 1e-9 && (abs.y - 0.8).abs() < 1e-9);
-    assert_eq!(t.origin(None).unwrap(), (0.0, 0.0));
-    assert_eq!(t.origin(Some("group-1")).unwrap(), (20.1, 0.7));
+    assert_eq!(t.origin(None).unwrap(), Some(Point::default()));
+    assert_eq!(
+        t.origin(Some("group-1")).unwrap(),
+        Some(Point::new(20.1, 0.7))
+    );
     assert!(t.parent_of("text-1").unwrap().is_none());
     assert!(t.parent_of("nope").is_err());
     assert_eq!(t.element_index("text-3").unwrap(), 1);
-    assert_eq!(t.siblings(Some("group-1")).unwrap().len(), 2);
-    assert!(t.siblings(Some("qr-1")).is_err());
+    assert_eq!(group_1(&t).len(), 2);
+    assert!(group_1(&t).is_auto());
+    assert!(t.children(Some("qr-1")).is_err());
     assert_eq!(
         t.next_element_id(&ElementKind::Text(TextProps::default())),
         "text-4"
     );
-    // Children lie inside their group; the extent counts top-level bounds.
-    assert_eq!(t.content_extent_mm(), 50.0);
+    // The extent counts top-level boxes.
+    assert_eq!(t.content_extent(), Some(50.0));
+    assert_eq!(t.element("text-2").unwrap().known_size(Axis::X), None);
+    assert_eq!(t.element("text-3").unwrap().known_size(Axis::X), Some(8.0));
+
+    let ft = free_grouped();
+    let abs = ft.absolute_position("text-3").unwrap();
+    assert!((abs.x - 30.4).abs() < 1e-9 && (abs.y - 0.8).abs() < 1e-9);
 
     let mut t = t;
-    t.element_mut("text-3").unwrap().name = Some("B".into());
-    assert_eq!(t.element("text-3").unwrap().name.as_deref(), Some("B"));
-    let mut roots = vec![group(
+    t.node_mut("text-3").unwrap().name = Some("B".into());
+    assert_eq!(t.element("text-3").unwrap().name(), Some("B"));
+    let mut roots = vec![frame(
         "x",
-        Bounds::new(0.0, 0.0, 1.0, 1.0),
-        None,
-        vec![text("y", "", Bounds::new(0.0, 0.0, 1.0, 1.0), None)],
+        Arrangement::Free {
+            children: vec![free(text("y", "", None), 0.0, 0.0, 1.0, 1.0)],
+        },
     )];
     t.assign_fresh_ids(&mut roots);
     assert_eq!(roots[0].id, "frame-1");
-    assert_eq!(roots[0].children[0].id, "text-4");
+    assert_eq!(roots[0].children().get(0).unwrap().id(), "text-4");
 }
 
 #[test]
-fn convert_scales_nested_bounds_and_layout() {
-    let mut t = grouped();
-    if let ElementKind::Frame(g) = &mut t.elements[3].kind {
-        g.stroke_mm = 0.2;
-        g.layout = Some(AutoLayout {
-            gap_mm: 1.0,
-            padding: Padding {
-                left_mm: 1.0,
-                ..Padding::default()
-            },
-            ..AutoLayout::default()
-        });
+fn convert_scales_nested_placements_and_layout() {
+    let mut t = free_grouped();
+    if let ElementKind::Frame(g) = &mut t.elements[3].node.kind {
+        g.stroke = Some(Stroke::new(0.2));
+        if let Arrangement::Free { children } = &mut g.arrangement {
+            children[0].size.width = FreeRule::Hug(Limits {
+                min: Some(2.0),
+                max: None,
+            });
+        }
     }
-    t.elements[3].children[0].sizing.width = SizeRule {
-        mode: SizeMode::Hug,
-        min_mm: Some(2.0),
-        max_mm: None,
-    };
-    let s = 18.0 / 9.88;
-    let out = convert_to_tape(&t, &TapeSpec::laminated(24.0, Color::White, Color::Black)).unwrap();
-    let ratio = out.absolute_bounds("text-3").unwrap().x / t.absolute_bounds("text-3").unwrap().x;
+    let tape = tape24();
+    let s = 18.06 / 9.87;
+    let out = convert_media(&t, &tape).unwrap();
+    let ratio =
+        out.absolute_position("text-3").unwrap().x / t.absolute_position("text-3").unwrap().x;
     assert!((ratio - s).abs() < 0.01, "{ratio}");
-    let ElementKind::Frame(g) = &out.elements[3].kind else {
+    let ElementKind::Frame(g) = &out.elements[3].node.kind else {
         panic!("expected frame");
     };
-    let l = g.layout.as_ref().unwrap();
-    assert!((l.gap_mm / 1.0 - ratio).abs() < 1e-9);
-    assert!((l.padding.left_mm - ratio).abs() < 1e-9);
-    assert!((g.stroke_mm / 0.2 - ratio).abs() < 1e-9);
-    let min = out.elements[3].children[0].sizing.width.min_mm.unwrap();
-    assert!((min / 2.0 - ratio).abs() < 1e-9);
+    assert!((g.stroke.unwrap().width / 0.2 - ratio).abs() < 1e-9);
+    let SizeRule::Hug(limits) = out.element("text-2").unwrap().size_rule(Axis::X) else {
+        panic!("expected hug");
+    };
+    assert!((limits.min.unwrap() / 2.0 - ratio).abs() < 1e-9);
+
+    let mut t = grouped();
+    Command::UpdateElement {
+        id: "group-1".into(),
+        properties: props(json!({"layout": {"gap": 1.0, "padding": {"left": 1.0}}})),
+    }
+    .apply(&mut t)
+    .unwrap();
+    let out = convert_media(&t, &tape).unwrap();
+    let l = out.node("group-1").unwrap().auto_layout().unwrap();
+    assert!((l.gap() - ratio).abs() < 1e-9);
+    assert!((l.padding().left - ratio).abs() < 1e-9);
+    let SizeRule::Fixed(w) = out.element("text-3").unwrap().size_rule(Axis::X) else {
+        panic!("expected fixed");
+    };
+    assert!((w / 8.0 - ratio).abs() < 1e-9);
 }
 
 #[test]
 fn serde_shapes() {
-    let mut g = group(
-        "group-1",
-        Bounds::new(1.0, 1.0, 20.0, 6.0),
-        Some(AutoLayout {
-            gap_mm: 1.0,
-            align: CrossAlign::Baseline,
-            ..AutoLayout::default()
-        }),
-        vec![text(
-            "text-1",
-            "a",
-            Bounds::new(0.0, 0.0, 5.0, 4.0),
-            Some(8.0),
-        )],
+    let g = free(
+        frame(
+            "group-1",
+            Arrangement::Auto {
+                layout: AutoLayout::row(1.0, Justify::Start, RowAlign::Baseline),
+                children: vec![auto(text("text-1", "a", Some(8.0)), hug())],
+            },
+        ),
+        1.0,
+        1.0,
+        20.0,
+        6.0,
     );
-    g.sizing.width.mode = SizeMode::Hug;
-    g.children[0].sizing = Sizing::hug();
     let v = serde_json::to_value(&g).unwrap();
-    assert_eq!(v["sizing"], json!({"width": {"mode": "hug"}}));
+    assert_eq!(v["position"], json!({"x": 1.0, "y": 1.0}));
+    assert_eq!(v["size"], json!({"width": 20.0, "height": 6.0}));
     assert_eq!(
         v["kind"],
         json!({
             "type": "frame",
+            "fill": false,
+            "corner_radius": 0.0,
             "layout": {
                 "direction": "horizontal",
-                "gap_mm": 1.0,
-                "padding": {"left_mm": 0.0, "right_mm": 0.0, "top_mm": 0.0, "bottom_mm": 0.0},
+                "gap": 1.0,
                 "justify": "start",
                 "align": "baseline"
             },
-            "stroke_mm": 0.0,
-            "fill": false,
-            "corner_radius_mm": 0.0
+            "children": [{
+                "id": "text-1",
+                "size": {"width": {"mode": "hug"}, "height": {"mode": "hug"}},
+                "kind": {
+                    "type": "text",
+                    "content": "a",
+                    "font": {"family": "sans-serif", "weight": 400, "italic": false},
+                    "size": 8.0,
+                    "align": {"horizontal": "left", "vertical": "center"},
+                    "line_spacing": 1.0
+                }
+            }]
         })
     );
-    assert_eq!(
-        v["children"][0]["sizing"],
-        json!({"width": {"mode": "hug"}, "height": {"mode": "hug"}})
-    );
-    assert!(v["children"][0].get("children").is_none());
-    let back: Element = serde_json::from_value(v).unwrap();
+    let back: FreeChild = serde_json::from_value(v).unwrap();
     assert_eq!(back, g);
 
-    // Defaults: `{}` layout, bare frame, sizing with limits.
-    let e: Element = serde_json::from_value(json!({
-        "id": "frame-2",
-        "bounds": {"x": 0, "y": 0, "w": 1, "h": 1},
-        "sizing": {"height": {"mode": "fill", "max_mm": 5}},
-        "kind": {"type": "frame", "layout": {}}
-    }))
-    .unwrap();
-    assert_eq!(e.auto_layout(), Some(&AutoLayout::default()));
-    assert_eq!(e.sizing.width, SizeRule::default());
-    assert_eq!(e.sizing.height.max_mm, Some(5.0));
-    assert!(e.children.is_empty());
-    assert!(
-        serde_json::from_value::<Element>(json!({
-            "id": "g", "bounds": {"x": 0, "y": 0, "w": 1, "h": 1},
-            "kind": {"type": "frame", "layout": {"gapmm": 1}}
-        }))
-        .is_err()
-    );
-
-    // A bare frame is an invisible container: no outline, no fill.
+    // A bare frame is an invisible container: no outline, no fill, no
+    // children, which stay out of the file.
     let bare: ElementKind = serde_json::from_value(json!({"type": "frame"})).unwrap();
     assert_eq!(bare, ElementKind::Frame(FrameProps::default()));
-    let ElementKind::Frame(f) = &bare else {
-        panic!("expected frame");
-    };
-    assert_eq!((f.stroke_mm, f.fill, &f.layout), (0.0, false, &None));
+    assert!(bare.children().is_empty());
+    assert!(
+        serde_json::to_value(&bare)
+            .unwrap()
+            .get("children")
+            .is_none()
+    );
+    let rect = serde_json::to_value(ElementKind::Frame(FrameProps::rectangle())).unwrap();
+    assert_eq!(rect["stroke"], json!({"width": 0.3}));
+    // A layout needs its direction.
+    assert!(serde_json::from_value::<ElementKind>(json!({"type": "frame", "layout": {}})).is_err());
 
-    let mut t = grouped();
-    t.elements[3].sizing = Sizing::hug();
-    let text = serde_json::to_string(&t).unwrap();
-    assert_eq!(serde_json::from_str::<Template>(&text).unwrap(), t);
+    let text = serde_json::to_string(&grouped()).unwrap();
+    assert_eq!(serde_json::from_str::<Template>(&text).unwrap(), grouped());
 }
 
 #[test]
 fn binding_reaches_nested_elements() {
     let t = grouped();
     let bound = bind(&t, &Map::new()).unwrap();
-    let ElementKind::Text(text) = &bound.template.element("text-2").unwrap().kind else {
+    let ElementKind::Text(text) = &bound.template.node("text-2").unwrap().kind else {
         panic!("expected text");
     };
     assert_eq!(text.content, "Ada Lovelace");
@@ -836,9 +1329,16 @@ fn binding_reaches_nested_elements() {
     assert!(names.contains_key("text-2"));
 }
 
+/// Returns 24 mm Brother tape at 180 dpi.
+fn tape24() -> Media {
+    Media::Tape(
+        TapeMedia::brother(Cassette::laminated(24.0, Color::White, Color::Black), 180).unwrap(),
+    )
+}
+
 fn outside_area(t: &Template) -> Vec<String> {
     let p = pt_p750w();
-    validate(t, &p, Some(&t.tape))
+    validate(t, &p, Some(&t.media.as_tape().unwrap().cassette()))
         .into_iter()
         .filter(|i| i.code == IssueCode::OutsidePrintableArea)
         .filter_map(|i| i.element_id)
@@ -846,50 +1346,32 @@ fn outside_area(t: &Template) -> Vec<String> {
 }
 
 #[test]
-fn layout_placed_elements_skip_stored_position_checks() {
+fn printable_area_of_free_chains() {
+    // Children of a free frame are checked at their label position.
+    let mut t = free_grouped();
+    assert_eq!(outside_area(&t), Vec::<String>::new());
+    if let ElementKind::Frame(f) = &mut t.elements[3].node.kind
+        && let Arrangement::Free { children } = &mut f.arrangement
+    {
+        children[0].position.y = 6.0;
+    }
+    assert_eq!(outside_area(&t), ["text-2"]);
+
+    // Below an auto-layout frame only the renderer knows positions.
     let mut t = grouped();
-    // Stored bottom edge 0.7 + 12.0 + 4.0 lies far beyond the printable height.
-    t.elements[3].children[0].bounds.y = 12.0;
-    assert_eq!(outside_area(&t), Vec::<String>::new());
-
-    // Nested below a plain frame, the position still follows the layout.
-    let inner = group(
-        "inner",
-        Bounds::new(0.0, 0.0, 5.0, 4.0),
-        None,
-        vec![text("deep", "x", Bounds::new(0.0, 15.0, 2.0, 2.0), None)],
-    );
-    t.elements[3].children.push(inner);
-    assert_eq!(outside_area(&t), Vec::<String>::new());
-
-    // The layout frame itself is placed by its stored bounds.
-    t.elements[3].bounds.y = 12.0;
+    t.elements[3].position.y = 12.0;
     assert_eq!(outside_area(&t), ["group-1"]);
 
-    // A fixed top-level element beyond the height is still reported.
+    // Hug axes skip the far edge; hug without natural size acts as fixed.
     let mut t = grouped();
-    t.elements[2].bounds.y = 12.0;
-    assert_eq!(outside_area(&t), ["text-1"]);
-}
-
-#[test]
-fn hug_axes_skip_stored_size_checks() {
-    let mut t = grouped();
-    t.elements[3].bounds.h = 50.0;
+    t.elements[3].size.height = FreeRule::Fixed(50.0);
     assert_eq!(outside_area(&t), ["group-1"]);
-    t.elements[3].sizing.height.mode = SizeMode::Hug;
+    t.elements[3].size.height = FreeRule::hug();
     assert_eq!(outside_area(&t), Vec::<String>::new());
-
-    // The stored width of a hugging top-level frame is stale as well, and a
-    // zero size on a hug axis is no invalid size.
-    t.elements[3].bounds.w = 0.0;
-    t.elements[3].sizing.width.mode = SizeMode::Hug;
-    let issues = validate(&t, &pt_p750w(), Some(&t.tape));
-    assert!(issues.iter().all(|i| i.code != IssueCode::InvalidSize));
-
-    // Hug on an element without natural size acts as fixed.
-    t.elements[0].bounds.h = 50.0;
-    t.elements[0].sizing.height.mode = SizeMode::Hug;
+    t.elements[0].size.height = FreeRule::Hug(Limits {
+        min: Some(50.0),
+        max: None,
+    });
     assert_eq!(outside_area(&t), ["rect-1"]);
 }
 
@@ -897,28 +1379,24 @@ fn hug_axes_skip_stored_size_checks() {
 fn validation_of_the_tree() {
     let p = pt_p750w();
     let t = grouped();
-    let issues = validate(&t, &p, Some(&t.tape));
+    let issues = validate(&t, &p, Some(&t.media.as_tape().unwrap().cassette()));
     assert!(issues.is_empty(), "{issues:#?}");
 
     let mut t = grouped();
-    // The group has an auto layout, so the stale stored y of its child is a
-    // hint and raises no outside-area error.
-    t.elements[3].children[0].bounds.y = 6.0;
-    t.elements[3].children[1].id = "text-1".into();
-    t.elements[3].bounds.rotation = Rotation::R90;
-    t.elements[1]
-        .children
-        .push(text("text-8", "", Bounds::new(0.0, 0.0, 1.0, 1.0), None));
-    t.elements[1].sizing.width.mode = SizeMode::Hug;
-    // An empty frame has no content size to hug.
-    t.elements[0].sizing.height.mode = SizeMode::Hug;
-    t.elements[2].sizing.height.mode = SizeMode::Fill;
-    t.elements[3].children[0].sizing.width = SizeRule {
-        mode: SizeMode::Fill,
-        min_mm: Some(3.0),
-        max_mm: Some(2.0),
-    };
-    let issues = validate(&t, &p, Some(&t.tape));
+    if let ElementKind::Frame(f) = &mut t.elements[3].node.kind
+        && let Arrangement::Auto { children, .. } = &mut f.arrangement
+    {
+        children[1].node.id = "text-1".into();
+        children[0].size.width = SizeRule::Fill(Limits {
+            min: Some(3.0),
+            max: Some(2.0),
+        });
+    }
+    // Neither the QR code in fit box nor an empty frame has a natural size.
+    t.elements[1].size.width = FreeRule::hug();
+    t.elements[0].size.height = FreeRule::hug();
+    t.elements[2].size.width = FreeRule::Fixed(-1.0);
+    let issues = validate(&t, &p, Some(&t.media.as_tape().unwrap().cassette()));
     let mut found: Vec<(IssueCode, Severity, Option<&str>, &str)> = issues
         .iter()
         .map(|i| {
@@ -933,12 +1411,6 @@ fn validation_of_the_tree() {
     found.sort();
     let mut expected = vec![
         (
-            IssueCode::InvalidNesting,
-            Severity::Error,
-            Some("qr-1"),
-            "Invalid children of qr `qr-1`, expected frame",
-        ),
-        (
             IssueCode::IneffectiveSizing,
             Severity::Warning,
             Some("rect-1"),
@@ -951,22 +1423,16 @@ fn validation_of_the_tree() {
             "Ineffective width hug in `qr-1`: qr without natural size, acts as fixed",
         ),
         (
-            IssueCode::IneffectiveSizing,
-            Severity::Warning,
-            Some("text-1"),
-            "Ineffective height fill in `text-1`: parent without auto layout, acts as fixed",
-        ),
-        (
             IssueCode::DuplicateElementId,
             Severity::Error,
             Some("text-1"),
             "Duplicate element id `text-1`",
         ),
         (
-            IssueCode::InvalidProperty,
+            IssueCode::InvalidSize,
             Severity::Error,
-            Some("group-1"),
-            "Invalid rotation of frame `group-1`, expected r0",
+            Some("text-1"),
+            "Invalid width of `text-1`: -1.00 mm, expected positive",
         ),
         (
             IssueCode::InvalidProperty,
@@ -982,11 +1448,17 @@ fn validation_of_the_tree() {
     let schema = serde_json::to_string(&template_schema()).unwrap();
     for name in [
         "children",
-        "sizing",
+        "position",
         "space_between",
         "baseline",
-        "top_mm",
         "fill",
+        "fit_box",
+        "corner_radius",
+        "when_missing",
+        "enforce",
+        "printable",
+        "brother_ptouch",
+        "orientation",
     ] {
         assert!(schema.contains(name), "{name}");
     }
@@ -997,7 +1469,12 @@ fn validation_of_the_tree() {
         "ungroup",
         "auto_layout",
         "move_to_parent",
-        "set_sizing",
+        "set_size",
+        "set_position",
+        "set_layout",
+        "update_media",
+        "set_media",
+        "convert_media",
     ] {
         assert!(schema.contains(op), "{op}");
     }

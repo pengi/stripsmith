@@ -230,7 +230,7 @@ mod tests {
             asset: asset.into(),
             fit,
             dither,
-            invert: false,
+            ..ImageProps::default()
         }
     }
 

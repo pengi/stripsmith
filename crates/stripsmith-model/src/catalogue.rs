@@ -9,7 +9,7 @@
 
 use crate::product::TapeProduct;
 use crate::profile::DeviceProfile;
-use crate::tape::{Color, MediaKind, TapeFamily, TapeSpec, widths_match};
+use crate::tape::{Cassette, Color, MaterialType, TapeFamily, widths_match};
 
 /// Distances closer than this count as a tie when picking the closest
 /// width; tube widths such as 5.8 and 8.8 mm do not subtract exactly.
@@ -18,7 +18,7 @@ const TIE_MM: f64 = 1e-9;
 /// One media kind of the type list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeChoice {
-    pub media: MediaKind,
+    pub media: MaterialType,
     /// Products of the media kind, variants included.
     pub products: usize,
     /// Narrowest and widest catalogue width, mm; `None` outside the
@@ -77,7 +77,7 @@ impl<'a> TapeChoices<'a> {
 
     /// Returns the media kinds in catalogue order, then the media of
     /// `current` when no product has it.
-    pub fn types(&self, current: &TapeSpec) -> Vec<TypeChoice> {
+    pub fn types(&self, current: &Cassette) -> Vec<TypeChoice> {
         let mut out: Vec<TypeChoice> = Vec::new();
         for p in self.products {
             match out.iter_mut().find(|t| t.media == p.media) {
@@ -96,9 +96,9 @@ impl<'a> TapeChoices<'a> {
                 }),
             }
         }
-        if !out.iter().any(|t| t.media == current.media) {
+        if !out.iter().any(|t| t.media == current.material.r#type) {
             out.push(TypeChoice {
-                media: current.media.clone(),
+                media: current.material.r#type.clone(),
                 products: 0,
                 width_range_mm: None,
                 in_catalogue: false,
@@ -109,18 +109,18 @@ impl<'a> TapeChoices<'a> {
 
     /// Returns the widths of the media of `current`, narrow to wide,
     /// including the width of `current` when no product has it.
-    pub fn widths(&self, current: &TapeSpec) -> Vec<WidthChoice> {
-        let mut widths = self.catalogue_widths(&current.media);
-        if !widths.iter().any(|w| widths_match(*w, current.width_mm)) {
-            widths.push(current.width_mm);
+    pub fn widths(&self, current: &Cassette) -> Vec<WidthChoice> {
+        let mut widths = self.catalogue_widths(&current.material.r#type);
+        if !widths.iter().any(|w| widths_match(*w, current.size)) {
+            widths.push(current.size);
             widths.sort_by(f64::total_cmp);
         }
         widths
             .into_iter()
             .map(|width_mm| {
-                let colours = self.pairs(&current.media, width_mm).len();
-                let spec = TapeSpec {
-                    width_mm,
+                let colours = self.pairs(&current.material.r#type, width_mm).len();
+                let spec = Cassette {
+                    size: width_mm,
                     ..current.clone()
                 };
                 WidthChoice {
@@ -136,15 +136,16 @@ impl<'a> TapeChoices<'a> {
     /// Returns the colour pairs of the media and width of `current` in
     /// catalogue order, then the pair of `current` when no product of
     /// that media and width has it.
-    pub fn colours(&self, current: &TapeSpec) -> Vec<ColourChoice> {
-        let mut out = self.pairs(&current.media, current.width_mm);
+    pub fn colours(&self, current: &Cassette) -> Vec<ColourChoice> {
+        let m = &current.material;
+        let mut out = self.pairs(&m.r#type, current.size);
         if !out
             .iter()
-            .any(|c| c.text_color == current.text_color && c.tape_color == current.tape_color)
+            .any(|c| c.text_color == m.text_color && c.tape_color == m.color)
         {
             out.push(ColourChoice {
-                text_color: current.text_color.clone(),
-                tape_color: current.tape_color.clone(),
+                text_color: m.text_color.clone(),
+                tape_color: m.color.clone(),
                 codes: Vec::new(),
                 in_catalogue: false,
             });
@@ -153,14 +154,14 @@ impl<'a> TapeChoices<'a> {
     }
 
     /// Returns the products that hold `spec`, in catalogue order.
-    pub fn matching(&self, spec: &TapeSpec) -> Vec<&'a TapeProduct> {
+    pub fn matching(&self, spec: &Cassette) -> Vec<&'a TapeProduct> {
         self.products.iter().filter(|p| p.matches(spec)).collect()
     }
 
     /// Returns the colour pair offered first for a media kind and width:
     /// black on white when offered, else the first pair in catalogue
     /// order; `None` when no product has the media and width.
-    pub fn default_colours(&self, media: &MediaKind, width_mm: f64) -> Option<(Color, Color)> {
+    pub fn default_colours(&self, media: &MaterialType, width_mm: f64) -> Option<(Color, Color)> {
         let pairs = self.pairs(media, width_mm);
         pairs
             .iter()
@@ -175,16 +176,14 @@ impl<'a> TapeChoices<'a> {
     /// colours when offered there, else the default colours. A media kind
     /// without products keeps width and colours; the current media returns
     /// `spec` unchanged.
-    pub fn with_type(&self, spec: &TapeSpec, media: &MediaKind) -> TapeSpec {
-        if *media == spec.media {
+    pub fn with_type(&self, spec: &Cassette, media: &MaterialType) -> Cassette {
+        if *media == spec.material.r#type {
             return spec.clone();
         }
-        let moved = TapeSpec {
-            media: media.clone(),
-            ..spec.clone()
-        };
-        match self.closest_width(media, spec.width_mm) {
-            Some(width_mm) => self.fit_colours(TapeSpec { width_mm, ..moved }),
+        let mut moved = spec.clone();
+        moved.material.r#type = media.clone();
+        match self.closest_width(media, spec.size) {
+            Some(size) => self.fit_colours(Cassette { size, ..moved }),
             None => moved,
         }
     }
@@ -192,12 +191,12 @@ impl<'a> TapeChoices<'a> {
     /// Returns `spec` at width `width_mm`, with the current colours when
     /// the media offers them at that width, else the default colours. The
     /// current width returns `spec` unchanged.
-    pub fn with_width(&self, spec: &TapeSpec, width_mm: f64) -> TapeSpec {
-        if widths_match(width_mm, spec.width_mm) {
+    pub fn with_width(&self, spec: &Cassette, width_mm: f64) -> Cassette {
+        if widths_match(width_mm, spec.size) {
             return spec.clone();
         }
-        self.fit_colours(TapeSpec {
-            width_mm,
+        self.fit_colours(Cassette {
+            size: width_mm,
             ..spec.clone()
         })
     }
@@ -205,26 +204,21 @@ impl<'a> TapeChoices<'a> {
     /// Returns `spec` with the default colours of its media and width when
     /// those do not offer its colours; unchanged when no product has the
     /// media and width.
-    fn fit_colours(&self, spec: TapeSpec) -> TapeSpec {
+    fn fit_colours(&self, mut spec: Cassette) -> Cassette {
+        let m = &spec.material;
         let offered = self
-            .of_width(&spec.media, spec.width_mm)
-            .any(|p| p.text_color == spec.text_color && p.tape_color == spec.tape_color);
-        if offered {
-            return spec;
+            .of_width(&m.r#type, spec.size)
+            .any(|p| p.text_color == m.text_color && p.tape_color == m.color);
+        if !offered && let Some((text_color, color)) = self.default_colours(&m.r#type, spec.size) {
+            spec.material.text_color = text_color;
+            spec.material.color = color;
         }
-        match self.default_colours(&spec.media, spec.width_mm) {
-            Some((text_color, tape_color)) => TapeSpec {
-                text_color,
-                tape_color,
-                ..spec
-            },
-            None => spec,
-        }
+        spec
     }
 
     /// Returns the catalogue width of `media` closest to `width_mm`, the
     /// narrower one on a tie.
-    fn closest_width(&self, media: &MediaKind, width_mm: f64) -> Option<f64> {
+    fn closest_width(&self, media: &MaterialType, width_mm: f64) -> Option<f64> {
         let mut best: Option<(f64, f64)> = None;
         // Ascending order: a later width wins only when strictly closer.
         for w in self.catalogue_widths(media) {
@@ -237,7 +231,7 @@ impl<'a> TapeChoices<'a> {
     }
 
     /// Returns the distinct catalogue widths of `media`, ascending.
-    fn catalogue_widths(&self, media: &MediaKind) -> Vec<f64> {
+    fn catalogue_widths(&self, media: &MaterialType) -> Vec<f64> {
         let mut out: Vec<f64> = Vec::new();
         for p in self.products.iter().filter(|p| p.media == *media) {
             if !out.iter().any(|w| widths_match(*w, p.width_mm)) {
@@ -250,7 +244,7 @@ impl<'a> TapeChoices<'a> {
 
     /// Returns the colour pairs the catalogue offers for a media kind and
     /// width, in catalogue order.
-    fn pairs(&self, media: &MediaKind, width_mm: f64) -> Vec<ColourChoice> {
+    fn pairs(&self, media: &MaterialType, width_mm: f64) -> Vec<ColourChoice> {
         let mut out: Vec<ColourChoice> = Vec::new();
         for p in self.of_width(media, width_mm) {
             match out
@@ -271,7 +265,7 @@ impl<'a> TapeChoices<'a> {
 
     fn of_width<'b>(
         &self,
-        media: &'b MediaKind,
+        media: &'b MaterialType,
         width_mm: f64,
     ) -> impl Iterator<Item = &'a TapeProduct> + use<'a, 'b> {
         self.products
@@ -281,12 +275,11 @@ impl<'a> TapeChoices<'a> {
 }
 
 /// Returns `spec` with text colour `text` and tape colour `tape`.
-pub fn with_colours(spec: &TapeSpec, text: Color, tape: Color) -> TapeSpec {
-    TapeSpec {
-        text_color: text,
-        tape_color: tape,
-        ..spec.clone()
-    }
+pub fn with_colours(spec: &Cassette, text: Color, tape: Color) -> Cassette {
+    let mut out = spec.clone();
+    out.material.text_color = text;
+    out.material.color = tape;
+    out
 }
 
 /// Returns why the device cannot print `tape`, `None` when it can.
@@ -295,7 +288,7 @@ pub fn with_colours(spec: &TapeSpec, text: Color, tape: Color) -> TapeSpec {
 pub fn unprintable_reason(
     profile: Option<&DeviceProfile>,
     target: &str,
-    tape: &TapeSpec,
+    tape: &Cassette,
 ) -> Option<String> {
     let Some(profile) = profile else {
         return Some("Unknown device".to_owned());
@@ -303,9 +296,9 @@ pub fn unprintable_reason(
     if profile.supports_tape(tape) {
         return None;
     }
-    Some(match tape.media.family() {
-        TapeFamily::Tape => format!("{} mm tape not supported by {target}", tape.width_mm),
-        family => format!("{} mm {family} not supported by {target}", tape.width_mm),
+    Some(match tape.family() {
+        TapeFamily::Tape => format!("{} mm tape not supported by {target}", tape.size),
+        family => format!("{} mm {family} not supported by {target}", tape.size),
     })
 }
 
@@ -314,23 +307,26 @@ mod tests {
     use super::*;
     use crate::product::builtin_products;
     use crate::profile::pt_p750w;
+    use crate::tape::Material;
 
-    fn spec(media: MediaKind, width_mm: f64, text: Color, tape: Color) -> TapeSpec {
-        TapeSpec {
-            width_mm,
-            media,
-            tape_color: tape,
-            text_color: text,
+    fn spec(media: MaterialType, width_mm: f64, text: Color, tape: Color) -> Cassette {
+        Cassette {
+            size: width_mm,
+            material: Material {
+                r#type: media,
+                color: tape,
+                text_color: text,
+            },
         }
     }
 
-    fn lam(width_mm: f64, text: Color, tape: Color) -> TapeSpec {
-        spec(MediaKind::Laminated, width_mm, text, tape)
+    fn lam(width_mm: f64, text: Color, tape: Color) -> Cassette {
+        spec(MaterialType::Laminated, width_mm, text, tape)
     }
 
     fn product(
         code: &str,
-        media: MediaKind,
+        media: MaterialType,
         width_mm: f64,
         text: Color,
         tape: Color,
@@ -342,10 +338,13 @@ mod tests {
     fn types_follow_catalogue_order() {
         let all = builtin_products();
         let c = TapeChoices::new(&all, None, "x");
-        let types = c.types(&TapeSpec::default());
-        assert_eq!(types[0].media, MediaKind::Laminated);
+        let types = c.types(&Cassette::default());
+        assert_eq!(types[0].media, MaterialType::Laminated);
         assert!(types.iter().all(|t| t.in_catalogue));
-        let fabric = types.iter().find(|t| t.media == MediaKind::Fabric).unwrap();
+        let fabric = types
+            .iter()
+            .find(|t| t.media == MaterialType::Fabric)
+            .unwrap();
         assert_eq!(
             (fabric.products, fabric.width_range_mm),
             (2, Some((12.0, 18.0)))
@@ -362,7 +361,7 @@ mod tests {
         let all = builtin_products();
         let p = pt_p750w();
         let c = TapeChoices::new(&all, Some(&p), "PT-P750W");
-        let widths = c.widths(&TapeSpec::default());
+        let widths = c.widths(&Cassette::default());
         let mm: Vec<f64> = widths.iter().map(|w| w.width_mm).collect();
         assert_eq!(mm, [6.0, 9.0, 12.0, 18.0, 24.0, 36.0]);
         assert!(widths.iter().all(|w| w.in_catalogue && w.colours > 0));
@@ -376,7 +375,7 @@ mod tests {
         let unknown = TapeChoices::new(&all, None, "x");
         assert!(
             unknown
-                .widths(&TapeSpec::default())
+                .widths(&Cassette::default())
                 .iter()
                 .all(|w| w.unprintable.as_deref() == Some("Unknown device"))
         );
@@ -385,7 +384,12 @@ mod tests {
     #[test]
     fn unprintable_tubes_name_their_family() {
         let p = pt_p750w();
-        let tube = spec(MediaKind::HeatShrink3To1, 31.0, Color::Black, Color::White);
+        let tube = spec(
+            MaterialType::HeatShrink3To1,
+            31.0,
+            Color::Black,
+            Color::White,
+        );
         assert_eq!(
             unprintable_reason(Some(&p), "PT-P750W", &tube).as_deref(),
             Some("31 mm heat-shrink tube 3:1 not supported by PT-P750W")
@@ -398,8 +402,8 @@ mod tests {
         let c = TapeChoices::new(&all, None, "x");
         let yellow = lam(12.0, Color::Black, Color::Yellow);
         assert_eq!(
-            c.with_type(&yellow, &MediaKind::FlexibleId),
-            spec(MediaKind::FlexibleId, 12.0, Color::Black, Color::Yellow)
+            c.with_type(&yellow, &MaterialType::FlexibleId),
+            spec(MaterialType::FlexibleId, 12.0, Color::Black, Color::Yellow)
         );
     }
 
@@ -411,49 +415,51 @@ mod tests {
         assert_eq!(
             c.with_type(
                 &lam(12.0, Color::Black, Color::Yellow),
-                &MediaKind::HeatShrink
+                &MaterialType::HeatShrink
             ),
-            spec(MediaKind::HeatShrink, 11.7, Color::Black, Color::White)
+            spec(MaterialType::HeatShrink, 11.7, Color::Black, Color::White)
         );
         // Fabric lacks black on white: the first pair in catalogue order.
         assert_eq!(
-            c.with_type(&TapeSpec::default(), &MediaKind::Fabric),
-            spec(MediaKind::Fabric, 12.0, Color::Blue, Color::White)
+            c.with_type(&Cassette::default(), &MaterialType::Fabric),
+            spec(MaterialType::Fabric, 12.0, Color::Blue, Color::White)
         );
         assert_eq!(
-            c.default_colours(&MediaKind::Fabric, 18.0),
+            c.default_colours(&MaterialType::Fabric, 18.0),
             Some((Color::Blue, Color::White))
         );
-        assert_eq!(c.default_colours(&MediaKind::Fabric, 24.0), None);
+        assert_eq!(c.default_colours(&MaterialType::Fabric, 24.0), None);
     }
 
     #[test]
     fn type_change_takes_closest_width_narrower_on_tie() {
-        let nl = MediaKind::NonLaminated;
+        let nl = MaterialType::NonLaminated;
         let all = vec![
             product("A-12", nl.clone(), 12.0, Color::Black, Color::White),
             product("A-9", nl.clone(), 9.0, Color::Black, Color::White),
-            product("B-6", MediaKind::Laminated, 6.0, Color::Black, Color::White),
+            product(
+                "B-6",
+                MaterialType::Laminated,
+                6.0,
+                Color::Black,
+                Color::White,
+            ),
         ];
         let c = TapeChoices::new(&all, None, "x");
-        let width = |w| {
-            c.with_type(&lam(w, Color::Black, Color::White), &nl)
-                .width_mm
-        };
+        let width = |w| c.with_type(&lam(w, Color::Black, Color::White), &nl).size;
         assert_eq!(width(10.5), 9.0);
         assert_eq!(width(10.6), 12.0);
         assert_eq!(width(36.0), 12.0);
         assert_eq!(width(3.5), 9.0);
         // Tube widths whose distances do not subtract exactly still tie.
-        let hs = MediaKind::HeatShrink;
+        let hs = MaterialType::HeatShrink;
         let tubes = vec![
             product("T-8", hs.clone(), 8.8, Color::Black, Color::White),
             product("T-5", hs.clone(), 5.8, Color::Black, Color::White),
         ];
         let c = TapeChoices::new(&tubes, None, "x");
         assert_eq!(
-            c.with_type(&lam(7.3, Color::Black, Color::White), &hs)
-                .width_mm,
+            c.with_type(&lam(7.3, Color::Black, Color::White), &hs).size,
             5.8
         );
     }
@@ -473,17 +479,17 @@ mod tests {
             c.with_width(&blue, 6.0),
             lam(6.0, Color::Black, Color::White)
         );
-        let fabric = spec(MediaKind::Fabric, 12.0, Color::Black, Color::White);
+        let fabric = spec(MaterialType::Fabric, 12.0, Color::Black, Color::White);
         assert_eq!(
             c.with_width(&fabric, 18.0),
-            spec(MediaKind::Fabric, 18.0, Color::Blue, Color::White)
+            spec(MaterialType::Fabric, 18.0, Color::Blue, Color::White)
         );
     }
 
     #[test]
     fn colour_change_sets_pair() {
         assert_eq!(
-            with_colours(&TapeSpec::default(), Color::White, Color::Blue),
+            with_colours(&Cassette::default(), Color::White, Color::Blue),
             lam(12.0, Color::White, Color::Blue)
         );
     }
@@ -529,7 +535,7 @@ mod tests {
         assert!(!colours[0].in_catalogue && colours[0].codes.is_empty());
         assert!(c.matching(&odd).is_empty());
         // Re-picking the current values changes nothing.
-        assert_eq!(c.with_type(&odd, &MediaKind::Laminated), odd);
+        assert_eq!(c.with_type(&odd, &MaterialType::Laminated), odd);
         assert_eq!(c.with_width(&odd, 3.5), odd);
 
         // A pair missing at a catalogue width is listed last.
@@ -542,7 +548,7 @@ mod tests {
         );
         assert!(colours[..colours.len() - 1].iter().all(|r| r.in_catalogue));
 
-        let paper = MediaKind::Other("paper".into());
+        let paper = MaterialType::Paper;
         let types = c.types(&spec(paper.clone(), 12.0, Color::Black, Color::White));
         let last = types.last().unwrap();
         assert_eq!(
@@ -560,7 +566,7 @@ mod tests {
     fn type_without_products_keeps_width_and_colours() {
         let all = builtin_products();
         let c = TapeChoices::new(&all, None, "x");
-        let paper = MediaKind::Other("paper".into());
+        let paper = MaterialType::Paper;
         let odd = lam(10.0, Color::Red, Color::Pink);
         assert_eq!(
             c.with_type(&odd, &paper),
@@ -570,7 +576,7 @@ mod tests {
         assert_eq!(
             c.with_type(
                 &spec(paper, 10.0, Color::Red, Color::Pink),
-                &MediaKind::Laminated
+                &MaterialType::Laminated
             ),
             lam(9.0, Color::Black, Color::White)
         );

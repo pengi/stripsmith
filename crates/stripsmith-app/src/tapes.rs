@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use stripsmith_model::{Color, MediaKind, ProductCatalogue, ProductVariant, TapeProduct};
+use stripsmith_model::{Color, MaterialType, ProductCatalogue, ProductVariant, TapeProduct};
 
 use crate::error::{AppError, Result};
 use crate::state::config_dir;
@@ -36,7 +36,7 @@ struct TapesFile {
 struct UserTape {
     code: String,
     width_mm: f64,
-    media: MediaKind,
+    media: MaterialType,
     tape_color: Color,
     text_color: Color,
     #[serde(default)]
@@ -166,7 +166,7 @@ mod tests {
             err(&entry("X", "-1", "laminated")),
             "[config error]: Invalid `tapes.toml`: Invalid width -1 mm of `X`, expected positive"
         );
-        assert!(err(&entry("X", "9", "paper")).contains("unknown variant `paper`"));
+        assert!(err(&entry("X", "9", "vinyl")).contains("unknown variant `vinyl`"));
         let twice = format!(
             "{}{}",
             entry("X-1", "9", "laminated"),

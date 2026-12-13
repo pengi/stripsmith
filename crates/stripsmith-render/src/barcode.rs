@@ -6,8 +6,8 @@ use rxing::oned::{
 };
 use rxing::{BarcodeFormat, EncodeHints, Exceptions, MultiFormatWriter, Writer};
 use stripsmith_model::{
-    AlignH, AlignV, BarcodeProps, FontRef, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE, QrEcc, QrProps,
-    Symbology,
+    AlignH, AlignV, BarcodeProps, FontRef, ModuleSize, QR_MAX_MODULE_SIZE, QR_MAX_QUIET_ZONE,
+    QrEcc, QrProps, Symbology,
 };
 
 use crate::facts::{BarcodeFacts, QrFacts, round2};
@@ -279,15 +279,18 @@ fn qr_quiet_zone(props: &QrProps) -> usize {
 
 /// Returns a fixed module size in dots, clamped like the quiet zone.
 fn qr_module_dots(dots: u8) -> usize {
-    usize::from(dots.clamp(1, QR_MAX_MODULE_DOTS))
+    usize::from(dots.clamp(1, QR_MAX_MODULE_SIZE))
 }
 
 /// Returns the side in dots of a QR code with a fixed module size, quiet
-/// zone included, as [`draw_qr`] draws it; `None` without `module_dots`
-/// and for data that does not encode.
+/// zone included, as [`draw_qr`] draws it; `None` for a module size that
+/// fits the box and for data that does not encode.
 pub(crate) fn qr_side_dots(props: &QrProps) -> Option<usize> {
-    let module = qr_module_dots(props.module_dots?);
-    let matrix = encode_qr(&props.data, props.ecc).ok()?;
+    let ModuleSize::Fixed(dots) = props.module_size else {
+        return None;
+    };
+    let module = qr_module_dots(dots);
+    let matrix = encode_qr(&props.data, props.error_correction).ok()?;
     Some((matrix.len() + 2 * qr_quiet_zone(props)) * module)
 }
 
@@ -297,7 +300,7 @@ pub(crate) fn draw_qr(
     dots_per_mm: f64,
     id: &str,
 ) -> Result<(Option<Note>, QrFacts), Failure<QrFacts>> {
-    let matrix = encode_qr(&props.data, props.ecc).map_err(|reason| {
+    let matrix = encode_qr(&props.data, props.error_correction).map_err(|reason| {
         (
             (
                 RenderIssueCode::InvalidBarcodeData,
@@ -317,8 +320,8 @@ pub(crate) fn draw_qr(
         size_mm: round2(mm(n * module)),
     };
     let mut warning = None;
-    let module = match props.module_dots {
-        Some(dots) => {
+    let module = match props.module_size {
+        ModuleSize::Fixed(dots) => {
             let module = qr_module_dots(dots);
             if n * module > side {
                 return Err((
@@ -335,7 +338,7 @@ pub(crate) fn draw_qr(
             }
             module
         }
-        None => {
+        ModuleSize::FitBox => {
             let Some((module, _)) = module_layout(n, side) else {
                 return Err((
                     (
@@ -445,7 +448,7 @@ mod tests {
     fn qr(data: &str) -> QrProps {
         QrProps {
             data: data.into(),
-            ecc: QrEcc::Low,
+            error_correction: QrEcc::Low,
             ..QrProps::default()
         }
     }
@@ -503,7 +506,7 @@ mod tests {
     #[test]
     fn qr_fixed_module_size_is_centred_or_overflows() {
         let props = QrProps {
-            module_dots: Some(2),
+            module_size: ModuleSize::Fixed(2),
             ..qr("x")
         };
         // 29 modules at 2 dots = 58 dots, centred in 80: offset 11, finder
@@ -527,7 +530,7 @@ mod tests {
 
         // A fixed one-dot module is the user's choice: no warning.
         let props = QrProps {
-            module_dots: Some(1),
+            module_size: ModuleSize::Fixed(1),
             ..qr("x")
         };
         let mut cov = Coverage::new(80, 80);

@@ -10,9 +10,10 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
+use serde_json::{Map, Value, json};
 use stripsmith_model::{
-    Command, DeviceProfile, Element, ElementKind, LabelLength, Margins, Requirements, Template,
-    device_profiles, resolutions,
+    Command, DeviceProfile, ElementKind, ElementRef, EnforceMaterial, LabelLength, System,
+    TapeMedia, Template, device_profiles, resolutions,
 };
 
 use stripsmith_app::DocId;
@@ -59,8 +60,8 @@ pub struct InspectorState {
     pending: Vec<Pending>,
     /// Field rename waiting for the placeholder question.
     pub rename: Option<RenamePrompt>,
-    /// Width changes scale the layout (`convert_to_tape`) instead of only
-    /// setting the tape (`set_tape`).
+    /// Width changes scale the layout (`convert_media`) instead of only
+    /// setting the media (`set_media`).
     pub scale_on_width_change: bool,
     /// Selected printer for the "Tape from printer" button; the app
     /// writes it each frame.
@@ -412,17 +413,17 @@ pub(crate) fn grid(id: &str) -> Grid {
         .min_col_width(72.0)
 }
 
-fn element_section(ui: &mut Ui, form: &mut Form<'_>, t: &Template, e: &Element) {
+fn element_section(ui: &mut Ui, form: &mut Form<'_>, t: &Template, e: ElementRef<'_>) {
     let p = theme::current(ui);
-    let parent = t.parent_of(&e.id).ok().flatten();
+    let parent = t.parent_of(e.id()).ok().flatten();
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(outline::element_icon(e))
+            RichText::new(outline::element_icon(e.node()))
                 .size(18.0)
                 .color(p.accent),
         );
-        ui.label(RichText::new(kind_name(&e.kind)).family(theme::semibold()));
-        ui.label(RichText::new(&e.id).color(p.text_weak).small());
+        ui.label(RichText::new(kind_name(e.kind())).family(theme::semibold()));
+        ui.label(RichText::new(e.id()).color(p.text_weak).small());
         if let Some(parent) = parent {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tip = format!("Select parent frame `{}`", resolved::display_name(parent));
@@ -436,25 +437,21 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, t: &Template, e: &Element) 
         }
     });
     // Barcodes and QR codes show their issues under the data field.
-    if !matches!(e.kind, ElementKind::Barcode(_) | ElementKind::Qr(_)) {
-        let issues: Vec<_> = form.preview.issues_of(&e.id).collect();
+    if !matches!(e.kind(), ElementKind::Barcode(_) | ElementKind::Qr(_)) {
+        let issues: Vec<_> = form.preview.issues_of(e.id()).collect();
         issues::inline(ui, &issues);
     }
     ui.add_space(6.0);
-    let id = e.id.clone();
+    let id = e.id().to_owned();
     theme::section_heading(ui, "Element");
     grid("element-grid").show(ui, |ui| {
         let label = row_label(ui, "Name");
-        form.text(
-            ui,
-            ("name", &id),
-            e.name.as_deref().unwrap_or(""),
-            false,
-            |s| Command::RenameElement {
+        form.text(ui, ("name", &id), e.name().unwrap_or(""), false, |s| {
+            Command::RenameElement {
                 id: id.clone(),
                 name: (!s.trim().is_empty()).then_some(s),
-            },
-        )
+            }
+        })
         .labelled_by(label);
         ui.end_row();
     });
@@ -466,17 +463,17 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, t: &Template, e: &Element) 
     arrange_section(ui, form);
 }
 
-/// Shows the "Enforce at print" checkboxes; returns the requirements
-/// after a click. "Tape colour" stands for both colour fields of the
+/// Shows the "Enforce at print" checkboxes; returns the material checks
+/// after a click. "Tape colour" stands for both colour checks of the
 /// model, which files and MCP may set apart: then it shows neither state,
 /// and a click enforces both.
-fn enforce_checkboxes(ui: &mut Ui, current: &Requirements) -> Option<Requirements> {
+fn enforce_checkboxes(ui: &mut Ui, current: &EnforceMaterial) -> Option<EnforceMaterial> {
     let mut req = *current;
-    ui.checkbox(&mut req.enforce_media, "Tape type")
+    ui.checkbox(&mut req.r#type, "Tape type")
         .on_hover_text("Refuses printing on another tape type unless overridden");
-    let mixed = req.enforce_tape_color != req.enforce_text_color;
-    let mut colour = req.enforce_tape_color && req.enforce_text_color;
-    let hover = match (req.enforce_tape_color, req.enforce_text_color) {
+    let mixed = req.color != req.text_color;
+    let mut colour = req.color && req.text_color;
+    let hover = match (req.color, req.text_color) {
         (true, false) => "Only the tape colour is enforced; a click enforces both",
         (false, true) => "Only the text colour is enforced; a click enforces both",
         _ => "Refuses printing on other tape or text colours unless overridden",
@@ -487,10 +484,19 @@ fn enforce_checkboxes(ui: &mut Ui, current: &Requirements) -> Option<Requirement
             .accesskit_node_builder(r.id, |n| n.set_toggled(egui::accesskit::Toggled::Mixed));
     }
     if r.on_hover_text(hover).clicked() {
-        req.enforce_tape_color = colour;
-        req.enforce_text_color = colour;
+        req.color = colour;
+        req.text_color = colour;
     }
     (req != *current).then_some(req)
+}
+
+/// Returns an `update_media` command that merges `patch` into the media.
+fn media_update(patch: Value) -> Command {
+    let properties = match patch {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    Command::UpdateMedia { properties }
 }
 
 /// Shows the resolution selector, outlined in `outline` when it differs
@@ -565,11 +571,40 @@ fn template_section(
         ui.end_row();
     });
 
+    match t.media.brother_tape() {
+        Ok(tape) => tape_sections(ui, form, t, tape, profile),
+        // Other media parse and save; the editor shows why it cannot
+        // edit or print them.
+        Err(e) => {
+            theme::section_heading(ui, "Media");
+            ui.label(RichText::new(e.to_string()).color(p.error_text));
+        }
+    }
+
+    fields::section(ui, form, t);
+
+    ui.add_space(6.0);
+    if fonts::template_section(ui, form.fonts, t, embedded) {
+        form.embed_fonts = true;
+    }
+}
+
+/// Shows the settings of Brother tape media: target tape, resolution,
+/// enforced attributes, length, margins and cutting.
+fn tape_sections(
+    ui: &mut Ui,
+    form: &mut Form<'_>,
+    t: &Template,
+    tape: &TapeMedia,
+    profile: Option<&DeviceProfile>,
+) {
+    let p = theme::current(ui);
+    let resolution = tape.common.resolution;
     let warnings = form.state.printer.warnings(&p);
     theme::section_heading_icon(ui, "Target tape", warnings.tape.as_ref());
     // The editor's profile is the reference pin table of the template's
     // resolution, which every printer of that resolution shares.
-    let target = format!("{} dpi printers", t.dpi);
+    let target = format!("{resolution} dpi printers");
     let opts = products::SelectorOptions {
         target: &target,
         salt: "inspector",
@@ -577,43 +612,43 @@ fn template_section(
         from_printer: Some(&form.state.printer),
         outlines: warnings.outlines,
     };
-    let selection = products::tape_selector(ui, form.products, &t.tape, profile, &opts);
+    let cassette = tape.cassette();
+    let selection = products::tape_selector(ui, form.products, &cassette, profile, &opts);
     if selection.from_printer {
         form.state.tape_from_printer = true;
     }
     if let Some(pick) = selection.pick
-        && pick.spec != t.tape
+        && pick.spec != cassette
+        && let Ok(command) = products::spec_command(t, pick.spec, form.state.scale_on_width_change)
     {
-        form.immediate.push(products::spec_command(
-            t,
-            pick.spec,
-            form.state.scale_on_width_change,
-        ));
+        form.immediate.push(command);
     }
     ui.add_space(4.0);
     ui.checkbox(&mut form.state.scale_on_width_change, "Scale layout")
         .on_hover_text("Scales bounds and font sizes with the printable height");
 
     theme::section_heading_icon(ui, "Resolution", warnings.resolution.as_ref());
-    if let Some(dpi) = resolution_combo(ui, t.dpi, warnings.resolution_outline) {
-        form.immediate.push(Command::SetDpi { dpi });
+    if let Some(dpi) = resolution_combo(ui, resolution, warnings.resolution_outline) {
+        form.immediate
+            .push(media_update(json!({ "resolution": dpi })));
     }
 
     theme::section_heading(ui, "Enforce at print");
-    if let Some(requirements) = enforce_checkboxes(ui, &t.requirements) {
+    let material = &tape.common.enforce.material;
+    if let Some(material) = enforce_checkboxes(ui, material) {
         form.immediate
-            .push(Command::SetRequirements { requirements });
+            .push(media_update(json!({ "enforce": { "material": material } })));
     }
 
     theme::section_heading(ui, "Length");
-    let length_mm = form
-        .preview
-        .resolved
-        .as_ref()
-        .map_or_else(|| t.label_length_mm(), |r| r.length_mm);
+    let length_mm = form.preview.resolved.as_ref().map_or_else(
+        || t.label_length().unwrap_or_else(|| tape.length_for(0.0)),
+        |r| r.length_mm,
+    );
+    let set_length = |length: LabelLength| media_update(json!({ "length": length }));
     grid("length-grid").show(ui, |ui| {
         row_label(ui, "Mode");
-        let fixed = matches!(t.length, LabelLength::Fixed { .. });
+        let fixed = matches!(tape.length, LabelLength::Fixed(_));
         let mut fixed_sel = fixed;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut fixed_sel, false, "Auto");
@@ -621,31 +656,25 @@ fn template_section(
         });
         if fixed_sel != fixed {
             let length = if fixed_sel {
-                LabelLength::Fixed {
-                    mm: round_mm(length_mm),
-                }
+                LabelLength::Fixed(round_mm(length_mm))
             } else {
-                LabelLength::Auto { min_mm: 0.0 }
+                LabelLength::Auto { min: 0.0 }
             };
-            form.immediate.push(Command::SetLength { length });
+            form.immediate.push(set_length(length));
         }
         ui.end_row();
-        match t.length {
-            LabelLength::Fixed { mm } => {
+        match tape.length {
+            LabelLength::Fixed(mm) => {
                 let label = row_label(ui, "Length");
                 form.number(ui, "length-fixed", mm, 1.0..=1000.0, 0.1, " mm", |v| {
-                    Command::SetLength {
-                        length: LabelLength::Fixed { mm: v },
-                    }
+                    set_length(LabelLength::Fixed(v))
                 })
                 .labelled_by(label);
             }
-            LabelLength::Auto { min_mm } => {
+            LabelLength::Auto { min } => {
                 let label = row_label(ui, "Minimum");
-                form.number(ui, "length-min", min_mm, 0.0..=1000.0, 0.1, " mm", |v| {
-                    Command::SetLength {
-                        length: LabelLength::Auto { min_mm: v },
-                    }
+                form.number(ui, "length-min", min, 0.0..=1000.0, 0.1, " mm", |v| {
+                    set_length(LabelLength::Auto { min: v })
                 })
                 .labelled_by(label);
                 ui.end_row();
@@ -657,33 +686,20 @@ fn template_section(
         }
         ui.end_row();
         let label = row_label(ui, "Margins");
-        let m = t.margins;
+        let m = tape.margins;
         ui.horizontal(|ui| {
-            form.number(
-                ui,
-                "margin-lead",
-                m.leading_mm,
-                0.0..=100.0,
-                0.1,
-                " mm",
-                |v| Command::SetMargins {
-                    margins: Margins { leading_mm: v, ..m },
-                },
-            )
+            form.number(ui, "margin-lead", m.leading, 0.0..=100.0, 0.1, " mm", |v| {
+                media_update(json!({ "margins": { "leading": v } }))
+            })
             .labelled_by(label);
             form.number(
                 ui,
                 "margin-trail",
-                m.trailing_mm,
+                m.trailing,
                 0.0..=100.0,
                 0.1,
                 " mm",
-                |v| Command::SetMargins {
-                    margins: Margins {
-                        trailing_mm: v,
-                        ..m
-                    },
-                },
+                |v| media_update(json!({ "margins": { "trailing": v } })),
             )
             .labelled_by(label);
         });
@@ -691,17 +707,13 @@ fn template_section(
     });
 
     theme::section_heading(ui, "Cutting");
-    let mut half = t.half_cut;
+    let current = tape.half_cut();
+    let mut half = current;
     ui.checkbox(&mut half, "Half cut between labels")
         .on_hover_text("Laminated tape only");
-    if half != t.half_cut {
-        form.immediate.push(Command::SetHalfCut { enabled: half });
-    }
-
-    fields::section(ui, form, t);
-
-    ui.add_space(6.0);
-    if fonts::template_section(ui, form.fonts, t, embedded) {
-        form.embed_fonts = true;
+    if half != current {
+        let system = System::BrotherPtouch { half_cut: half };
+        form.immediate
+            .push(media_update(json!({ "system": system })));
     }
 }

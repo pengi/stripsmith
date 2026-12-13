@@ -1,6 +1,6 @@
 //! Job input and results shared by all printer drivers.
 
-use stripsmith_model::{Bitmap, MediaKind};
+use stripsmith_model::{Bitmap, MaterialType};
 
 /// One label to print: a head-wide raster with its blank margins.
 ///
@@ -105,7 +105,7 @@ pub struct JobOptions {
     pub high_res: bool,
     /// Media the user confirmed; sent to the printer so it can refuse a
     /// wrong cassette. `None` leaves the media type unchecked.
-    pub media: Option<MediaKind>,
+    pub media: Option<MaterialType>,
     /// Nominal width of the tape the labels were made for.
     pub tape_width_mm: f64,
 }

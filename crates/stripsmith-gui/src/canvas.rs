@@ -8,7 +8,7 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use stripsmith_app::{DocId, ElementFacts, Issue, Row};
-use stripsmith_model::{Bounds, Node, Severity, validate};
+use stripsmith_model::{Bounds, Severity, validate};
 use stripsmith_render::PreviewOptions;
 
 use crate::auto_layout::{self, Preview};
@@ -142,8 +142,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
         .as_ref()
         .ok()
         .and_then(|labels| labels.first())
-        .zip(profile.as_ref())
-        .map(|(label, p)| Resolved::from_render(editor.template(), label, p));
+        .map(|label| Resolved::new(label.length_mm, &label.bounds));
     let cache = &mut editor.preview;
     cache.resolved = resolved;
     match rendered {
@@ -219,13 +218,17 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         .and_then(|profile| LabelLayout::with_length(&template, &profile, length_mm));
     let Some(layout) = layout else {
         editor.canvas.mapping = None;
+        let message = match template.media.brother_tape() {
+            Err(e) => e.to_string(),
+            Ok(tape) => format!(
+                "[canvas error]: Unsupported tape {} mm {} at {} dpi",
+                tape.size, tape.common.material.r#type, tape.common.resolution
+            ),
+        };
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            format!(
-                "[canvas error]: Unsupported tape {} mm {} at {} dpi",
-                template.tape.width_mm, template.tape.media, template.dpi
-            ),
+            message,
             egui::FontId::proportional(14.0),
             p.error_text,
         );
@@ -273,12 +276,16 @@ fn issue_tooltip(response: &egui::Response, mapping: &Mapping, editor: &Editor) 
     let hit = nodes
         .into_iter()
         .rev()
-        .filter(|n| editor.preview.has_error(&n.element.id))
-        .find(|n| mapping.bounds_rect(&editor.node_bounds(n)).contains(pos));
+        .filter(|n| editor.preview.has_error(n.element.id()))
+        .find(|n| {
+            editor
+                .bounds(n.element.id())
+                .is_some_and(|b| mapping.bounds_rect(&b).contains(pos))
+        });
     let Some(n) = hit else {
         return false;
     };
-    let issues: Vec<&Issue> = editor.preview.issues_of(&n.element.id).collect();
+    let issues: Vec<&Issue> = editor.preview.issues_of(n.element.id()).collect();
     response.clone().on_hover_ui_at_pointer(|ui| {
         crate::issues::list(ui, &issues, 360.0);
     });
@@ -308,16 +315,16 @@ fn layout_hint(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
     ));
 }
 
-/// Returns the bounds of `node` as painted: during a drag with a live
+/// Returns the box of element `id` as painted: during a drag with a live
 /// render, as the draft laid it out.
-fn painted_bounds(editor: &Editor, node: &Node<'_>) -> Bounds {
+fn painted_bounds(editor: &Editor, id: &str) -> Option<Bounds> {
     editor
         .live
         .resolved
         .as_ref()
         .filter(|_| editor.canvas.is_dragging())
-        .and_then(|r| r.bounds(&node.element.id))
-        .unwrap_or_else(|| editor.node_bounds(node))
+        .and_then(|r| r.bounds(id))
+        .or_else(|| editor.bounds(id))
 }
 
 fn zoom_and_scroll(
@@ -445,16 +452,19 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
     // Frames around the selection get a dashed outline instead.
     let context = editor.context_groups();
     for n in template.walk() {
-        let e = n.element;
-        if moving.contains(&e.id.as_str()) || n.parent.is_some_and(|p| moved.contains(&p)) {
-            moved.push(&e.id);
+        let id = n.element.id();
+        if moving.contains(&id) || n.parent.is_some_and(|p| moved.contains(&p)) {
+            moved.push(id);
             continue;
         }
-        let r = mapping.bounds_rect(&painted_bounds(editor, &n));
-        if editor.preview.has_error(&e.id) {
+        let Some(b) = painted_bounds(editor, id) else {
+            continue;
+        };
+        let r = mapping.bounds_rect(&b);
+        if editor.preview.has_error(id) {
             // Outside the bounds, so a selection outline stays visible.
             bounds_stroke(painter, r.expand(2.0), error);
-        } else if !editor.is_selected(&e.id) && !context.contains(&e.id) {
+        } else if !editor.is_selected(id) && !context.iter().any(|c| c == id) {
             bounds_stroke(painter, r, thin);
         }
     }

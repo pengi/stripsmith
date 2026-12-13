@@ -84,13 +84,13 @@ pub fn text(r: &CallToolResult) -> String {
 #[allow(dead_code)] // unused by some test crates
 pub fn text_and_rect() -> Value {
     json!([
-        {"op": "add_field", "field": {"name": "x", "default": "Hi", "required": false}},
+        {"op": "add_field", "field": {"name": "x", "when_missing": {"default": "Hi"}}},
         {"op": "add_element",
          "kind": {"type": "text", "content": "{{ x }}",
                   "font": {"family": "DejaVu Sans"},
-                  "size": {"mode": "points", "pt": 12}},
-         "bounds": {"x": 0, "y": 0, "w": 20, "h": 8}},
-        {"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
-         "bounds": {"x": 22, "y": 0, "w": 6, "h": 6}}
+                  "size": 12},
+         "position": {"x": 0, "y": 0}, "size": {"width": 20, "height": 8}},
+        {"op": "add_element", "kind": {"type": "frame", "stroke": {"width": 0.3}},
+         "position": {"x": 22, "y": 0}, "size": {"width": 6, "height": 6}}
     ])
 }

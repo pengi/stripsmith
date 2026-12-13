@@ -13,8 +13,8 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
-    Color, Command, DeviceProfile, MediaKind, TapeChoices, TapeProduct, TapeSpec, Template,
-    TypeChoice, widths_match, with_colours,
+    Cassette, Color, Command, DeviceProfile, MaterialType, ModelError, TapeChoices, TapeProduct,
+    Template, TypeChoice, widths_match, with_colours,
 };
 
 use crate::from_printer::{self, PrinterView};
@@ -103,7 +103,7 @@ impl ProductsState {
 
     /// Returns the code of the first product, in catalogue order, that
     /// holds `tape`.
-    pub fn first_match(&mut self, tape: &TapeSpec) -> Option<String> {
+    pub fn first_match(&mut self, tape: &Cassette) -> Option<String> {
         self.products()
             .ok()?
             .iter()
@@ -115,7 +115,7 @@ impl ProductsState {
 /// Change made in a tape selector.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TapePick {
-    pub spec: TapeSpec,
+    pub spec: Cassette,
     /// Code of the product picked in the full search; `None` for a change
     /// through the dropdowns or the custom colours.
     pub product: Option<String>,
@@ -134,9 +134,10 @@ pub fn unprintable_reason(
 
 /// Returns the command that makes `tape` the target tape at the template's
 /// resolution: with `scale` and a different printable height, the layout
-/// scales with it ([`stripsmith_model::tape_command`]).
-pub fn spec_command(t: &Template, tape: TapeSpec, scale: bool) -> Command {
-    stripsmith_model::tape_command(t, tape, t.dpi, scale)
+/// scales with it ([`stripsmith_model::tape_command`]). Fails for media
+/// other than Brother tape.
+pub fn spec_command(t: &Template, tape: Cassette, scale: bool) -> Result<Command, ModelError> {
+    stripsmith_model::tape_command(t, tape, t.media.resolution(), scale)
 }
 
 /// Returns `s` with its first letter in upper case.
@@ -149,21 +150,22 @@ fn capitalized(s: &str) -> String {
 }
 
 /// Returns the full name of a media kind, e.g. "Heat-shrink 2:1".
-fn type_name(media: &MediaKind) -> String {
+fn type_name(media: &MaterialType) -> String {
     capitalized(&media.to_string())
 }
 
 /// Returns the name of a media kind that fits a narrow button.
-fn type_short_name(media: &MediaKind) -> String {
+fn type_short_name(media: &MaterialType) -> String {
     match media {
-        MediaKind::Laminated => "Laminated".to_owned(),
-        MediaKind::NonLaminated => "Non-lam.".to_owned(),
-        MediaKind::Fabric => "Fabric".to_owned(),
-        MediaKind::HeatShrink => "HS 2:1".to_owned(),
-        MediaKind::HeatShrink3To1 => "HS 3:1".to_owned(),
-        MediaKind::FlexibleId => "Flex ID".to_owned(),
-        MediaKind::Satin => "Satin".to_owned(),
-        MediaKind::Other(name) => capitalized(name),
+        MaterialType::Laminated => "Laminated".to_owned(),
+        MaterialType::NonLaminated => "Non-lam.".to_owned(),
+        MaterialType::Fabric => "Fabric".to_owned(),
+        MaterialType::HeatShrink => "HS 2:1".to_owned(),
+        MaterialType::HeatShrink3To1 => "HS 3:1".to_owned(),
+        MaterialType::FlexibleId => "Flex ID".to_owned(),
+        MaterialType::Satin => "Satin".to_owned(),
+        MaterialType::Paper => "Paper".to_owned(),
+        MaterialType::Other(name) => capitalized(name),
     }
 }
 
@@ -571,14 +573,12 @@ fn type_detail(t: &TypeChoice) -> String {
 /// Returns whether the catalogue offers `media` at `width_mm`.
 fn offers_width(
     choices: &TapeChoices<'_>,
-    tape: &TapeSpec,
-    media: &MediaKind,
+    tape: &Cassette,
+    media: &MaterialType,
     width_mm: f64,
 ) -> bool {
-    let spec = TapeSpec {
-        media: media.clone(),
-        ..tape.clone()
-    };
+    let mut spec = tape.clone();
+    spec.material.r#type = media.clone();
     choices
         .widths(&spec)
         .iter()
@@ -592,20 +592,20 @@ fn type_dropdown(
     ui: &mut Ui,
     width: f32,
     choices: &TapeChoices<'_>,
-    tape: &TapeSpec,
+    tape: &Cassette,
     locked: Option<f64>,
     search: &mut String,
     outline: Option<Color32>,
-) -> Option<TapeSpec> {
+) -> Option<Cassette> {
     let types = choices.types(tape);
     let button = dropdown_button(
         ui,
         width,
         &ButtonLook {
             label: "Tape type",
-            text: type_short_name(&tape.media),
+            text: type_short_name(&tape.material.r#type),
             swatch: None,
-            hover: type_name(&tape.media),
+            hover: type_name(&tape.material.r#type),
             enabled: true,
             outline,
         },
@@ -620,7 +620,7 @@ fn type_dropdown(
             reason: locked.and_then(|w| {
                 (!offers_width(choices, tape, &t.media, w)).then(|| format!("no {w} mm products"))
             }),
-            selected: t.media == tape.media,
+            selected: t.media == tape.material.r#type,
         })
         .collect();
     let list = List {
@@ -635,7 +635,7 @@ fn type_dropdown(
     };
     let spec = choices.with_type(tape, &types[i].media);
     Some(match locked {
-        Some(w) if !widths_match(spec.width_mm, w) => choices.with_width(&spec, w),
+        Some(w) if !widths_match(spec.size, w) => choices.with_width(&spec, w),
         _ => spec,
     })
 }
@@ -646,13 +646,13 @@ fn width_dropdown(
     ui: &mut Ui,
     width: f32,
     choices: &TapeChoices<'_>,
-    tape: &TapeSpec,
+    tape: &Cassette,
     locked: Option<f64>,
     search: &mut String,
     outline: Option<Color32>,
-) -> Option<TapeSpec> {
+) -> Option<Cassette> {
     let widths = choices.widths(tape);
-    let text = format!("{} mm", tape.width_mm);
+    let text = format!("{} mm", tape.size);
     let hover = match locked {
         Some(_) => format!("{text}, reported by the printer"),
         None => text.clone(),
@@ -681,7 +681,7 @@ fn width_dropdown(
                 "not in catalogue".to_owned()
             },
             reason: w.unprintable.clone(),
-            selected: widths_match(w.width_mm, tape.width_mm),
+            selected: widths_match(w.width_mm, tape.size),
         })
         .collect();
     let list = List {
@@ -699,7 +699,7 @@ fn width_dropdown(
 
 /// Outcome of the colour dropdown.
 enum ColourPick {
-    Spec(TapeSpec),
+    Spec(Cassette),
     ToggleCustom,
 }
 
@@ -709,7 +709,7 @@ fn colour_dropdown(
     ui: &mut Ui,
     width: f32,
     choices: &TapeChoices<'_>,
-    tape: &TapeSpec,
+    tape: &Cassette,
     custom: bool,
     search: &mut String,
     outline: Option<Color32>,
@@ -720,9 +720,9 @@ fn colour_dropdown(
         width,
         &ButtonLook {
             label: "Tape colour",
-            text: capitalized(&tape.tape_color.to_string()),
-            swatch: Some((&tape.tape_color, &tape.text_color)),
-            hover: pair_name(&tape.text_color, &tape.tape_color),
+            text: capitalized(&tape.material.color.to_string()),
+            swatch: Some((&tape.material.color, &tape.material.text_color)),
+            hover: pair_name(&tape.material.text_color, &tape.material.color),
             enabled: true,
             outline,
         },
@@ -740,7 +740,8 @@ fn colour_dropdown(
                 "not in catalogue".to_owned()
             },
             reason: None,
-            selected: c.text_color == tape.text_color && c.tape_color == tape.tape_color,
+            selected: c.text_color == tape.material.text_color
+                && c.tape_color == tape.material.color,
         })
         .collect();
     let list = List {
@@ -748,8 +749,8 @@ fn colour_dropdown(
         header: Some(format!(
             "{} for {} {} mm",
             plural(offered, "colour", "colours"),
-            type_name(&tape.media),
-            tape.width_mm
+            type_name(&tape.material.r#type),
+            tape.size
         )),
         rows,
         search_label: "Search colours",
@@ -786,9 +787,12 @@ fn media_text(product: &TapeProduct) -> String {
 
 /// Returns the look of the product row: the first product holding `tape`
 /// and the codes of the others, or the custom tape.
-fn product_look(matching: &[&TapeProduct], tape: &TapeSpec) -> (RowLook, String) {
-    let swatch = Some((tape.tape_color.clone(), tape.text_color.clone()));
-    let colours = pair_name(&tape.text_color, &tape.tape_color);
+fn product_look(matching: &[&TapeProduct], tape: &Cassette) -> (RowLook, String) {
+    let swatch = Some((
+        tape.material.color.clone(),
+        tape.material.text_color.clone(),
+    ));
+    let colours = pair_name(&tape.material.text_color, &tape.material.color);
     match matching.split_first() {
         Some((first, others)) => {
             let mut detail = media_text(first);
@@ -814,7 +818,11 @@ fn product_look(matching: &[&TapeProduct], tape: &TapeSpec) -> (RowLook, String)
             (look, hover)
         }
         None => {
-            let detail = format!("{colours}, {} mm {}", tape.width_mm, type_name(&tape.media));
+            let detail = format!(
+                "{colours}, {} mm {}",
+                tape.size,
+                type_name(&tape.material.r#type)
+            );
             let hover = format!("No catalogue product holds {tape}");
             let look = RowLook {
                 swatch,
@@ -946,7 +954,7 @@ pub(crate) struct Selection {
 pub(crate) fn tape_selector(
     ui: &mut Ui,
     state: &mut ProductsState,
-    tape: &TapeSpec,
+    tape: &Cassette,
     profile: Option<&DeviceProfile>,
     opts: &SelectorOptions<'_>,
 ) -> Selection {
@@ -972,11 +980,13 @@ pub(crate) fn tape_selector(
     };
     let choices = TapeChoices::new(products, profile, target);
     let pair_offered = choices.colours(tape).iter().any(|c| {
-        c.in_catalogue && c.text_color == tape.text_color && c.tape_color == tape.tape_color
+        c.in_catalogue
+            && c.text_color == tape.material.text_color
+            && c.tape_color == tape.material.color
     });
     let custom = custom_colours.contains(&id) || !pair_offered;
 
-    let mut spec: Option<TapeSpec> = None;
+    let mut spec: Option<Cassette> = None;
     let mut toggle_custom = false;
     let cell = ((ui.available_width() - 2.0 * GAP) / 3.0).floor().max(40.0);
     ui.horizontal(|ui| {
@@ -1076,24 +1086,22 @@ pub(crate) fn tape_selector(
             id.with("tape"),
             "Tape colour",
             "Custom tape colour",
-            &tape.tape_color,
+            &tape.material.color,
         ) {
-            spec = Some(TapeSpec {
-                tape_color: c,
-                ..tape.clone()
-            });
+            let mut s = tape.clone();
+            s.material.color = c;
+            spec = Some(s);
         }
         if let Some(c) = colour_combo(
             ui,
             id.with("text"),
             "Text colour",
             "Custom text colour",
-            &tape.text_color,
+            &tape.material.text_color,
         ) {
-            spec = Some(TapeSpec {
-                text_color: c,
-                ..tape.clone()
-            });
+            let mut s = tape.clone();
+            s.material.text_color = c;
+            spec = Some(s);
         }
     }
 
@@ -1120,7 +1128,7 @@ fn picker_popup(
     ui: &mut Ui,
     products: &[TapeProduct],
     search: &mut String,
-    tape: &TapeSpec,
+    tape: &Cassette,
     profile: Option<&DeviceProfile>,
     target: &str,
     locked_width: Option<f64>,
@@ -1263,7 +1271,7 @@ fn product_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{MediaKind, PT_P750W_ID, device_profile};
+    use stripsmith_model::{MaterialType, PT_P750W_ID, device_profile};
 
     #[test]
     fn reasons_and_commands() {
@@ -1271,7 +1279,7 @@ mod tests {
         let wide = TapeProduct::new(
             "X-36",
             36.0,
-            MediaKind::Laminated,
+            MaterialType::Laminated,
             Color::White,
             Color::Black,
         );
@@ -1282,26 +1290,32 @@ mod tests {
         let narrow = TapeProduct::new(
             "X-9",
             9.0,
-            MediaKind::Laminated,
+            MaterialType::Laminated,
             Color::Yellow,
             Color::Black,
         );
         assert!(unprintable_reason(Some(&profile), "x", &narrow).is_none());
         assert!(unprintable_reason(None, "x", &narrow).is_some());
 
-        let t = stripsmith_app::new_template("t", 12.0, 180);
+        let t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
         assert!(matches!(
             spec_command(&t, narrow.spec(), true),
-            Command::ConvertToTape { .. }
+            Ok(Command::ConvertMedia { .. })
         ));
         assert!(matches!(
             spec_command(&t, narrow.spec(), false),
-            Command::SetTape { .. }
+            Ok(Command::SetMedia { .. })
         ));
-        let same = TapeProduct::new("X-12", 12.0, MediaKind::Laminated, Color::Red, Color::White);
+        let same = TapeProduct::new(
+            "X-12",
+            12.0,
+            MaterialType::Laminated,
+            Color::Red,
+            Color::White,
+        );
         assert!(matches!(
             spec_command(&t, same.spec(), true),
-            Command::SetTape { .. }
+            Ok(Command::SetMedia { .. })
         ));
     }
 }

@@ -3,7 +3,7 @@
 //! menu's paste, since egui cannot read the system clipboard on demand.
 
 use serde_json::{Value, json};
-use stripsmith_model::{Command, Element};
+use stripsmith_model::{Command, Element, FreeChild, FreeRule, Size, SizeRule};
 
 use crate::actions::COPY_OFFSET_MM;
 use crate::state::{Editor, outermost, round_mm};
@@ -20,17 +20,23 @@ pub struct Clipboard {
 }
 
 /// Serializes the selected elements with their children in draw order and
-/// remembers the text. The copied elements get their bounds in label
-/// coordinates as the preview shows them, since they paste at the top
-/// level, outside any auto layout. Returns `None` without a selection.
+/// remembers the text. The copied elements get their position in label
+/// coordinates as the preview shows it, since they paste at the top level,
+/// outside any auto layout; a fill axis, which needs an auto-layout
+/// parent, becomes fixed at its shown size. Returns `None` without a
+/// selection.
 pub fn copy(editor: &mut Editor) -> Option<String> {
     let t = editor.template();
-    let elements: Vec<Element> = outermost(t, &editor.selection)
+    let elements: Vec<FreeChild> = outermost(t, &editor.selection)
         .iter()
         .filter_map(|id| {
-            let mut e = t.element(id)?.clone();
-            e.bounds = editor.bounds(id)?;
-            Some(e)
+            let e = t.element(id)?;
+            let shown = editor.bounds(id)?;
+            Some(FreeChild {
+                position: shown.position(),
+                size: free_size(e.size(), [shown.width, shown.height]),
+                node: e.node().clone(),
+            })
         })
         .collect();
     if elements.is_empty() {
@@ -45,8 +51,18 @@ pub fn copy(editor: &mut Editor) -> Option<String> {
     Some(text)
 }
 
+/// Returns `size` for a free parent: fill axes fixed at `shown`
+/// (width, height).
+fn free_size(size: Size<SizeRule>, shown: [f64; 2]) -> Size<FreeRule> {
+    let free = |rule: SizeRule, v: f64| rule.to_free().unwrap_or(FreeRule::Fixed(v));
+    Size {
+        width: free(size.width, shown[0]),
+        height: free(size.height, shown[1]),
+    }
+}
+
 /// Parses clipboard JSON; `None` for any other text.
-pub fn parse(text: &str) -> Option<Vec<Element>> {
+pub fn parse(text: &str) -> Option<Vec<FreeChild>> {
     let value: Value = serde_json::from_str(text).ok()?;
     if value.get("format")?.as_str()? != FORMAT {
         return None;
@@ -66,16 +82,18 @@ pub fn paste(editor: &mut Editor, text: &str) -> bool {
     }
     editor.clipboard.pastes += 1;
     let offset = COPY_OFFSET_MM * f64::from(editor.clipboard.pastes);
-    editor.template().assign_fresh_ids(&mut elements);
+    editor
+        .template()
+        .assign_fresh_ids(elements.iter_mut().map(|e| &mut e.node));
     let commands = elements
         .into_iter()
-        .map(|mut element| {
-            element.bounds.x = round_mm(element.bounds.x + offset);
-            element.bounds.y = round_mm(element.bounds.y + offset);
+        .map(|mut e| {
+            e.position.x = round_mm(e.position.x + offset);
+            e.position.y = round_mm(e.position.y + offset);
             Command::InsertElement {
                 parent: None,
                 index: None,
-                element,
+                element: Element::Free(e),
             }
         })
         .collect();

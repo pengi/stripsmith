@@ -26,6 +26,31 @@ fn codes(issues: &[Issue]) -> Vec<IssueCode> {
     issues.iter().map(|i| i.code).collect()
 }
 
+fn kind<'a>(t: &'a Template, id: &str) -> &'a ElementKind {
+    &t.node(id).unwrap().kind
+}
+
+fn tape_mut(t: &mut Template) -> &mut TapeMedia {
+    t.media.as_tape_mut().unwrap()
+}
+
+fn cassette(t: &Template) -> Cassette {
+    t.media.as_tape().unwrap().cassette()
+}
+
+/// Returns horizontal Brother tape of `size` mm at 180 dpi.
+fn brother(size: f64, color: Color) -> Media {
+    Media::Tape(TapeMedia::brother(Cassette::laminated(size, color, Color::Black), 180).unwrap())
+}
+
+fn update_media(t: &mut Template, v: Value) -> Command {
+    Command::UpdateMedia {
+        properties: props(v),
+    }
+    .apply(t)
+    .unwrap()
+}
+
 #[test]
 fn sample_round_trip_is_canonical() {
     let t = sample();
@@ -39,13 +64,16 @@ fn sample_round_trip_is_canonical() {
 #[test]
 fn sample_validates_clean() {
     let t = sample();
-    let issues = validate(&t, &pt_p750w(), Some(&t.tape));
+    let issues = validate(&t, &pt_p750w(), Some(&cassette(&t)));
     assert!(issues.is_empty(), "{issues:#?}");
 }
 
 #[test]
 fn unknown_keys_rejected() {
-    let bad = SAMPLE.replace("\"ecc\": \"medium\"", "\"ecc\": \"medium\", \"colour\": 1");
+    let bad = SAMPLE.replace(
+        "\"error_correction\": \"medium\"",
+        "\"error_correction\": \"medium\", \"colour\": 1",
+    );
     assert!(serde_json::from_str::<Template>(&bad).is_err());
 }
 
@@ -54,28 +82,32 @@ fn minimal_element_json_uses_defaults() {
     let cmd: Command = serde_json::from_value(json!({
         "op": "add_element",
         "kind": {"type": "text", "content": "Hi"},
-        "bounds": {"x": 0, "y": 0, "w": 10, "h": 5}
+        "position": {"x": 0, "y": 0},
+        "size": {"width": 10, "height": 5}
     }))
     .unwrap();
     let mut t = sample();
     cmd.apply(&mut t).unwrap();
     let e = t.element("text-2").unwrap();
-    assert_eq!(e.bounds.rotation, Rotation::R0);
-    let ElementKind::Text(text) = &e.kind else {
+    assert_eq!(e.node().rotation(), Rotation::R0);
+    assert_eq!(e.size(), Size::<SizeRule>::fixed(10.0, 5.0));
+    let ElementKind::Text(text) = e.kind() else {
         panic!("expected text")
     };
     assert_eq!(text.font, FontRef::default());
+    assert_eq!(text.size, FontSize::FitBox { max: 72.0 });
 }
 
 fn all_commands() -> Vec<Command> {
-    let other_tape = TapeSpec::laminated(24.0, Color::Yellow, Color::Black);
+    let other_tape = brother(24.0, Color::Yellow);
     let mut replacement = sample();
     replacement.name = "Other".into();
     replacement.elements.clear();
     vec![
         Command::AddElement {
             kind: ElementKind::Line(LineProps::default()),
-            bounds: Bounds::new(1.0, 2.0, 10.0, 0.5),
+            size: Size::<SizeRule>::fixed(10.0, 0.5),
+            position: Some(Point::new(1.0, 2.0)),
             name: Some("Rule".into()),
             id: None,
             index: Some(1),
@@ -85,26 +117,31 @@ fn all_commands() -> Vec<Command> {
         Command::DuplicateElement {
             id: "text-1".into(),
             new_id: None,
-            dx_mm: 3.0,
-            dy_mm: 0.0,
+            dx: 3.0,
+            dy: 0.0,
         },
-        Command::SetBounds {
+        Command::SetPosition {
             id: "qr-1".into(),
-            bounds: Bounds {
-                rotation: Rotation::R90,
-                ..Bounds::new(0.5, 0.5, 9.0, 9.0)
-            },
+            position: Point::new(0.5, 0.5),
         },
         Command::MoveElement {
             id: "text-1".into(),
-            dx_mm: 0.1,
-            dy_mm: 0.2,
+            dx: 0.1,
+            dy: 0.2,
+        },
+        Command::SetSize {
+            id: "text-1".into(),
+            size: Size {
+                width: SizeRule::Hug(Limits {
+                    min: Some(2.0),
+                    max: None,
+                }),
+                height: SizeRule::Fixed(8.0),
+            },
         },
         Command::UpdateElement {
             id: "text-1".into(),
-            properties: props(
-                json!({"content": "Hello {{ name }}", "size": {"mode": "points", "pt": 12.0}}),
-            ),
+            properties: props(json!({"content": "Hello {{ name }}", "size": 12.0, "rotation": 90})),
         },
         Command::UpdateElement {
             id: "qr-1".into(),
@@ -141,45 +178,35 @@ fn all_commands() -> Vec<Command> {
         },
         Command::UpdateField {
             name: "name".into(),
-            properties: props(json!({"name": "person", "default": null, "label": "Person"})),
+            properties: props(json!({"name": "person", "when_missing": null, "label": "Person"})),
         },
         Command::ReplaceField {
             name: "name".into(),
             field: Field {
-                required: false,
+                when_missing: WhenMissing::Empty,
                 ..Field::new("name")
             },
         },
         Command::RemoveField {
             name: "name".into(),
         },
-        Command::SetTape {
-            tape: other_tape.clone(),
+        Command::UpdateMedia {
+            properties: props(json!({
+                "size": 24, "length": {"mode": "auto", "min": 30},
+                "margins": {"leading": 3}, "material": {"color": "yellow"},
+                "system": {"half_cut": false}, "enforce": {"material": {"color": false}}
+            })),
         },
-        Command::SetRequirements {
-            requirements: Requirements {
-                enforce_tape_color: false,
-                ..Requirements::default()
-            },
+        Command::SetMedia {
+            media: other_tape.clone(),
         },
-        Command::SetLength {
-            length: LabelLength::Auto { min_mm: 30.0 },
-        },
-        Command::SetMargins {
-            margins: Margins {
-                leading_mm: 3.0,
-                trailing_mm: 4.0,
-            },
-        },
-        Command::SetHalfCut { enabled: false },
-        Command::SetDpi { dpi: 360 },
         Command::RenameTemplate {
             name: "Renamed".into(),
         },
         Command::DescribeTemplate {
             description: "New".into(),
         },
-        Command::ConvertToTape { tape: other_tape },
+        Command::ConvertMedia { media: other_tape },
         Command::ReplaceTemplate {
             template: Box::new(replacement),
         },
@@ -187,8 +214,8 @@ fn all_commands() -> Vec<Command> {
             commands: vec![
                 Command::MoveElement {
                     id: "qr-1".into(),
-                    dx_mm: 1.0,
-                    dy_mm: 0.0,
+                    dx: 1.0,
+                    dy: 0.0,
                 },
                 Command::RemoveElement { id: "qr-1".into() },
                 Command::RenameTemplate { name: "B".into() },
@@ -223,7 +250,11 @@ fn every_command_inverts_exactly() {
         assert_eq!(wire, cmd);
         ops.insert(cmd.op_name());
     }
-    assert_eq!(ops.len(), 24, "every command variant covered");
+    assert_eq!(
+        ops.len(),
+        21,
+        "every command variant outside the tree covered"
+    );
 }
 
 #[test]
@@ -233,11 +264,29 @@ fn failing_command_leaves_template_unchanged() {
         Command::RemoveElement { id: "nope".into() },
         Command::AddElement {
             kind: ElementKind::Qr(QrProps::default()),
-            bounds: Bounds::new(0.0, 0.0, 1.0, 1.0),
+            size: Size::<SizeRule>::fixed(1.0, 1.0),
+            position: Some(Point::default()),
             name: None,
             id: Some("text-1".into()),
             index: None,
             parent: None,
+        },
+        Command::AddElement {
+            kind: ElementKind::Qr(QrProps::default()),
+            size: Size::<SizeRule>::fixed(1.0, 1.0),
+            position: None,
+            name: None,
+            id: None,
+            index: None,
+            parent: None,
+        },
+        Command::SetSize {
+            id: "qr-1".into(),
+            size: Size::both(SizeRule::fill()),
+        },
+        Command::SetPosition {
+            id: "qr-1".into(),
+            position: Point::new(f64::NAN, 0.0),
         },
         Command::ReorderElement {
             id: "text-1".into(),
@@ -255,8 +304,29 @@ fn failing_command_leaves_template_unchanged() {
             id: "text-1".into(),
             properties: props(json!({"size": "huge"})),
         },
-        Command::ConvertToTape {
-            tape: TapeSpec::laminated(13.0, Color::White, Color::Black),
+        Command::UpdateMedia {
+            properties: props(json!({"resolution": 300})),
+        },
+        Command::UpdateMedia {
+            properties: props(json!({"type": "label", "width": 50})),
+        },
+        Command::SetMedia {
+            media: Media::Label(LabelMedia {
+                width: f64::NAN,
+                height: 10.0,
+                margins: Padding::default(),
+                corner_radius: 0.0,
+                common: MediaCommon::default(),
+            }),
+        },
+        Command::ConvertMedia {
+            media: Media::Label(LabelMedia {
+                width: 50.0,
+                height: 30.0,
+                margins: Padding::uniform(15.0),
+                corner_radius: 0.0,
+                common: MediaCommon::default(),
+            }),
         },
         Command::Batch {
             commands: vec![
@@ -303,13 +373,14 @@ fn undo_redo_sequence() {
 
     doc.execute(Command::MoveElement {
         id: "text-1".into(),
-        dx_mm: 1.0,
-        dy_mm: 0.0,
+        dx: 1.0,
+        dy: 0.0,
     })
     .unwrap();
     doc.execute(Command::AddElement {
         kind: ElementKind::Frame(FrameProps::default()),
-        bounds: Bounds::new(0.0, 0.0, 2.0, 2.0),
+        size: Size::<SizeRule>::fixed(2.0, 2.0),
+        position: Some(Point::default()),
         name: None,
         id: None,
         index: None,
@@ -319,10 +390,10 @@ fn undo_redo_sequence() {
     let two = to_json(&doc.template);
     assert!(doc.is_dirty());
     assert_eq!(doc.revision(), 2);
-    assert!(doc.template.element("frame-1").is_some());
+    assert!(doc.template.node("frame-1").is_some());
 
     assert!(doc.undo().unwrap());
-    assert!(doc.template.element("frame-1").is_none());
+    assert!(doc.template.node("frame-1").is_none());
     assert!(doc.undo().unwrap());
     assert_eq!(to_json(&doc.template), original);
     assert!(!doc.is_dirty());
@@ -332,7 +403,7 @@ fn undo_redo_sequence() {
     assert!(doc.redo().unwrap());
     assert!(!doc.redo().unwrap());
     assert_eq!(to_json(&doc.template), two);
-    assert_eq!(doc.template.element("frame-1").unwrap().id, "frame-1");
+    assert_eq!(doc.template.node("frame-1").unwrap().id, "frame-1");
     assert_eq!(doc.revision(), 6);
 
     doc.mark_saved();
@@ -351,8 +422,7 @@ fn undo_redo_sequence() {
 fn bind_resolves_placeholders() {
     let t = sample();
     let bound = bind(&t, &data(json!({"name": "Grace Hopper", "extra": 1}))).unwrap();
-    let text = bound.template.element("text-1").unwrap();
-    let ElementKind::Text(text) = &text.kind else {
+    let ElementKind::Text(text) = kind(&bound.template, "text-1") else {
         panic!("expected text")
     };
     assert_eq!(text.content, "Grace Hopper");
@@ -361,7 +431,7 @@ fn bind_resolves_placeholders() {
 
     // Falls back to the default.
     let bound = bind(&t, &Map::new()).unwrap();
-    let ElementKind::Qr(qr) = &bound.template.element("qr-1").unwrap().kind else {
+    let ElementKind::Qr(qr) = kind(&bound.template, "qr-1") else {
         panic!("expected qr")
     };
     assert_eq!(qr.data, "Ada Lovelace");
@@ -381,7 +451,7 @@ fn bind_resolves_placeholders() {
     .apply(&mut t2)
     .unwrap();
     let bound = bind(&t2, &data(json!({"name": "ada", "n": 7}))).unwrap();
-    let ElementKind::Text(p) = &bound.template.element("text-1").unwrap().kind else {
+    let ElementKind::Text(p) = kind(&bound.template, "text-1") else {
         panic!("expected text")
     };
     assert_eq!(p.content, "ADA #7\n");
@@ -407,14 +477,14 @@ fn bind_is_strict() {
     );
 
     let mut t = sample();
-    t.fields[0].default = None;
+    t.fields[0].when_missing = WhenMissing::Required;
     let err = bind(&t, &data(json!({"name": null}))).unwrap_err();
     assert_eq!(
         err.to_string(),
         "[bind error]: Missing value for required field `name`"
     );
 
-    t.fields[0].required = false;
+    t.fields[0].when_missing = WhenMissing::Empty;
     let bound = bind(&t, &Map::new()).unwrap();
     assert_eq!(bound.values["name"], json!(""));
 }
@@ -434,9 +504,9 @@ fn validation_checks() {
 
     // Outside printable area and invalid sizes.
     let mut t = sample();
-    t.elements[1].bounds.y = 5.0; // qr bottom 13 mm > 9.88 mm
-    t.elements[2].bounds.w = 0.0;
-    t.elements[0].bounds.w = 60.0; // past fixed content length of 50 mm
+    t.elements[1].position.y = 5.0; // qr bottom 14 mm > 9.88 mm
+    t.elements[2].size.width = FreeRule::Fixed(0.0);
+    t.elements[0].size.width = FreeRule::Fixed(60.0); // past content length of 50 mm
     let issues = validate(&t, &p, None);
     let outside: Vec<_> = issues
         .iter()
@@ -444,19 +514,23 @@ fn validation_checks() {
         .map(|i| i.element_id.as_deref().unwrap())
         .collect();
     assert_eq!(outside, ["rect-1", "qr-1"]);
-    assert!(
-        issues
-            .iter()
-            .any(|i| i.code == IssueCode::InvalidSize && i.element_id.as_deref() == Some("text-1"))
+    let invalid: Vec<_> = issues
+        .iter()
+        .filter(|i| i.code == IssueCode::InvalidSize)
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        invalid,
+        ["[validation error]: Invalid width of `text-1`: 0.00 mm, expected positive"]
     );
     assert!(has_errors(&issues));
 
     // Unknown placeholder and bad syntax.
     let mut t = sample();
-    if let ElementKind::Text(text) = &mut t.elements[2].kind {
+    if let ElementKind::Text(text) = &mut t.elements[2].node.kind {
         text.content = "{{ nope }}".into();
     }
-    if let ElementKind::Qr(qr) = &mut t.elements[1].kind {
+    if let ElementKind::Qr(qr) = &mut t.elements[1].node.kind {
         qr.data = "{{ name ".into();
     }
     let c = codes(&validate(&t, &p, None));
@@ -465,7 +539,7 @@ fn validation_checks() {
 
     // Required field without default.
     let mut t = sample();
-    t.fields[0].default = None;
+    t.fields[0].when_missing = WhenMissing::Required;
     let issues = validate(&t, &p, None);
     assert_eq!(codes(&issues), [IssueCode::RequiredFieldWithoutDefault]);
     assert_eq!(issues[0].severity, Severity::Warning);
@@ -473,12 +547,12 @@ fn validation_checks() {
 
     // Unsupported tape width.
     let mut t = sample();
-    t.tape.width_mm = 13.0;
+    tape_mut(&mut t).size = 13.0;
     assert!(codes(&validate(&t, &p, None)).contains(&IssueCode::UnsupportedTapeWidth));
 
     // Loaded tape mismatch names what to switch to.
     let t = sample();
-    let loaded = TapeSpec::laminated(24.0, Color::Yellow, Color::Black);
+    let loaded = Cassette::laminated(24.0, Color::Yellow, Color::Black);
     let issues = validate(&t, &p, Some(&loaded));
     let mismatches: Vec<_> = issues
         .iter()
@@ -487,7 +561,7 @@ fn validation_checks() {
     assert_eq!(mismatches.len(), 1);
     assert_eq!(
         mismatches[0].to_string(),
-        "[validation error]: Expected tape width 12 mm, loaded 24 mm: \
+        "[validation error]: Expected tape size 12 mm, loaded 24 mm: \
          switch to 12 mm laminated, black on white tape"
     );
     // The colour differs too: a warning that printing may override.
@@ -501,51 +575,47 @@ fn validation_checks() {
         "[validation warning]: Expected white tape, loaded yellow: \
          switch to 12 mm laminated, black on white tape or allow mismatch"
     );
-    let loaded = TapeSpec {
-        media: MediaKind::NonLaminated,
-        ..TapeSpec::laminated(12.0, Color::White, Color::Black)
-    };
+    let mut loaded = Cassette::laminated(12.0, Color::White, Color::Black);
+    loaded.material.r#type = MaterialType::NonLaminated;
     let issues = validate(&t, &p, Some(&loaded));
     assert!(!has_errors(&issues));
     assert!(codes(&issues).contains(&IssueCode::TapeAttributeMismatch));
     // HS 11.7 mm prints pins 31..97, 12 mm tape 29..99: a width mismatch.
-    let loaded = TapeSpec {
-        media: MediaKind::HeatShrink,
-        ..TapeSpec::laminated(11.7, Color::White, Color::Black)
-    };
+    let mut loaded = Cassette::laminated(11.7, Color::White, Color::Black);
+    loaded.material.r#type = MaterialType::HeatShrink;
     let mut any_media = t.clone();
-    any_media.requirements.enforce_media = false;
+    tape_mut(&mut any_media).common.enforce.material.r#type = false;
     let issues = validate(&any_media, &p, Some(&loaded));
     assert!(
         issues.iter().any(|i| i.code == IssueCode::TapeMismatch
             && i.message
-                .starts_with("Expected tape width 12 mm, loaded 11.7 mm")),
+                .starts_with("Expected tape size 12 mm, loaded 11.7 mm")),
         "{issues:?}"
     );
     let mut relaxed = t.clone();
-    relaxed.requirements.enforce_tape_color = false;
-    let loaded = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+    tape_mut(&mut relaxed).common.enforce.material.color = false;
+    let loaded = Cassette::laminated(12.0, Color::Yellow, Color::Black);
     assert!(validate(&relaxed, &p, Some(&loaded)).is_empty());
 
     // Half cut on non-laminated media.
     let mut t = sample();
-    t.tape.media = MediaKind::NonLaminated;
+    tape_mut(&mut t).common.material.r#type = MaterialType::NonLaminated;
     let issues = validate(&t, &p, None);
     assert_eq!(codes(&issues), [IssueCode::HalfCutUnsupported]);
     assert_eq!(issues[0].severity, Severity::Warning);
-    t.half_cut = false;
+    tape_mut(&mut t).common.system = Some(System::BrotherPtouch { half_cut: false });
     assert!(validate(&t, &p, None).is_empty());
 
     // Remaining checks: duplicates, properties, length, margins, device.
     let mut t = sample();
-    t.elements[1].id = "rect-1".into();
+    t.elements[1].node.id = "rect-1".into();
     t.fields.push(t.fields[0].clone());
-    if let ElementKind::Frame(r) = &mut t.elements[0].kind {
-        r.stroke_mm = -1.0;
+    if let ElementKind::Frame(r) = &mut t.elements[0].node.kind {
+        r.stroke = Some(Stroke::new(-1.0));
     }
-    t.length = LabelLength::Fixed { mm: 2000.0 };
-    t.margins.leading_mm = 0.5;
-    t.dpi = 360;
+    tape_mut(&mut t).length = LabelLength::Fixed(2000.0);
+    tape_mut(&mut t).margins.leading = 0.5;
+    tape_mut(&mut t).common.resolution = 360;
     let c = codes(&validate(&t, &p, None));
     for code in [
         IssueCode::DuplicateElementId,
@@ -554,6 +624,7 @@ fn validation_checks() {
         IssueCode::LengthOutOfRange,
         IssueCode::MarginBelowMinimum,
         IssueCode::ResolutionMismatch,
+        IssueCode::PrintableSizeMismatch,
     ] {
         assert!(c.contains(&code), "{code}");
     }
@@ -564,31 +635,38 @@ fn convert_12_to_24_mm() {
     let p = pt_p750w();
     let t = sample();
     let mut converted = t.clone();
-    let tape = TapeSpec::laminated(24.0, Color::White, Color::Black);
-    let inverse = Command::ConvertToTape { tape: tape.clone() }
-        .apply(&mut converted)
-        .unwrap();
+    let tape = Cassette::laminated(24.0, Color::White, Color::Black);
+    let cmd = tape_command(&t, tape.clone(), 180, true).unwrap();
+    let Command::ConvertMedia { media } = &cmd else {
+        panic!("{cmd:?}")
+    };
+    let printable = media.as_tape().unwrap().printable.size;
+    assert_eq!(printable, 18.06);
+    let inverse = cmd.apply(&mut converted).unwrap();
 
-    let s = p.printable_height_mm(24.0).unwrap() / p.printable_height_mm(12.0).unwrap();
-    assert!((s - 128.0 / 70.0).abs() < 1e-12);
-    assert_eq!(converted.tape, tape);
-    assert_eq!(converted.margins, t.margins);
+    let s = 18.06 / 9.87;
+    assert_eq!(cassette(&converted), tape);
+    assert_eq!(
+        converted.media.as_tape().unwrap().margins,
+        t.media.as_tape().unwrap().margins
+    );
 
-    let qr = converted.element("qr-1").unwrap().bounds;
-    assert!((qr.x - 0.5 * s).abs() < 1e-9);
-    assert!((qr.h - 9.0 * s).abs() < 1e-9);
-    let ElementKind::Text(text) = &converted.element("text-1").unwrap().kind else {
+    let qr = &converted.elements[1];
+    assert!((qr.position.x - 0.5 * s).abs() < 1e-9);
+    assert_eq!(qr.size.height, FreeRule::Fixed(9.0 * s));
+    let ElementKind::Text(text) = kind(&converted, "text-1") else {
         panic!("expected text")
     };
-    assert_eq!(text.size, FontSize::FitFrame { max_pt: 24.0 * s });
-    let ElementKind::Frame(rect) = &converted.element("rect-1").unwrap().kind else {
+    assert_eq!(text.size, FontSize::FitBox { max: 24.0 * s });
+    let ElementKind::Frame(rect) = kind(&converted, "rect-1") else {
         panic!("expected frame")
     };
-    assert!((rect.stroke_mm - 0.3 * s).abs() < 1e-12);
-    let LabelLength::Fixed { mm } = converted.length else {
+    assert!((rect.stroke.unwrap().width - 0.3 * s).abs() < 1e-12);
+    assert!((rect.corner_radius - s).abs() < 1e-12);
+    let LabelLength::Fixed(length) = converted.media.as_tape().unwrap().length else {
         panic!("expected fixed length")
     };
-    assert!((mm - (50.0 * s + 4.0)).abs() < 1e-9);
+    assert!((length - (50.0 * s + 4.0)).abs() < 1e-9);
 
     // Layout that fit 12 mm fits 24 mm.
     assert!(validate(&converted, &p, Some(&tape)).is_empty());
@@ -598,20 +676,143 @@ fn convert_12_to_24_mm() {
 }
 
 #[test]
-fn set_dpi_checks_and_undoes() {
+fn update_media_resolution_checks_and_undoes() {
     let mut t = sample();
-    assert_eq!(t.dpi, 180);
-    let inverse = Command::SetDpi { dpi: 360 }.apply(&mut t).unwrap();
-    assert_eq!(t.dpi, 360);
-    assert_eq!(inverse, Command::SetDpi { dpi: 180 });
-    let err = Command::SetDpi { dpi: 300 }.apply(&mut t).unwrap_err();
+    assert_eq!(t.media.resolution(), 180);
+    let inverse = update_media(&mut t, json!({"resolution": 360}));
+    assert_eq!(t.media.resolution(), 360);
+    // 12 mm TZe is 150 pins at 360 dpi.
+    assert_eq!(t.media.as_tape().unwrap().printable.size, 10.58);
+    assert_eq!(
+        inverse,
+        Command::SetMedia {
+            media: sample().media
+        }
+    );
+    let err = Command::UpdateMedia {
+        properties: props(json!({"resolution": 300})),
+    }
+    .apply(&mut t)
+    .unwrap_err();
     assert_eq!(
         err.to_string(),
         "[model error]: Unsupported resolution 300 dpi, expected 180 or 360"
     );
-    assert_eq!(t.dpi, 360);
+    assert_eq!(t.media.resolution(), 360);
     inverse.apply(&mut t).unwrap();
     assert_eq!(t, sample());
+}
+
+#[test]
+fn update_media_merges_and_fills_printable() {
+    let mut t = sample();
+    // Colours merge into the material; `type` there is no tag.
+    update_media(&mut t, json!({"material": {"type": "fabric"}}));
+    let m = t.media.material();
+    assert_eq!(
+        (&m.r#type, &m.color, &m.text_color),
+        (&MaterialType::Fabric, &Color::White, &Color::Black)
+    );
+    update_media(&mut t, json!({"enforce": {"material": {"type": false}}}));
+    let e = t.media.enforce();
+    assert!(!e.material.r#type && e.material.color && e.size);
+
+    // A new size takes the pin table's printable size, unless given.
+    update_media(&mut t, json!({"size": 24}));
+    assert_eq!(t.media.as_tape().unwrap().printable.size, 18.06);
+    update_media(&mut t, json!({"size": 9, "printable": {"size": 7}}));
+    assert_eq!(t.media.as_tape().unwrap().printable.size, 7.0);
+    // Generic tape keeps its printable size.
+    update_media(&mut t, json!({"system": null, "size": 12}));
+    assert_eq!(t.media.as_tape().unwrap().printable.size, 7.0);
+    assert_eq!(t.media.system(), None);
+    // Tubes have their own pin table.
+    update_media(
+        &mut t,
+        json!({"system": {"type": "brother_ptouch"}, "size": 17.7,
+               "material": {"type": "heat_shrink"}}),
+    );
+    assert_eq!(t.media.as_tape().unwrap().printable.size, 14.95);
+    // `null` resets a key to its default.
+    update_media(&mut t, json!({"margins": null}));
+    assert_eq!(t.media.as_tape().unwrap().margins, TapeMargins::default());
+}
+
+/// A changed `type` starts from the defaults of the new variant, and the
+/// inverse restores the old media exactly.
+#[test]
+fn update_media_changes_type_and_undoes() {
+    let original = sample();
+    let mut t = original.clone();
+    let inverse = update_media(
+        &mut t,
+        json!({"type": "label", "width": 62, "height": 29, "corner_radius": 2}),
+    );
+    let Media::Label(l) = &t.media else {
+        panic!("{:?}", t.media)
+    };
+    assert_eq!((l.width, l.height, l.corner_radius), (62.0, 29.0, 2.0));
+    assert_eq!(l.common, MediaCommon::default());
+    assert_eq!(
+        codes(&validate(&t, &pt_p750w(), None)),
+        [IssueCode::UnsupportedMedia]
+    );
+    let redo = inverse.apply(&mut t).unwrap();
+    assert_eq!(t, original);
+    redo.apply(&mut t).unwrap();
+    assert_eq!(t.media.type_name(), "label");
+
+    // Back to tape: Brother tape takes the printable size of the table.
+    update_media(
+        &mut t,
+        json!({"type": "tape", "size": 12, "system": {"type": "brother_ptouch"}}),
+    );
+    let tape = t.media.as_tape().unwrap();
+    assert_eq!(tape.printable.size, 9.87);
+    // Generic tape needs it.
+    let err = Command::UpdateMedia {
+        properties: props(json!({"type": "label", "width": 1, "height": 1})),
+    }
+    .apply(&mut t)
+    .and_then(|_| {
+        Command::UpdateMedia {
+            properties: props(json!({"type": "tape", "size": 12})),
+        }
+        .apply(&mut t)
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("missing field `printable`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn convert_media_scales_by_printable_across() {
+    let t = sample();
+    // To a 24 mm wide band of a vertical label: 2 mm margins each side.
+    let label = Media::Label(LabelMedia {
+        width: 28.0,
+        height: 60.0,
+        margins: Padding::uniform(2.0),
+        corner_radius: 0.0,
+        common: MediaCommon {
+            orientation: Orientation::Vertical,
+            ..MediaCommon::default()
+        },
+    });
+    let mut converted = t.clone();
+    let inverse = Command::ConvertMedia {
+        media: label.clone(),
+    }
+    .apply(&mut converted)
+    .unwrap();
+    assert_eq!(converted.media, label);
+    let s = 24.0 / 9.87;
+    let qr = &converted.elements[1];
+    assert_eq!(qr.size.height, FreeRule::Fixed(9.0 * s));
+    inverse.apply(&mut converted).unwrap();
+    assert_eq!(converted, t);
 }
 
 /// The template's resolution picks the reference pin table: 12 mm TZe is
@@ -621,19 +822,24 @@ fn reference_profile_follows_dpi() {
     let mut t = sample();
     let p180 = t.reference_profile().unwrap();
     assert_eq!(p180.id, PT_P750W_ID);
-    t.dpi = 360;
+    tape_mut(&mut t).common.resolution = 360;
     let p360 = t.reference_profile().unwrap();
     assert_eq!(p360.dpi(), 360);
-    let h = p360.printable_height_for(&t.tape).unwrap();
+    let h = p360.printable_height_for(&cassette(&t)).unwrap();
     assert!((h - 150.0 * 25.4 / 360.0).abs() < 1e-9);
     // 36 mm only exists at 360 dpi; at 180 dpi validation reports it.
-    t.tape.width_mm = 36.0;
-    assert!(t.reference_profile().unwrap().supports_tape(&t.tape));
-    t.dpi = 180;
+    tape_mut(&mut t).size = 36.0;
+    assert!(t.reference_profile().unwrap().supports_tape(&cassette(&t)));
+    tape_mut(&mut t).common.resolution = 180;
     let p = t.reference_profile().unwrap();
     assert!(codes(&validate(&t, &p, None)).contains(&IssueCode::UnsupportedTapeWidth));
-    t.dpi = 300;
+    tape_mut(&mut t).common.resolution = 300;
     assert!(t.reference_profile().is_none());
+    // Media of no printer system take the first profile of their
+    // resolution.
+    tape_mut(&mut t).common.resolution = 360;
+    tape_mut(&mut t).common.system = None;
+    assert_eq!(t.reference_profile().unwrap().dpi(), 360);
 }
 
 /// A 360 dpi template printed on a 180 dpi printer warns and validates
@@ -642,9 +848,9 @@ fn reference_profile_follows_dpi() {
 #[test]
 fn printing_at_other_resolution_warns() {
     let mut t = sample();
-    t.dpi = 360;
+    update_media(&mut t, json!({"resolution": 360}));
     let p750w = pt_p750w();
-    let issues = validate(&t, &p750w, Some(&t.tape));
+    let issues = validate(&t, &p750w, Some(&cassette(&t)));
     let mismatch: Vec<_> = issues
         .iter()
         .filter(|i| i.code == IssueCode::ResolutionMismatch)
@@ -657,112 +863,147 @@ fn printing_at_other_resolution_warns() {
     );
     assert!(!has_errors(&issues));
     // 10.58 mm printable at 360 dpi, 9.87 mm at 180 dpi.
-    let qr = t.elements.iter().position(|e| e.id == "qr-1").unwrap();
-    t.elements[qr].bounds.y = 0.0;
-    t.elements[qr].bounds.h = 10.5;
+    let qr = t.elements.iter().position(|e| e.node.id == "qr-1").unwrap();
+    t.elements[qr].position.y = 0.0;
+    t.elements[qr].size.height = FreeRule::Fixed(10.5);
     let p900 = t.reference_profile().unwrap();
     assert!(!has_errors(&validate(&t, &p900, None)));
     assert!(codes(&validate(&t, &p750w, None)).contains(&IssueCode::OutsidePrintableArea));
 }
 
 #[test]
-fn convert_uses_template_resolution() {
+fn tape_command_uses_template_resolution() {
     let mut t = sample();
-    t.dpi = 360;
-    let tape = TapeSpec::laminated(24.0, Color::White, Color::Black);
-    let converted = convert_to_tape(&t, &tape).unwrap();
-    let s = 320.0 / 150.0;
-    let qr = converted.element("qr-1").unwrap().bounds;
-    assert!((qr.h - 9.0 * s).abs() < 1e-9);
-    // 36 mm has no pin table at 180 dpi.
-    t.dpi = 180;
-    let wide = TapeSpec::laminated(36.0, Color::White, Color::Black);
+    update_media(&mut t, json!({"resolution": 360}));
+    let tape = Cassette::laminated(24.0, Color::White, Color::Black);
+    let Command::ConvertMedia { media } = tape_command(&t, tape, 360, true).unwrap() else {
+        panic!("expected convert_media")
+    };
+    let converted = convert_media(&t, &media).unwrap();
+    // 12 mm is 150 pins and 24 mm 320 pins at 360 dpi.
+    assert_eq!(media.as_tape().unwrap().printable.size, 22.57);
+    let s = 22.57 / 10.58;
+    let FreeRule::Fixed(h) = converted.elements[1].size.height else {
+        panic!("expected fixed height");
+    };
+    assert!((h - 9.0 * s).abs() < 1e-9);
+    // 36 mm has no pin table at 180 dpi: the printable size stays, no
+    // scaling.
+    let wide = Cassette::laminated(36.0, Color::White, Color::Black);
+    let Command::SetMedia { media } = tape_command(&sample(), wide.clone(), 180, true).unwrap()
+    else {
+        panic!("expected set_media")
+    };
+    assert_eq!(media.as_tape().unwrap().printable.size, 9.87);
     assert_eq!(
-        convert_to_tape(&t, &wide).unwrap_err().to_string(),
-        "[model error]: Unsupported tape width 36 mm at 180 dpi"
+        TapeMedia::brother(wide, 180).unwrap_err().to_string(),
+        "[model error]: Unsupported tape size 36 mm at 180 dpi"
+    );
+    // Label media have no cassette.
+    let mut label = sample();
+    update_media(
+        &mut label,
+        json!({"type": "label", "width": 50, "height": 30}),
+    );
+    assert_eq!(
+        tape_command(&label, Cassette::default(), 180, true)
+            .unwrap_err()
+            .to_string(),
+        "[media error]: Unsupported media `label`, expected `tape`"
     );
 }
 
 /// Adapting to a 360 dpi printer with 24 mm tape: the resolution first,
 /// then the tape scaled at 360 dpi, one batch that undoes in one step.
 #[test]
-fn adapt_to_printer_sets_dpi_then_converts() {
+fn adapt_to_printer_sets_resolution_then_converts() {
     let t = sample();
-    assert_eq!((t.dpi, t.tape.width_mm), (180, 12.0));
     let p900w = device_profile("brother-pt-p900w").unwrap();
-    let tape = TapeSpec::laminated(24.0, Color::Yellow, Color::Black);
-    let cmd = adapt_to_printer(&t, &tape, &p900w, true).unwrap();
-    assert_eq!(
-        cmd,
-        Command::Batch {
-            commands: vec![
-                Command::SetDpi { dpi: 360 },
-                Command::ConvertToTape { tape: tape.clone() },
-            ]
-        }
-    );
+    let tape = Cassette::laminated(24.0, Color::Yellow, Color::Black);
+    let cmd = adapt_to_printer(&t, &tape, &p900w, true).unwrap().unwrap();
+    let Command::Batch { commands } = &cmd else {
+        panic!("{cmd:?}")
+    };
+    assert!(matches!(
+        commands[..],
+        [Command::SetMedia { .. }, Command::ConvertMedia { .. }]
+    ));
     let mut adapted = t.clone();
     let inverse = cmd.apply(&mut adapted).unwrap();
-    assert_eq!((adapted.dpi, &adapted.tape), (360, &tape));
+    assert_eq!(
+        (adapted.media.resolution(), cassette(&adapted)),
+        (360, tape.clone())
+    );
     // 12 mm is 150 pins and 24 mm 320 pins at 360 dpi.
-    let qr = adapted.element("qr-1").unwrap().bounds;
-    let before = t.element("qr-1").unwrap().bounds;
-    assert!((qr.h - before.h * 320.0 / 150.0).abs() < 1e-9);
+    let FreeRule::Fixed(h) = adapted.elements[1].size.height else {
+        panic!("expected fixed height");
+    };
+    assert!((h - 9.0 * 22.57 / 10.58).abs() < 1e-9);
     inverse.apply(&mut adapted).unwrap();
     assert_eq!(adapted, t);
 
     // Scale layout off: the tape only.
-    assert_eq!(
-        adapt_to_printer(&t, &tape, &p900w, false).unwrap(),
-        Command::Batch {
-            commands: vec![
-                Command::SetDpi { dpi: 360 },
-                Command::SetTape { tape: tape.clone() },
-            ]
-        }
-    );
+    let cmd = adapt_to_printer(&t, &tape, &p900w, false).unwrap().unwrap();
+    let Command::Batch { commands } = &cmd else {
+        panic!("{cmd:?}")
+    };
+    assert!(matches!(
+        commands[..],
+        [Command::SetMedia { .. }, Command::SetMedia { .. }]
+    ));
 }
 
 #[test]
 fn adapt_to_printer_at_same_dpi_changes_tape_only() {
     let t = sample();
     let p750w = pt_p750w();
-    let narrow = TapeSpec::laminated(9.0, Color::Yellow, Color::Black);
+    let narrow = Cassette::laminated(9.0, Color::Yellow, Color::Black);
+    let mut narrow_media = t.media.clone();
+    let tape = narrow_media.as_tape_mut().unwrap();
+    tape.size = 9.0;
+    tape.printable.size = 7.05;
+    tape.common.material.color = Color::Yellow;
     assert_eq!(
         adapt_to_printer(&t, &narrow, &p750w, true).unwrap(),
-        Command::Batch {
-            commands: vec![Command::ConvertToTape {
-                tape: narrow.clone()
+        Some(Command::Batch {
+            commands: vec![Command::ConvertMedia {
+                media: narrow_media.clone()
             }]
-        }
+        })
     );
-    // Same width, other colour: the printable height stays, no scaling.
-    let yellow = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+    // Same width, other colour: the printable size stays, no scaling.
+    let yellow = Cassette::laminated(12.0, Color::Yellow, Color::Black);
+    let Some(Command::Batch { commands }) = adapt_to_printer(&t, &yellow, &p750w, true).unwrap()
+    else {
+        panic!("expected batch")
+    };
+    assert!(matches!(commands[..], [Command::SetMedia { .. }]));
     assert_eq!(
-        adapt_to_printer(&t, &yellow, &p750w, true).unwrap(),
-        Command::Batch {
-            commands: vec![Command::SetTape {
-                tape: yellow.clone()
-            }]
+        tape_command(&t, narrow, 180, false).unwrap(),
+        Command::SetMedia {
+            media: narrow_media
         }
-    );
-    assert_eq!(
-        tape_command(&t, narrow.clone(), 180, false),
-        Command::SetTape { tape: narrow }
     );
 }
 
 #[test]
 fn adapt_to_printer_matching_tape() {
     let t = sample();
-    assert_eq!(adapt_to_printer(&t, &t.tape, &pt_p750w(), true), None);
+    assert_eq!(
+        adapt_to_printer(&t, &cassette(&t), &pt_p750w(), true).unwrap(),
+        None
+    );
     // Same tape on a 360 dpi printer: the resolution only.
     let p900w = device_profile("brother-pt-p900w").unwrap();
+    let mut at360 = t.media.clone();
+    let tape = at360.as_tape_mut().unwrap();
+    tape.common.resolution = 360;
+    tape.printable.size = 10.58;
     assert_eq!(
-        adapt_to_printer(&t, &t.tape, &p900w, true).unwrap(),
-        Command::Batch {
-            commands: vec![Command::SetDpi { dpi: 360 }]
-        }
+        adapt_to_printer(&t, &cassette(&t), &p900w, true).unwrap(),
+        Some(Command::Batch {
+            commands: vec![Command::SetMedia { media: at360 }]
+        })
     );
 }
 
@@ -771,7 +1012,14 @@ fn schemas_describe_types() {
     let template = serde_json::to_value(template_schema()).unwrap();
     assert!(template["properties"]["elements"].is_object());
     let command = serde_json::to_string(&command_schema()).unwrap();
-    for op in ["add_element", "convert_to_tape", "update_element", "batch"] {
+    for op in [
+        "add_element",
+        "convert_media",
+        "update_media",
+        "set_media",
+        "update_element",
+        "batch",
+    ] {
         assert!(command.contains(op), "{op}");
     }
 }
@@ -780,22 +1028,21 @@ fn schemas_describe_types() {
 fn catalogue_covers_sample_tape() {
     let p = pt_p750w();
     let t = sample();
-    assert!(p.catalogue_for_width(12.0).any(|c| *c == t.tape));
+    assert!(p.catalogue_for_width(12.0).any(|c| *c == cassette(&t)));
 }
 
 #[test]
 fn heat_shrink_templates() {
     let p = pt_p750w();
-    let tube = TapeSpec {
-        width_mm: 17.7,
-        media: MediaKind::HeatShrink,
-        tape_color: Color::White,
-        text_color: Color::Black,
-    };
+    let mut tube = Cassette::laminated(17.7, Color::White, Color::Black);
+    tube.material.r#type = MaterialType::HeatShrink;
     let mut t = sample();
     t.elements.clear();
-    t.tape = tube.clone();
-    t.half_cut = true;
+    update_media(
+        &mut t,
+        json!({"size": 17.7, "material": {"type": "heat_shrink"}}),
+    );
+    assert_eq!(cassette(&t), tube);
     let issues = validate(&t, &p, None);
     assert_eq!(codes(&issues), [IssueCode::HalfCutUnsupported]);
     assert_eq!(
@@ -803,9 +1050,9 @@ fn heat_shrink_templates() {
         "[validation warning]: Cannot half cut heat-shrink 2:1 tube: full cut only, disable half cut"
     );
 
-    t.half_cut = false;
+    update_media(&mut t, json!({"system": {"half_cut": false}}));
     assert!(validate(&t, &p, None).is_empty());
-    t.length = LabelLength::Fixed { mm: 600.0 };
+    tape_mut(&mut t).length = LabelLength::Fixed(600.0);
     assert_eq!(
         codes(&validate(&t, &p, None)),
         [IssueCode::LengthOutOfRange]
@@ -813,8 +1060,8 @@ fn heat_shrink_templates() {
 
     // 17.7 mm exists only as a tube.
     let mut flat = t.clone();
-    flat.length = LabelLength::Fixed { mm: 30.0 };
-    flat.tape.media = MediaKind::Laminated;
+    tape_mut(&mut flat).length = LabelLength::Fixed(30.0);
+    tape_mut(&mut flat).common.material.r#type = MaterialType::Laminated;
     let issues = validate(&flat, &p, None);
     assert_eq!(codes(&issues), [IssueCode::UnsupportedTapeWidth]);
     assert_eq!(
@@ -823,12 +1070,9 @@ fn heat_shrink_templates() {
     );
 
     // HS 3:1 9.0 mm and 9 mm tape differ in printable height.
-    let hs3 = TapeSpec {
-        width_mm: 9.0,
-        media: MediaKind::HeatShrink3To1,
-        ..tube.clone()
-    };
-    let flat9 = TapeSpec::laminated(9.0, Color::White, Color::Black);
+    let mut hs3 = Cassette::laminated(9.0, Color::White, Color::Black);
+    hs3.material.r#type = MaterialType::HeatShrink3To1;
+    let flat9 = Cassette::laminated(9.0, Color::White, Color::Black);
     assert!((p.printable_height_for(&hs3).unwrap() - 44.0 * 25.4 / 180.0).abs() < 1e-9);
     assert!((p.printable_height_for(&flat9).unwrap() - 50.0 * 25.4 / 180.0).abs() < 1e-9);
     assert!(p.catalogue_for_width(17.7).any(|c| *c == tube));
@@ -860,50 +1104,55 @@ fn history_labels_move_between_stacks() {
 fn qr_size_properties() {
     // Absent keys take the defaults, which are not written back.
     let t = sample();
-    let ElementKind::Qr(qr) = &t.elements[1].kind else {
+    let ElementKind::Qr(qr) = kind(&t, "qr-1") else {
         panic!("expected qr")
     };
     assert_eq!(qr.quiet_zone, QR_STANDARD_QUIET_ZONE);
-    assert_eq!(qr.module_dots, None);
+    assert_eq!(qr.module_size, ModuleSize::FitBox);
     let v = to_json(&t);
     assert!(v["elements"][1]["kind"].get("quiet_zone").is_none());
+    assert!(v["elements"][1]["kind"].get("module_size").is_none());
 
     let mut t = sample();
     let cmd = Command::UpdateElement {
         id: "qr-1".into(),
-        properties: props(json!({"quiet_zone": 2, "module_dots": 3})),
+        properties: props(json!({"quiet_zone": 2, "module_size": 3})),
     };
     cmd.apply(&mut t).unwrap();
     let v = to_json(&t);
     assert_eq!(v["elements"][1]["kind"]["quiet_zone"], 2);
-    assert_eq!(v["elements"][1]["kind"]["module_dots"], 3);
+    assert_eq!(v["elements"][1]["kind"]["module_size"], 3);
     assert!(validate(&t, &pt_p750w(), None).is_empty());
 
     let cmd = Command::UpdateElement {
         id: "qr-1".into(),
-        properties: props(json!({"quiet_zone": 5, "module_dots": 9})),
+        properties: props(json!({"quiet_zone": 5})),
     };
     cmd.apply(&mut t).unwrap();
     let issues = validate(&t, &pt_p750w(), None);
     let messages: Vec<String> = issues.iter().map(ToString::to_string).collect();
     assert_eq!(
         messages,
-        [
-            "[validation error]: Invalid quiet zone 5 in `qr-1`, expected 0 to 4 modules",
-            "[validation error]: Invalid module size 9 in `qr-1`, expected 1 to 8 dots",
-        ]
-    );
-    if let ElementKind::Qr(qr) = &mut t.elements[1].kind {
-        qr.quiet_zone = 0;
-        qr.module_dots = Some(0);
-    }
-    assert_eq!(
-        codes(&validate(&t, &pt_p750w(), None)),
-        [IssueCode::InvalidProperty]
+        ["[validation error]: Invalid quiet zone 5 in `qr-1`, expected 0 to 4 modules"]
     );
 
+    // A module size out of range does not parse.
+    for dots in [0, 9] {
+        let err = Command::UpdateElement {
+            id: "qr-1".into(),
+            properties: props(json!({ "module_size": dots })),
+        }
+        .apply(&mut t)
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("invalid module size {dots}, expected 1 to 8 dots")),
+            "{err}"
+        );
+    }
+
     let schema = serde_json::to_string(&template_schema()).unwrap();
-    assert!(schema.contains("quiet_zone") && schema.contains("module_dots"));
+    assert!(schema.contains("quiet_zone") && schema.contains("module_size"));
 }
 
 #[test]
@@ -919,25 +1168,26 @@ fn symbology_names_and_hints() {
 fn printable_height_messages_match_reported_height() {
     let p = pt_p750w();
     let mut t = sample();
-    t.tape = TapeSpec::laminated(9.0, Color::White, Color::Black);
+    update_media(&mut t, json!({"size": 9}));
     t.elements.truncate(1);
-    let reported = p.reported_height_for(&t.tape).unwrap();
+    let reported = p.reported_height_for(&cassette(&t)).unwrap();
+    assert_eq!(t.media.as_tape().unwrap().printable.size, reported);
     assert_eq!(reported, 7.05);
 
-    // A bounds ending exactly at the reported height passes.
-    t.elements[0].bounds.h = reported;
+    // A box ending exactly at the reported height passes.
+    t.elements[0].size.height = FreeRule::Fixed(reported);
     assert!(validate(&t, &p, None).is_empty());
 
     // The nominal 7.1 mm lies past the pins; the message rounds the edge
     // up and the limit down.
-    t.elements[0].bounds.h = 7.1;
+    t.elements[0].size.height = FreeRule::Fixed(7.1);
     let issues = validate(&t, &p, None);
     assert_eq!(codes(&issues), [IssueCode::OutsidePrintableArea]);
     assert_eq!(
         issues[0].message,
         "Outside printable area: `rect-1` bottom edge at 7.10 mm, printable height 7.05 mm"
     );
-    t.elements[0].bounds.h = 7.0556;
+    t.elements[0].size.height = FreeRule::Fixed(7.0556);
     let issues = validate(&t, &p, None);
     assert!(
         issues[0]
@@ -948,8 +1198,111 @@ fn printable_height_messages_match_reported_height() {
     );
 
     // Past a lower limit the value rounds down.
-    t.elements[0].bounds.h = 5.0;
-    t.elements[0].bounds.y = -0.001;
+    t.elements[0].size.height = FreeRule::Fixed(5.0);
+    t.elements[0].position.y = -0.001;
     let issues = validate(&t, &p, None);
     assert!(issues[0].message.ends_with("top edge at -0.01 mm"));
+}
+
+#[test]
+fn media_validation() {
+    let p = pt_p750w();
+
+    // A hand-edited printable size of Brother tape warns.
+    let mut t = sample();
+    tape_mut(&mut t).printable.size = 9.5;
+    let issues = validate(&t, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::PrintableSizeMismatch]);
+    assert_eq!(
+        issues[0].to_string(),
+        "[validation warning]: Unexpected printable size 9.5 mm for 12 mm tape at 180 dpi, \
+         expected 9.87 mm"
+    );
+    // The unrounded pin table value passes too.
+    tape_mut(&mut t).printable.size = 70.0 * 25.4 / 180.0;
+    assert!(validate(&t, &p, None).is_empty());
+    // Generic tape has no table to compare with, and does not print.
+    tape_mut(&mut t).printable.size = 9.95;
+    tape_mut(&mut t).common.system = None;
+    let issues = validate(&t, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::UnsupportedMedia]);
+    assert_eq!(
+        issues[0].message,
+        "Missing media system, expected `brother_ptouch`"
+    );
+
+    // Tape dimensions.
+    let mut t = sample();
+    t.elements.clear();
+    let tape = tape_mut(&mut t);
+    tape.printable.size = 13.0;
+    tape.margins.trailing = -1.0;
+    let messages: Vec<String> = validate(&t, &p, None)
+        .into_iter()
+        .filter(|i| i.code == IssueCode::InvalidMedia)
+        .map(|i| i.message)
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Invalid media printable size 13 mm, expected at most tape size 12 mm",
+            "Invalid media trailing margin -1 mm, expected non-negative",
+        ]
+    );
+
+    // A resolution without pin table, as `set_media` may store.
+    let mut t = sample();
+    let mut media = t.media.clone();
+    media.common_mut().resolution = 300;
+    Command::SetMedia { media }.apply(&mut t).unwrap();
+    let issues = validate(&t, &p, None);
+    assert!(
+        issues.iter().any(|i| i.code == IssueCode::UnsupportedMedia
+            && i.message == "Unsupported resolution 300 dpi, expected 180 or 360"),
+        "{issues:#?}"
+    );
+
+    // Labels: positive size, margins smaller than the size; the canvas
+    // inside the margins bounds the content.
+    let mut t = sample();
+    update_media(
+        &mut t,
+        json!({"type": "label", "width": 30, "height": 0,
+               "margins": {"left": 20, "right": 10}, "corner_radius": -1}),
+    );
+    let issues = validate(&t, &p, None);
+    let messages: Vec<&str> = issues
+        .iter()
+        .filter(|i| i.code == IssueCode::InvalidMedia)
+        .map(|i| i.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Invalid media margins across width: 30 mm, expected less than 30 mm",
+            "Invalid media height 0 mm, expected positive",
+            "Invalid media corner radius -1 mm, expected non-negative",
+        ]
+    );
+    assert!(codes(&issues).contains(&IssueCode::UnsupportedMedia));
+    update_media(
+        &mut t,
+        json!({"width": 60, "height": 10, "margins": {"left": 2, "right": 2, "top": 1, "bottom": 1},
+               "corner_radius": 1}),
+    );
+    let issues = validate(&t, &p, None);
+    assert_eq!(
+        issues[0].message,
+        "Unsupported media `label`, expected `tape`"
+    );
+    assert!(
+        issues[1..]
+            .iter()
+            .all(|i| i.code == IssueCode::OutsidePrintableArea),
+        "{issues:#?}"
+    );
+    assert_eq!(
+        issues[1].message,
+        "Outside printable area: `rect-1` bottom edge at 9.80 mm, printable height 8.00 mm"
+    );
 }

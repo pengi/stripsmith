@@ -14,8 +14,8 @@ use stripsmith_app::Row;
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::actions::EditAction;
 use stripsmith_model::{
-    Bounds, Color, Command, CrossAlign, Element, ElementKind, Field, FontSize, LayoutDirection,
-    SizeMode, TapeSpec,
+    Cassette, Color, Command, CrossAlign, ElementKind, ElementRef, Field, FontSize,
+    LayoutDirection, Point, Size, SizeRule, WhenMissing, tape_command,
 };
 
 const AUTO_LAYOUT: &str = "Auto layout (Shift+A)";
@@ -28,13 +28,12 @@ fn row(room: &str, rack: &str, shelf: &str) -> Row {
 /// shelf and three data rows of different lengths; no elements.
 fn empty_with_fields(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     let mut h = harness_with(None, theme);
-    let mut commands = vec![Command::SetTape {
-        tape: TapeSpec::laminated(24.0, Color::White, Color::Black),
-    }];
+    let tape = Cassette::laminated(24.0, Color::White, Color::Black);
+    let mut commands = vec![tape_command(h.state().editor.template(), tape, 180, false).unwrap()];
     for name in ["room", "rack", "shelf"] {
         commands.push(Command::AddField {
             field: Field {
-                required: false,
+                when_missing: WhenMissing::Empty,
                 ..Field::new(name)
             },
             index: None,
@@ -71,29 +70,30 @@ fn drop_header(h: &mut Harness<'_, StripsmithApp>, field: &str, x: f64, y: f64) 
     drag_with(h, from, to - from, Modifiers::ALT);
 }
 
-fn element(h: &Harness<'_, StripsmithApp>, id: &str) -> Element {
-    h.state().editor.template().element(id).unwrap().clone()
-}
-
-fn text_props(e: &Element) -> &stripsmith_model::TextProps {
-    match &e.kind {
+fn text_props<'a>(h: &'a Harness<'_, StripsmithApp>, id: &str) -> &'a stripsmith_model::TextProps {
+    match h.state().editor.template().element(id).unwrap().kind() {
         ElementKind::Text(t) => t,
         _ => panic!("text expected"),
     }
+}
+
+/// Returns the box of element `id` as the canvas shows it.
+fn shown(h: &Harness<'_, StripsmithApp>, id: &str) -> stripsmith_model::Bounds {
+    h.state().editor.bounds(id).expect("laid out")
 }
 
 /// Drops room on top, rack below left and shelf below right of it.
 fn three_texts(h: &mut Harness<'_, StripsmithApp>) {
     drop_header(h, "room", 2.0, 1.0);
     drop_header(h, "rack", 2.0, 10.0);
-    let rack = element(h, "text-2").bounds;
+    let rack = shown(h, "text-2");
     drop_header(h, "shelf", rack.right() + 1.5, 10.0);
 }
 
 /// Sets the point size, weight and slant of text `id` by command.
 fn style(h: &mut Harness<'_, StripsmithApp>, id: &str, pt: f64, weight: u16, italic: bool) {
     let properties = serde_json::from_value(json!({
-        "size": { "mode": "points", "pt": pt },
+        "size": pt,
         "font": { "weight": weight, "italic": italic },
     }))
     .unwrap();
@@ -136,25 +136,21 @@ fn header_drop_adds_a_bound_hug_text() {
     drop_header(&mut h, "room", 2.0, 1.0);
     assert_eq!(undo_len(&h), steps + 1, "one undo step");
     assert_eq!(h.state().editor.selection, ["text-1"]);
-    let e = element(&h, "text-1");
-    let t = text_props(&e);
+    let t = text_props(&h, "text-1");
     assert_eq!(t.content, "{{ room }}");
-    assert_eq!(t.size, FontSize::Points { pt: 14.0 });
-    assert_eq!(
-        (e.sizing.width.mode, e.sizing.height.mode),
-        (SizeMode::Hug, SizeMode::Hug)
-    );
-    assert_eq!((e.bounds.x, e.bounds.y), (2.0, 1.0));
-    // Measured: the stored bounds have the size the layout gives "Lab 3".
-    let shown = h.state().editor.bounds("text-1").unwrap();
-    assert!((e.bounds.w - shown.w).abs() < 0.02, "{e:?} vs {shown:?}");
-    assert!((e.bounds.h - shown.h).abs() < 0.02, "{e:?} vs {shown:?}");
+    assert_eq!(t.size, FontSize::Fixed(14.0));
+    let e = h.state().editor.template().element("text-1").unwrap();
+    assert_eq!(e.size(), Size::both(SizeRule::hug()));
+    assert_eq!(e.position(), Some(Point::new(2.0, 1.0)));
+    // The layout measures the size of "Lab 3".
+    let b = shown(&h, "text-1");
+    assert_eq!((b.x, b.y), (2.0, 1.0));
+    assert!(b.width > 0.0 && b.height > 0.0, "{b:?}");
 
     // The next text takes the size of the most recent one.
     style(&mut h, "text-1", 20.0, 700, false);
     drop_header(&mut h, "rack", 2.0, 10.0);
-    let t = element(&h, "text-2");
-    assert_eq!(text_props(&t).size, FontSize::Points { pt: 20.0 });
+    assert_eq!(text_props(&h, "text-2").size, FontSize::Fixed(20.0));
 
     // Beside the label, below the tape: nothing.
     let n = h.state().editor.template().elements.len();
@@ -193,19 +189,19 @@ fn workflow_from_empty_template_to_auto_layout() {
 
     let t = h.state().editor.template();
     assert_eq!(t.elements.len(), 1);
-    let stack = &t.elements[0];
+    let stack = &t.elements[0].node;
     assert_eq!(h.state().editor.selection, std::slice::from_ref(&stack.id));
     let l = stack.auto_layout().expect("stack layout");
-    assert_eq!(l.direction, LayoutDirection::Vertical);
-    assert_eq!(stack.children.len(), 2);
-    assert_eq!(stack.children[0].id, "text-1");
-    let line = &stack.children[1];
+    assert_eq!(l.direction(), LayoutDirection::Vertical);
+    assert_eq!(stack.children().len(), 2);
+    assert_eq!(stack.children().get(0).unwrap().id(), "text-1");
+    let line = stack.children().get(1).unwrap().node();
     let l = line.auto_layout().expect("row layout");
     assert_eq!(
-        (l.direction, l.align),
+        (l.direction(), l.align()),
         (LayoutDirection::Horizontal, CrossAlign::Baseline)
     );
-    let ids: Vec<&str> = line.children.iter().map(|c| c.id.as_str()).collect();
+    let ids: Vec<&str> = line.children().iter().map(ElementRef::id).collect();
     assert_eq!(ids, ["text-2", "text-3"]);
 
     // The length follows each data row.
@@ -271,14 +267,11 @@ fn auto_layout_button_needs_two_siblings_without_overlap() {
     assert_eq!(undo_len(&h), steps);
 
     // Shelf over rack: both in one row, overlapping along the tape.
-    let rack = element(&h, "text-2").bounds;
+    let rack = shown(&h, "text-2");
     let editor = &mut h.state_mut().editor;
-    assert!(editor.apply(vec![Command::SetBounds {
+    assert!(editor.apply(vec![Command::SetPosition {
         id: "text-3".into(),
-        bounds: Bounds {
-            x: rack.x + 2.0,
-            ..rack
-        },
+        position: Point::new(rack.x + 2.0, rack.y),
     }]));
     editor.selection = vec!["text-2".into(), "text-3".into()];
     h.run();
@@ -298,7 +291,7 @@ fn hovering_the_button_previews_the_groups() {
     hover(&mut h, button);
     let preview = h.state().editor.canvas.layout_preview.clone();
     let group = preview.expect("preview while hovered").group;
-    assert_eq!(group.children.len(), 2);
+    assert_eq!(group.as_ref().children().len(), 2);
     assert_eq!(h.state().editor.template().elements.len(), 3, "not applied");
     hover(&mut h, Pos2::new(640.0, 300.0));
     assert_eq!(h.state().editor.canvas.layout_preview, None);

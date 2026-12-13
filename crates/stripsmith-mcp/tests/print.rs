@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command as Process;
 
 use common::{start, text_and_rect};
-use serde_json::json;
+use serde_json::{Value, json};
 use stripsmith_mcp::ServerOptions;
 use stripsmith_printer::PrinterUri;
 
@@ -53,7 +53,7 @@ fn session_print_writes_three_jobs() {
             ..ServerOptions::default()
         })
         .await;
-        let doc = h.ok("new_template", json!({"tape_width_mm": 12})).await["doc"]
+        let doc = h.ok("new_template", json!({"size": 12})).await["doc"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -130,9 +130,7 @@ fn allow_tape_mismatch_overrides_colour_not_width() {
         .await;
         let mut docs = Vec::new();
         for width in [12, 9] {
-            let doc = h
-                .ok("new_template", json!({ "tape_width_mm": width }))
-                .await["doc"]
+            let doc = h.ok("new_template", json!({ "size": width })).await["doc"]
                 .as_str()
                 .unwrap()
                 .to_owned();
@@ -208,7 +206,7 @@ fn print_labels_finish_ends_session_in_one_job() {
             ..ServerOptions::default()
         })
         .await;
-        let doc = h.ok("new_template", json!({"tape_width_mm": 12})).await["doc"]
+        let doc = h.ok("new_template", json!({"size": 12})).await["doc"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -272,7 +270,7 @@ fn printer_status_reports_unsupported_model_with_link() {
             url.starts_with(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new?title=")),
             "{url}"
         );
-        let doc = h.ok("new_template", json!({"tape_width_mm": 12})).await["doc"]
+        let doc = h.ok("new_template", json!({"size": 12})).await["doc"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -305,7 +303,7 @@ async fn server_with_doc(dump: &Path) -> (common::Harness, String) {
     })
     .await;
     let doc = h
-        .ok("new_template", json!({"tape_width_mm": 12, "dpi": 180}))
+        .ok("new_template", json!({"size": 12, "resolution": 180}))
         .await["doc"]
         .as_str()
         .unwrap()
@@ -330,20 +328,23 @@ fn use_loaded_tape_sets_tape_and_resolution() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let (h, doc) = server_with_doc(&dump).await;
         let before = h.ok("get_template", json!({"doc": doc})).await;
-        let rect_h = before["template"]["elements"][1]["bounds"]["h"]
+        let rect_h = before["template"]["elements"][1]["size"]["height"]
             .as_f64()
             .unwrap();
         let out = h.ok("use_loaded_tape", json!({"doc": doc})).await;
         assert_eq!(out["changed"], true);
         assert_eq!(out["scaled"], true);
         assert_eq!(
-            (out["dpi"].as_u64(), out["previous_dpi"].as_u64()),
+            (
+                out["resolution"].as_u64(),
+                out["previous_media"]["resolution"].as_u64()
+            ),
             (Some(360), Some(180))
         );
         assert_eq!(out["tape_source"], "detected");
-        assert_eq!(out["tape"]["width_mm"], 24.0);
-        assert_eq!(out["tape"]["tape_color"], "yellow");
-        assert_eq!(out["previous_tape"]["width_mm"], 12.0);
+        assert_eq!(out["tape"]["size"], 24.0);
+        assert_eq!(out["tape"]["material"]["color"], "yellow");
+        assert_eq!(out["previous_media"]["size"], 12.0);
         assert!(
             out["products"]
                 .as_array()
@@ -352,12 +353,18 @@ fn use_loaded_tape_sets_tape_and_resolution() {
             "{out}"
         );
         let after = h.ok("get_template", json!({"doc": doc})).await;
-        assert_eq!(after["template"]["dpi"], 360);
-        // 12 mm is 150 pins and 24 mm 320 pins at 360 dpi.
-        let scaled = after["template"]["elements"][1]["bounds"]["h"]
+        assert_eq!(after["template"]["media"]["resolution"], 360);
+        // 12 mm tape prints 10.58 mm and 24 mm tape 22.57 mm at 360 dpi.
+        let printable = |t: &Value| {
+            t["template"]["media"]["printable"]["size"]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!((printable(&before), printable(&after)), (9.87, 22.57));
+        let scaled = after["template"]["elements"][1]["size"]["height"]
             .as_f64()
             .unwrap();
-        assert!((scaled - rect_h * 320.0 / 150.0).abs() < 1e-6, "{scaled}");
+        assert!((scaled - rect_h * 22.57 / 10.58).abs() < 1e-6, "{scaled}");
 
         // Matching already: nothing applies.
         let again = h.ok("use_loaded_tape", json!({"doc": doc})).await;
@@ -367,8 +374,8 @@ fn use_loaded_tape_sets_tape_and_resolution() {
         // One undo step restores tape and resolution.
         h.ok("undo", json!({"doc": doc})).await;
         let undone = h.ok("get_template", json!({"doc": doc})).await;
-        assert_eq!(undone["template"]["dpi"], 180);
-        assert_eq!(undone["template"]["tape"]["width_mm"], 12.0);
+        assert_eq!(undone["template"]["media"]["resolution"], 180);
+        assert_eq!(undone["template"]["media"]["size"], 12.0);
 
         // Scale off: the layout keeps its size.
         let out = h
@@ -376,7 +383,7 @@ fn use_loaded_tape_sets_tape_and_resolution() {
             .await;
         assert_eq!(out["scaled"], false);
         let kept = h.ok("get_template", json!({"doc": doc})).await;
-        assert_eq!(kept["template"]["elements"][1]["bounds"]["h"], rect_h);
+        assert_eq!(kept["template"]["elements"][1]["size"]["height"], rect_h);
     });
     assert!(!dump.exists(), "nothing printed");
 }
@@ -399,9 +406,9 @@ fn use_loaded_tape_needs_confirmed_colours() {
         h.ok("set_loaded_tape", json!({"product": "TZe-621"})).await;
         let out = h.ok("use_loaded_tape", json!({"doc": doc})).await;
         assert_eq!(out["tape_source"], "confirmed");
-        assert_eq!(out["dpi"], 180);
-        assert_eq!(out["tape"]["width_mm"], 9.0);
-        assert_eq!(out["tape"]["tape_color"], "yellow");
+        assert_eq!(out["resolution"], 180);
+        assert_eq!(out["tape"]["size"], 9.0);
+        assert_eq!(out["tape"]["material"]["color"], "yellow");
         assert!(
             out["products"]
                 .as_array()
@@ -422,7 +429,7 @@ fn use_loaded_tape_refuses_unreachable_printer() {
         let msg = h.err("use_loaded_tape", json!({"doc": doc})).await;
         assert!(msg.starts_with("[printer error]: Cannot reach `"), "{msg}");
         let t = h.ok("get_template", json!({"doc": doc})).await;
-        assert_eq!(t["template"]["tape"]["width_mm"], 12.0);
+        assert_eq!(t["template"]["media"]["size"], 12.0);
     });
 }
 
@@ -450,7 +457,7 @@ fn detected_model_without_half_cut_prints_full_cuts() {
             warnings.contains("Detected Brother PT-P710BT"),
             "{warnings}"
         );
-        let doc = h.ok("new_template", json!({"tape_width_mm": 12})).await["doc"]
+        let doc = h.ok("new_template", json!({"size": 12})).await["doc"]
             .as_str()
             .unwrap()
             .to_owned();

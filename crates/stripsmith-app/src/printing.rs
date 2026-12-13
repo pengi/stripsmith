@@ -8,8 +8,8 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 use stripsmith_model::{
-    Color, DeviceProfile, MediaKind, Severity, TapeFamily, TapeMismatch, TapeProduct, TapeSpec,
-    Template, device_profile, validate, widths_match,
+    Cassette, Color, DeviceProfile, Material, MaterialType, Severity, TapeFamily, TapeMedia,
+    TapeMismatch, TapeProduct, Template, device_profile, validate, widths_match,
 };
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{
@@ -46,36 +46,36 @@ pub fn describe_tape(t: &ConfirmedTape) -> String {
     )
 }
 
-/// Returns the tape spec of a confirmed tape.
-pub fn confirmed_spec(t: &ConfirmedTape) -> TapeSpec {
-    TapeSpec {
-        width_mm: t.width_mm,
-        media: t.media.clone(),
-        tape_color: t.tape_color.clone(),
-        text_color: t.text_color.clone(),
+/// Returns the cassette of a confirmed tape.
+pub fn confirmed_spec(t: &ConfirmedTape) -> Cassette {
+    Cassette {
+        size: t.width_mm,
+        material: Material {
+            r#type: t.media.clone(),
+            color: t.tape_color.clone(),
+            text_color: t.text_color.clone(),
+        },
     }
 }
 
-/// Formats a tape spec as `12 mm laminated, black on white`.
-pub fn describe_spec(t: &TapeSpec) -> String {
+/// Formats a cassette as `12 mm laminated, black on white`.
+pub fn describe_spec(t: &Cassette) -> String {
+    let m = &t.material;
     format!(
         "{} mm {}, {} on {}",
-        Mm(t.width_mm),
-        t.media,
-        t.text_color,
-        t.tape_color
+        Mm(t.size),
+        m.r#type,
+        m.text_color,
+        m.color
     )
 }
 
 /// Warns when the detected tape and the confirmed tape of the same width
 /// disagree; the detected one wins.
-fn conflict_warning(detected: &TapeSpec, state: &PrinterStateFile) -> Option<Warning> {
+fn conflict_warning(detected: &Cassette, state: &PrinterStateFile) -> Option<Warning> {
     let confirmed = state.tape.as_ref()?;
     let spec = confirmed_spec(confirmed);
-    let same = widths_match(spec.width_mm, detected.width_mm)
-        && spec.media == detected.media
-        && spec.tape_color == detected.tape_color
-        && spec.text_color == detected.text_color;
+    let same = widths_match(spec.size, detected.size) && spec.material == detected.material;
     (!same).then(|| {
         Warning::new(
             "tape",
@@ -172,7 +172,7 @@ fn check_chain_swap(
         &state.chain_media,
         status.and_then(|s| s.loaded_tape.as_ref()),
     ) {
-        (Some(was), Some(now)) => was.family() != now.media.family(),
+        (Some(was), Some(now)) => was.family() != now.material.r#type.family(),
         _ => false,
     };
     if let (true, Some(was), Some(now)) = (state.chain_open, state.chain_tape_width_mm, detected)
@@ -300,7 +300,7 @@ pub enum PrinterTape {
     /// Width, type and colours known: detected from the status block, or
     /// confirmed for the reported width (for any width when the printer
     /// reports none).
-    Known { spec: TapeSpec, source: TapeSource },
+    Known { spec: Cassette, source: TapeSource },
     /// The printer reports only a width, and no tape of that width is
     /// confirmed.
     WidthOnly(f64),
@@ -351,8 +351,8 @@ pub fn printer_tape(report: &StatusReport) -> Result<(DeviceProfile, PrinterTape
         },
         (None, Some(w)) => match confirmed_for(&report.state, w) {
             Some(c) => PrinterTape::Known {
-                spec: TapeSpec {
-                    width_mm: w,
+                spec: Cassette {
+                    size: w,
                     ..confirmed_spec(c)
                 },
                 source: TapeSource::Confirmed,
@@ -376,12 +376,12 @@ pub fn printer_tape(report: &StatusReport) -> Result<(DeviceProfile, PrinterTape
 #[derive(Debug, Clone, Default)]
 pub struct TapeSetRequest {
     pub width_mm: Option<f64>,
-    pub media: Option<MediaKind>,
+    pub media: Option<MaterialType>,
     pub tape_color: Option<Color>,
     pub text_color: Option<Color>,
     /// Target tape of a template; supplies media and colours, and the width
     /// when the printer reports none.
-    pub template_tape: Option<TapeSpec>,
+    pub template_tape: Option<Cassette>,
     /// Catalogue product code (e.g. `TZe-241`); supplies width, media and
     /// colours.
     pub product: Option<String>,
@@ -458,7 +458,7 @@ fn tape_set_into(
         (Some(w), _) => w,
         (None, Some(d)) => d,
         (None, None) => match base {
-            Some(t) => t.width_mm,
+            Some(t) => t.size,
             None => {
                 return Err(AppError::usage(
                     "Missing --width: printer reports no tape width",
@@ -467,25 +467,25 @@ fn tape_set_into(
         },
     };
     if let (None, Some(t)) = (requested_width, req.template_tape.as_ref())
-        && !widths_match(t.width_mm, width_mm)
+        && !widths_match(t.size, width_mm)
     {
         return Err(AppError::Tape(format!(
             "Expected {} mm tape, loaded {} mm",
-            Mm(t.width_mm),
+            Mm(t.size),
             Mm(width_mm)
         )));
     }
     let tape = ConfirmedTape {
         width_mm,
-        media: req
-            .media
-            .unwrap_or_else(|| base.map_or_else(MediaKind::default, |t| t.media.clone())),
+        media: req.media.unwrap_or_else(|| {
+            base.map_or_else(MaterialType::default, |t| t.material.r#type.clone())
+        }),
         tape_color: req
             .tape_color
-            .unwrap_or_else(|| base.map_or(Color::White, |t| t.tape_color.clone())),
+            .unwrap_or_else(|| base.map_or(Color::White, |t| t.material.color.clone())),
         text_color: req
             .text_color
-            .unwrap_or_else(|| base.map_or(Color::Black, |t| t.text_color.clone())),
+            .unwrap_or_else(|| base.map_or(Color::Black, |t| t.material.text_color.clone())),
         confirmed_at: now_utc(),
     };
     state.tape = Some(tape.clone());
@@ -503,7 +503,7 @@ fn tape_set_into(
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DetectedTape {
     /// Width, media and colours read from the printer's status block.
-    Detected(TapeSpec),
+    Detected(Cassette),
     /// Detected width matches the confirmed tape.
     Confirmed(ConfirmedTape),
     /// Width detected, but media and colours not confirmed for it.
@@ -645,7 +645,7 @@ fn finish_into(
                     status
                         .as_ref()
                         .and_then(|s| s.loaded_tape.as_ref())
-                        .map(|t| t.media.clone())
+                        .map(|t| t.material.r#type.clone())
                 })
                 .or_else(|| confirmed_for(&state, width).map(|t| t.media.clone()));
             let report = driver.finish(&opts)?;
@@ -686,11 +686,11 @@ pub enum TapeSource {
 /// Tape a print job is checked against.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LoadedTape {
-    pub spec: TapeSpec,
+    pub spec: Cassette,
     pub source: TapeSource,
     /// Media sent to the printer for its own check; for a tube template
     /// also its geometry.
-    pub media: Option<MediaKind>,
+    pub media: Option<MaterialType>,
 }
 
 /// Resolves the tape printing checks `template` against, from a probe
@@ -699,7 +699,9 @@ pub struct LoadedTape {
 /// without one. Refuses with [`AppError::TapeUnconfirmed`] when the
 /// template enforces media or colours, the printer reports only a width
 /// and no tape of that width is confirmed; with `allow_tape_mismatch` it
-/// warns instead and assumes the template's tape at that width.
+/// warns instead and assumes the template's tape at that width. Fails
+/// with the model's error for media other than horizontal
+/// `brother_ptouch` tape.
 pub fn loaded_tape(
     template: &Template,
     status: Option<&ProbeResult>,
@@ -707,7 +709,8 @@ pub fn loaded_tape(
     allow_tape_mismatch: bool,
     warnings: &mut Vec<Warning>,
 ) -> Result<LoadedTape> {
-    let (loaded, unconfirmed) = resolve_tape(template, status, state, warnings);
+    let target = template.media.brother_tape()?;
+    let (loaded, unconfirmed) = resolve_tape(target, status, state, warnings);
     match unconfirmed {
         Some(e) if !allow_tape_mismatch => Err(e),
         Some(_) => {
@@ -715,7 +718,7 @@ pub fn loaded_tape(
                 "tape",
                 format!(
                     "Unconfirmed tape colours for {} mm tape: colours not checked",
-                    Mm(loaded.spec.width_mm)
+                    Mm(loaded.spec.size)
                 ),
             ));
             Ok(loaded)
@@ -724,36 +727,42 @@ pub fn loaded_tape(
     }
 }
 
-/// Resolves the loaded tape as [`loaded_tape`] does; the error is the
-/// refusal of unconfirmed colours, which an override may skip.
+/// Resolves the loaded tape as [`loaded_tape`] does for the template's
+/// `target` tape; the error is the refusal of unconfirmed colours, which an
+/// override may skip.
 fn resolve_tape(
-    template: &Template,
+    target: &TapeMedia,
     status: Option<&ProbeResult>,
     state: &PrinterStateFile,
     warnings: &mut Vec<Warning>,
 ) -> (LoadedTape, Option<AppError>) {
+    let cassette = target.cassette();
     let detected = detected_width(status, warnings);
     let detected_tape = status.and_then(|s| s.loaded_tape.clone());
-    let width = detected.unwrap_or(template.tape.width_mm);
+    let width = detected.unwrap_or(cassette.size);
     let confirmed = confirmed_for(state, width);
     let (spec, source, media) = match &detected_tape {
         Some(t) => {
             warnings.extend(conflict_warning(t, state));
-            (t.clone(), TapeSource::Detected, Some(t.media.clone()))
+            (
+                t.clone(),
+                TapeSource::Detected,
+                Some(t.material.r#type.clone()),
+            )
         }
         None => match confirmed {
             Some(t) => (
-                TapeSpec {
-                    width_mm: width,
+                Cassette {
+                    size: width,
                     ..confirmed_spec(t)
                 },
                 TapeSource::Confirmed,
                 Some(t.media.clone()),
             ),
             None => (
-                TapeSpec {
-                    width_mm: width,
-                    ..template.tape.clone()
+                Cassette {
+                    size: width,
+                    ..cassette.clone()
                 },
                 TapeSource::Assumed,
                 None,
@@ -762,12 +771,11 @@ fn resolve_tape(
     };
     // A tube template needs its media in the job for the tube geometry,
     // even when nothing detected or confirmed it.
-    let media = media.or_else(|| {
-        (template.tape.media.family() != TapeFamily::Tape).then(|| template.tape.media.clone())
-    });
-    let req = &template.requirements;
-    let enforces = req.enforce_media || req.enforce_tape_color || req.enforce_text_color;
-    let width_ok = widths_match(width, template.tape.width_mm);
+    let material = &cassette.material.r#type;
+    let media = media.or_else(|| (material.family() != TapeFamily::Tape).then(|| material.clone()));
+    let m = &target.common.enforce.material;
+    let enforces = m.r#type || m.color || m.text_color;
+    let width_ok = widths_match(width, cassette.size);
     // Colours unknown, not known to be wrong: the same override as an
     // attribute mismatch lets the print proceed.
     let unconfirmed = (detected_tape.is_none()
@@ -849,22 +857,23 @@ pub struct TapeChecks {
 }
 
 impl TapeChecks {
-    /// Returns the checks of `template` against `loaded` on `profile`.
-    /// `unconfirmed`: the printer reports only a width and the colours
-    /// refuse printing until confirmed.
+    /// Returns the checks of the template's `target` tape against `loaded`
+    /// on `profile`. `unconfirmed`: the printer reports only a width and
+    /// the colours refuse printing until confirmed.
     fn new(
-        template: &Template,
+        target: &TapeMedia,
         profile: &DeviceProfile,
         loaded: &LoadedTape,
         width_known: bool,
         unconfirmed: bool,
     ) -> Self {
-        let req = &template.requirements;
-        let target = &template.tape;
+        let enforce = &target.common.enforce;
+        let resolution = target.common.resolution;
+        let cassette = target.cassette();
         let l = &loaded.spec;
         let attrs_known = loaded.source != TapeSource::Assumed;
-        let mismatches = req.mismatches(profile, target, l);
-        let switch = req.describe_target(target);
+        let mismatches = enforce.mismatches(profile, &cassette, l);
+        let switch = enforce.describe_target(&cassette);
         let row = |state, detail: String| TapeCheckRow { state, detail };
         let wrong = |pick: &dyn Fn(&TapeMismatch) -> bool, suffix: &str| {
             let lines: Vec<String> = mismatches
@@ -881,14 +890,14 @@ impl TapeChecks {
                 "Unknown loaded tape width: checked by the printer only".to_owned(),
             )
         } else {
-            match wrong(&|m| matches!(m, TapeMismatch::Width { .. }), "") {
+            match wrong(&|m| matches!(m, TapeMismatch::Size { .. }), "") {
                 Some(d) => row(CheckState::Wrong, d),
                 None => row(
                     CheckState::Ok,
                     format!(
                         "Template {} mm, loaded {} mm: same print width",
-                        Mm(target.width_mm),
-                        Mm(l.width_mm)
+                        Mm(cassette.size),
+                        Mm(l.size)
                     ),
                 ),
             }
@@ -925,22 +934,17 @@ impl TapeChecks {
                 }
             }
         };
-        let colours = |t: &TapeSpec| format!("{} on {}", t.text_color, t.tape_color);
-        let resolution = if template.dpi == profile.dpi() {
+        let colours = |t: &Cassette| format!("{} on {}", t.material.text_color, t.material.color);
+        let resolution = if resolution == profile.dpi() {
             row(
                 CheckState::Ok,
-                format!(
-                    "Template {} dpi, printer {} dpi",
-                    template.dpi,
-                    profile.dpi()
-                ),
+                format!("Template {resolution} dpi, printer {} dpi", profile.dpi()),
             )
         } else {
             row(
                 CheckState::Wrong,
                 format!(
-                    "Template designed for {} dpi, printer prints at {} dpi",
-                    template.dpi,
+                    "Template designed for {resolution} dpi, printer prints at {} dpi",
                     profile.dpi()
                 ),
             )
@@ -949,22 +953,22 @@ impl TapeChecks {
             width,
             resolution,
             media: attribute(
-                req.enforce_media,
+                enforce.material.r#type,
                 "type",
-                &|m| matches!(m, TapeMismatch::Media { .. }),
-                target.media.to_string(),
-                l.media.to_string(),
+                &|m| matches!(m, TapeMismatch::MaterialType { .. }),
+                cassette.material.r#type.to_string(),
+                l.material.r#type.to_string(),
             ),
             colour: attribute(
-                req.enforce_tape_color || req.enforce_text_color,
+                enforce.material.color || enforce.material.text_color,
                 "colours",
                 &|m| {
                     matches!(
                         m,
-                        TapeMismatch::TapeColor { .. } | TapeMismatch::TextColor { .. }
+                        TapeMismatch::Color { .. } | TapeMismatch::TextColor { .. }
                     )
                 },
-                colours(target),
+                colours(&cassette),
                 colours(l),
             ),
         }
@@ -997,33 +1001,30 @@ impl TapeCheck {
 /// Checks `template` as [`print`] does before sending, for the printer's
 /// device `profile`, from an earlier probe answer and state file (see
 /// [`StatusReport`]). Rendering issues of data rows are not part of it.
+/// Fails with the model's error for media other than horizontal
+/// `brother_ptouch` tape.
 pub fn tape_check(
     template: &Template,
     profile: &DeviceProfile,
     status: Option<&ProbeResult>,
     state: &PrinterStateFile,
-) -> TapeCheck {
+) -> Result<TapeCheck> {
+    let target = template.media.brother_tape()?;
     let mut warnings = Vec::new();
-    let (loaded, unconfirmed) = resolve_tape(template, status, state, &mut warnings);
+    let (loaded, unconfirmed) = resolve_tape(target, status, state, &mut warnings);
     let issues = validate(template, profile, Some(&loaded.spec))
         .into_iter()
         .map(Issue::from_validation)
         .collect();
     let width_known =
         loaded.source != TapeSource::Assumed || status.is_some_and(|s| s.loaded_width_mm.is_some());
-    let checks = TapeChecks::new(
-        template,
-        profile,
-        &loaded,
-        width_known,
-        unconfirmed.is_some(),
-    );
-    TapeCheck {
+    let checks = TapeChecks::new(target, profile, &loaded, width_known, unconfirmed.is_some());
+    Ok(TapeCheck {
         loaded: unconfirmed.map_or(Ok(loaded), Err),
         issues,
         warnings,
         checks,
-    }
+    })
 }
 
 // ---- print / auto ------------------------------------------------------
@@ -1108,10 +1109,10 @@ impl PrintOutcome {
 struct Prepared {
     rendered: Vec<RenderedLabel>,
     template: Template,
-    loaded: TapeSpec,
+    loaded: Cassette,
     /// Media of the detected or confirmed tape, sent to the printer for its
     /// own check; for a tube template also its geometry.
-    media: Option<MediaKind>,
+    media: Option<MaterialType>,
     status: Option<ProbeResult>,
 }
 
@@ -1190,18 +1191,19 @@ fn prepare(
     }))
 }
 
-/// Returns whether a job half-cuts between labels: the template asks for
-/// it, the media takes it, `no_half_cut` is off and the model has a half
-/// cutter. Warns when only the model stands in the way, so a template
+/// Returns whether a job half-cuts between labels: the template's tape
+/// asks for it, the `media` loaded takes it, `no_half_cut` is off and the
+/// model has a half cutter. Warns when only the model stands in the way, so a template
 /// made for another printer still prints, with full cuts.
 pub fn half_cut_for(
     template: &Template,
-    media: &MediaKind,
+    media: &MaterialType,
     profile: &DeviceProfile,
     no_half_cut: bool,
     warnings: &mut Vec<Warning>,
 ) -> bool {
-    let wanted = template.half_cut && media.supports_half_cut() && !no_half_cut;
+    let asked = template.media.as_tape().is_some_and(TapeMedia::half_cut);
+    let wanted = asked && media.supports_half_cut() && !no_half_cut;
     if wanted && !profile.supports_half_cut {
         warnings.push(Warning::new(
             "printer",
@@ -1226,7 +1228,7 @@ pub fn job_warnings(profile: &DeviceProfile, loaded: &LoadedTape, half_cut: bool
             CutMode::FullCut
         },
         media: loaded.media.clone(),
-        ..JobOptions::new(loaded.spec.width_mm)
+        ..JobOptions::new(loaded.spec.size)
     };
     stripsmith_printer::brother::job::job_warnings(profile, &opts)
         .unwrap_or_default()
@@ -1308,14 +1310,14 @@ fn print_into<'a>(
             Label::with_margins_mm(
                 &r.bitmap,
                 r.geometry.dpi_x,
-                r.geometry.leading_mm,
-                r.geometry.trailing_mm,
+                r.geometry.margins.leading,
+                r.geometry.margins.trailing,
             )
         })
         .collect();
     let half_cut = half_cut_for(
         &p.template,
-        &p.loaded.media,
+        &p.loaded.material.r#type,
         driver.profile(),
         opts.no_half_cut,
         &mut warnings,
@@ -1337,7 +1339,7 @@ fn print_into<'a>(
         // The width check passed, so the loaded tape prints like the
         // template's; its own nominal width selects the pin table entry
         // (HS 23.6 mm for a 24 mm template).
-        tape_width_mm: p.loaded.width_mm,
+        tape_width_mm: p.loaded.size,
     };
     push_warnings(notes, warnings);
     // A failed send returns before the save: the chain and the session stay
@@ -1359,7 +1361,7 @@ fn print_into<'a>(
         state.chain_media = None;
     } else {
         state.chain_open = true;
-        state.chain_tape_width_mm = Some(p.loaded.width_mm);
+        state.chain_tape_width_mm = Some(p.loaded.size);
         state.chain_media = p.media.clone();
     }
     if let Some(s) = &mut state.session {
@@ -1375,7 +1377,7 @@ fn print_into<'a>(
     Ok(Some(PrintedJob {
         finished: feed_and_cut,
         labels: report.pages,
-        tape_width_mm: p.loaded.width_mm,
+        tape_width_mm: p.loaded.size,
         completion: match report.completion {
             stripsmith_printer::Completion::Confirmed => Completion::Confirmed,
             stripsmith_printer::Completion::Unconfirmed => Completion::Unconfirmed,
@@ -1387,7 +1389,7 @@ fn print_into<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{PT_P750W_ID, device_profile};
+    use stripsmith_model::{PT_P750W_ID, System, device_profile};
 
     fn report(probe: std::result::Result<Option<ProbeResult>, PrinterError>) -> StatusReport {
         StatusReport {
@@ -1408,7 +1410,7 @@ mod tests {
     fn printer_tape_sources() {
         use stripsmith_printer::ProbeSource;
         let idle = || ProbeResult::new(PrinterState::Idle, ProbeSource::Ipp);
-        let yellow = TapeSpec::laminated(12.0, Color::Yellow, Color::Black);
+        let yellow = Cassette::laminated(12.0, Color::Yellow, Color::Black);
 
         let mut p = idle();
         p.loaded_tape = Some(yellow.clone());
@@ -1430,7 +1432,7 @@ mod tests {
         // A confirmed tape of another width does not count.
         r.state.tape = Some(ConfirmedTape {
             width_mm: 12.0,
-            media: MediaKind::Laminated,
+            media: MaterialType::Laminated,
             tape_color: Color::Yellow,
             text_color: Color::Black,
             confirmed_at: String::new(),
@@ -1469,9 +1471,8 @@ mod tests {
 
     #[test]
     fn half_cut_follows_the_model() {
-        let mut t = crate::load::new_template("t", 12.0, 180);
-        t.half_cut = true;
-        let lam = MediaKind::Laminated;
+        let mut t = crate::load::new_template("t", 12.0, 180).unwrap();
+        let lam = MaterialType::Laminated;
         let p750w = device_profile(PT_P750W_ID).unwrap();
         let p710 = device_profile("brother-pt-p710bt").unwrap();
         let mut w = Vec::new();
@@ -1489,12 +1490,13 @@ mod tests {
         assert!(!half_cut_for(&t, &lam, &p710, true, &mut w));
         assert!(!half_cut_for(
             &t,
-            &MediaKind::HeatShrink,
+            &MaterialType::HeatShrink,
             &p710,
             false,
             &mut w
         ));
-        t.half_cut = false;
+        t.media.as_tape_mut().unwrap().common.system =
+            Some(System::BrotherPtouch { half_cut: false });
         assert!(!half_cut_for(&t, &lam, &p710, false, &mut w));
         assert!(w.is_empty());
     }
@@ -1503,19 +1505,19 @@ mod tests {
     /// warning; it never refuses the print.
     #[test]
     fn resolution_check_warns_only() {
-        let mut t = crate::load::new_template("t", 12.0, 360);
+        let t = crate::load::new_template("t", 12.0, 360).unwrap();
         let p750w = device_profile(PT_P750W_ID).unwrap();
         let state = PrinterStateFile {
             tape: Some(ConfirmedTape {
                 width_mm: 12.0,
-                media: MediaKind::Laminated,
+                media: MaterialType::Laminated,
                 tape_color: Color::White,
                 text_color: Color::Black,
                 confirmed_at: "2026-12-03T00:00:00Z".to_owned(),
             }),
             ..PrinterStateFile::default()
         };
-        let c = tape_check(&t, &p750w, None, &state);
+        let c = tape_check(&t, &p750w, None, &state).unwrap();
         assert_eq!(c.checks.resolution.state, CheckState::Wrong);
         assert_eq!(
             c.checks.resolution.detail,
@@ -1527,18 +1529,36 @@ mod tests {
                 .any(|i| i.code == "resolution_mismatch" && i.severity == Severity::Warning)
         );
         assert!(!c.refused(false));
-        t.dpi = 180;
-        let c = tape_check(&t, &p750w, None, &state);
+        let t = crate::load::new_template("t", 12.0, 180).unwrap();
+        let c = tape_check(&t, &p750w, None, &state).unwrap();
         assert_eq!(c.checks.resolution.state, CheckState::Ok);
         assert!(c.issues.is_empty(), "{:?}", c.issues);
     }
 
     #[test]
+    fn tape_check_refuses_unsupported_media() {
+        let mut t = crate::load::new_template("t", 12.0, 180).unwrap();
+        t.media = serde_json::from_value(serde_json::json!({
+            "type": "label", "width": 50, "height": 30
+        }))
+        .unwrap();
+        let p750w = device_profile(PT_P750W_ID).unwrap();
+        let err = tape_check(&t, &p750w, None, &PrinterStateFile::default()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[media error]: Unsupported media `label`, expected `tape`"
+        );
+        let mut w = Vec::new();
+        let err = loaded_tape(&t, None, &PrinterStateFile::default(), false, &mut w).unwrap_err();
+        assert!(matches!(err, AppError::Model(_)));
+    }
+
+    #[test]
     fn job_warnings_preview_profile_warnings() {
         let loaded = LoadedTape {
-            spec: TapeSpec::laminated(12.0, Color::White, Color::Black),
+            spec: Cassette::laminated(12.0, Color::White, Color::Black),
             source: TapeSource::Detected,
-            media: Some(MediaKind::Laminated),
+            media: Some(MaterialType::Laminated),
         };
         let e310 = device_profile("brother-pt-e310bt").unwrap();
         assert_eq!(

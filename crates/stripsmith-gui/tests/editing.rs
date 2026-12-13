@@ -11,8 +11,8 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::tools::Tool;
 use stripsmith_model::{
-    Bounds, Command, Element, ElementKind, FrameProps, LabelLength, LineDirection, Rotation,
-    Symbology,
+    Arrangement, Bounds, Command, Element, ElementKind, FrameProps, LineDirection, MaterialType,
+    Point, Rotation, Stroke, Symbology, WhenMissing,
 };
 
 fn element_ids(h: &Harness<'_, StripsmithApp>) -> Vec<String> {
@@ -21,7 +21,7 @@ fn element_ids(h: &Harness<'_, StripsmithApp>) -> Vec<String> {
         .template()
         .elements
         .iter()
-        .map(|e| e.id.clone())
+        .map(|e| e.node.id.clone())
         .collect()
 }
 
@@ -47,15 +47,15 @@ fn palette_creates_each_kind() {
         let from = screen_of(&h, 13.33, 1.27);
         let to = screen_of(&h, 27.71, 7.13);
         drag(&mut h, from, to - from);
-        let e = h.state().editor.template().element(id).cloned();
+        let e = h.state().editor.template().node(id).cloned();
         let e = e.unwrap_or_else(|| panic!("{label} created {id}: {:?}", element_ids(&h)));
+        let b = bounds_of(&h, id);
         assert_eq!(h.state().editor.tool, Tool::Select, "{label}");
         assert_eq!(h.state().editor.selection, [id], "{label}");
         assert_eq!(undo_len(&h), steps + 1, "{label}: one undo step");
         assert!(
-            (e.bounds.x - 13.3).abs() < 0.11 && (e.bounds.right() - 27.7).abs() < 0.11,
-            "{label}: {:?}",
-            e.bounds
+            (b.x - 13.3).abs() < 0.11 && (b.right() - 27.7).abs() < 0.11,
+            "{label}: {b:?}"
         );
         match (&e.kind, tool) {
             (ElementKind::Text(_), Tool::Text)
@@ -106,8 +106,8 @@ fn click_with_tool_creates_default_size() {
     let f = bounds_of(&h, "qr-2");
     assert_eq!((f.x, f.y), (30.3, 0.0));
     // A square of the printable height of 12 mm tape, narrow quiet zone.
-    assert_eq!((f.w, f.h), (9.87, 9.87));
-    match &h.state().editor.template().element("qr-2").unwrap().kind {
+    assert_eq!((f.width, f.height), (9.87, 9.87));
+    match h.state().editor.template().element("qr-2").unwrap().kind() {
         ElementKind::Qr(q) => assert_eq!(q.quiet_zone, 2),
         k => panic!("{}", k.type_name()),
     }
@@ -134,13 +134,13 @@ fn symbology_edit_is_one_undo_step() {
     h.run();
     h.get_by_label("Code 39").click();
     h.run();
-    let kind = |h: &Harness<'_, StripsmithApp>| match &h
+    let kind = |h: &Harness<'_, StripsmithApp>| match h
         .state()
         .editor
         .template()
         .element("barcode-1")
         .unwrap()
-        .kind
+        .kind()
     {
         ElementKind::Barcode(b) => b.symbology,
         k => panic!("{}", k.type_name()),
@@ -163,7 +163,7 @@ fn snapping_aligns_left_edges_and_alt_disables() {
         drag_with(&mut h, start, vec2(dx, 0.0), modifiers);
         let f = bounds_of(&h, "text-1");
         assert!((f.x - expect).abs() < 1e-9, "{modifiers:?}: {f:?}");
-        assert_eq!(f.w, 37.0);
+        assert_eq!(f.width, 37.0);
     }
 }
 
@@ -191,23 +191,14 @@ fn snap_guides_show_during_drag() {
 /// Returns a new 12 mm document with two rectangles side by side.
 fn two_rects() -> Harness<'static, StripsmithApp> {
     let mut h = harness_with(None, ThemePreference::Light);
-    let rect = |x: f64| Command::AddElement {
-        kind: ElementKind::Frame(FrameProps::rectangle()),
-        bounds: Bounds::new(x, 2.0, 8.0, 5.0),
-        name: None,
-        id: None,
-        index: None,
-        parent: None,
+    let rect = |x: f64| {
+        add_element(
+            ElementKind::Frame(FrameProps::rectangle()),
+            [x, 2.0, 8.0, 5.0],
+        )
     };
     let editor = &mut h.state_mut().editor;
-    assert!(editor.apply(vec![
-        Command::SetLength {
-            length: LabelLength::Fixed { mm: 60.0 },
-        },
-        rect(5.0),
-        rect(20.0),
-        rect(40.0),
-    ]));
+    assert!(editor.apply(vec![set_length(60.0), rect(5.0), rect(20.0), rect(40.0),]));
     editor.view.fit_pending = true;
     h.run();
     h
@@ -240,16 +231,18 @@ fn rotate_keys_and_toolbar() {
     h.key_press(egui::Key::R);
     h.run();
     let f = bounds_of(&h, "text-1");
-    assert_eq!((f.w, f.h, f.rotation), (before.h, before.w, Rotation::R90));
+    assert_eq!((f.width, f.height), (before.height, before.width));
+    assert_eq!(rotation_of(&h, "text-1"), Rotation::R90);
     h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
     h.run();
     assert_eq!(bounds_of(&h, "text-1"), before);
+    assert_eq!(rotation_of(&h, "text-1"), Rotation::R0);
     h.get_all_by_label("Rotate left (Shift+R)")
         .next()
         .unwrap()
         .click();
     h.run();
-    assert_eq!(bounds_of(&h, "text-1").rotation, Rotation::R270);
+    assert_eq!(rotation_of(&h, "text-1"), Rotation::R270);
     assert_eq!(undo_len(&h), 3);
 }
 
@@ -333,28 +326,23 @@ fn copy_paste_and_select_all() {
 /// `rect-1` at (2, 1) relative, (12, 2) on the label.
 fn nested() -> Harness<'static, StripsmithApp> {
     let mut h = harness_with(None, ThemePreference::Light);
-    let mut group = Element::new(
+    let group = free(
         "group-1",
-        Bounds::new(10.0, 1.0, 20.0, 6.0),
+        [10.0, 1.0, 20.0, 6.0],
         ElementKind::Frame(FrameProps {
-            stroke_mm: 0.3,
-            ..FrameProps::default()
+            stroke: Some(Stroke::new(0.3)),
+            ..FrameProps::container(Arrangement::Free {
+                children: vec![rect("rect-1", [2.0, 1.0, 5.0, 3.0])],
+            })
         }),
     );
-    group.children.push(Element::new(
-        "rect-1",
-        Bounds::new(2.0, 1.0, 5.0, 3.0),
-        ElementKind::Frame(FrameProps::rectangle()),
-    ));
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(vec![
-        Command::SetLength {
-            length: LabelLength::Fixed { mm: 60.0 },
-        },
+        set_length(60.0),
         Command::InsertElement {
             parent: None,
             index: None,
-            element: group,
+            element: Element::Free(group),
         },
     ]));
     editor.view.fit_pending = true;
@@ -363,7 +351,7 @@ fn nested() -> Harness<'static, StripsmithApp> {
 }
 
 /// Nested elements are hit at their position on the label, and dragging
-/// one moves its stored, relative bounds by the drag's delta.
+/// one moves its stored, relative position by the drag's delta.
 #[test]
 fn nested_elements_select_and_drag() {
     let mut h = nested();
@@ -376,7 +364,7 @@ fn nested_elements_select_and_drag() {
     click(&mut h, child, Modifiers::NONE);
     assert_eq!(h.state().editor.selection, ["rect-1"]);
     drag_with(&mut h, child, vec2(5.0 * mm, 0.0), Modifiers::ALT);
-    assert_eq!(bounds_of(&h, "rect-1"), Bounds::new(7.0, 1.0, 5.0, 3.0));
+    assert_eq!(position_of(&h, "rect-1"), Point::new(7.0, 1.0));
     assert_eq!(bounds_of(&h, "group-1"), Bounds::new(10.0, 1.0, 20.0, 6.0));
 
     // The group's blank area hits the group; its children move with it.
@@ -385,20 +373,21 @@ fn nested_elements_select_and_drag() {
     assert_eq!(h.state().editor.selection, ["group-1"]);
     drag_with(&mut h, blank, vec2(2.0 * mm, 0.0), Modifiers::ALT);
     assert_eq!(bounds_of(&h, "group-1").x, 12.0);
-    assert_eq!(bounds_of(&h, "rect-1").x, 7.0);
+    assert_eq!(position_of(&h, "rect-1").x, 7.0);
 
     // Arrow keys nudge a group with a selected child once.
     h.state_mut().editor.selection = vec!["rect-1".to_owned(), "group-1".to_owned()];
     h.key_press(egui::Key::ArrowRight);
     h.run();
     assert_eq!(bounds_of(&h, "group-1").x, 12.1);
-    assert_eq!(bounds_of(&h, "rect-1").x, 7.0);
+    assert_eq!(position_of(&h, "rect-1").x, 7.0);
 
     // Frames do not rotate; the key leaves them unchanged.
     h.state_mut().editor.selection = vec!["group-1".to_owned()];
     h.key_press(egui::Key::R);
     h.run();
-    assert_eq!(bounds_of(&h, "group-1").rotation, Rotation::R0);
+    assert_eq!(rotation_of(&h, "group-1"), Rotation::R0);
+    assert_eq!(bounds_of(&h, "group-1"), Bounds::new(12.1, 1.0, 20.0, 6.0));
 
     // Copy and paste keeps the children, with fresh ids.
     h.event(egui::Event::Copy);
@@ -412,10 +401,20 @@ fn nested_elements_select_and_drag() {
         .editor
         .template()
         .element("frame-1")
-        .cloned()
-        .unwrap();
-    assert_eq!(pasted.children[0].id, "frame-2");
-    assert_eq!(pasted.children[0].bounds, bounds_of(&h, "rect-1"));
+        .unwrap()
+        .to_element();
+    let child = pasted.as_ref().children().get(0).unwrap();
+    assert_eq!(child.id(), "frame-2");
+    assert_eq!(child.position(), Some(position_of(&h, "rect-1")));
+    assert_eq!(
+        child.size(),
+        h.state()
+            .editor
+            .template()
+            .element("rect-1")
+            .unwrap()
+            .size()
+    );
 
     // Deleting a frame together with its child is one step.
     let steps = undo_len(&h);
@@ -455,7 +454,7 @@ fn field_rename_updates_placeholders_in_one_step() {
     let strings: Vec<String> = t
         .elements
         .iter()
-        .flat_map(|e| e.kind.template_strings())
+        .flat_map(|e| e.node.kind.template_strings())
         .map(|(_, s)| s.to_owned())
         .collect();
     assert_eq!(strings, ["{{ person }}", "{{ person }}"]);
@@ -467,7 +466,7 @@ fn field_rename_updates_placeholders_in_one_step() {
     let t = h.state().editor.template();
     assert_eq!(t.fields[0].name, "name");
     assert_eq!(
-        t.element("text-1").unwrap().kind.template_strings()[0].1,
+        t.element("text-1").unwrap().kind().template_strings()[0].1,
         "{{ name }}"
     );
 }
@@ -479,7 +478,7 @@ fn field_add_and_remove() {
     h.run();
     let t = h.state().editor.template();
     assert_eq!(t.fields[1].name, "field_1");
-    assert!(!t.fields[1].required);
+    assert_eq!(t.fields[1].when_missing, WhenMissing::Empty);
     h.get_by_label("Remove field `field_1`").scroll_to_me();
     h.run();
     h.get_by_label("Remove field `field_1`").click();
@@ -517,14 +516,14 @@ fn heat_shrink_media_switches_to_tube_widths() {
     h.run();
     h.get_by_label("Heat-shrink 2:1").click();
     h.run();
+    let tape = tape_of(&h);
     let editor = &h.state().editor;
-    let tape = &editor.template().tape;
     let profile = editor.profile().unwrap();
-    assert_eq!(tape.media, stripsmith_model::MediaKind::HeatShrink);
+    assert_eq!(tape.common.material.r#type, MaterialType::HeatShrink);
     assert!(
-        profile.tape_for(tape).is_some(),
+        profile.tape_for(&tape.cassette()).is_some(),
         "tube width {} mm",
-        tape.width_mm
+        tape.size
     );
     assert!(editor.canvas.mapping.is_some(), "canvas laid out");
     assert!(
@@ -539,7 +538,7 @@ fn heat_shrink_media_switches_to_tube_widths() {
     let products = stripsmith_model::builtin_products();
     let tubes: Vec<f64> = products
         .iter()
-        .filter(|p| p.media == stripsmith_model::MediaKind::HeatShrink)
+        .filter(|p| p.media == MaterialType::HeatShrink)
         .map(|p| p.width_mm)
         .collect();
     assert!(!tubes.is_empty());
@@ -549,8 +548,8 @@ fn heat_shrink_media_switches_to_tube_widths() {
     assert!(h.query_by_label("12 mm").is_none());
 }
 
-/// The resolution dropdown sets the template's `dpi` as one undo step; the
-/// canvas lays out the pin table of that resolution.
+/// The resolution dropdown sets the media's `resolution` as one undo step;
+/// the canvas lays out the pin table of that resolution.
 #[test]
 fn resolution_dropdown_sets_dpi() {
     let mut h = harness(ThemePreference::Light);
@@ -558,13 +557,13 @@ fn resolution_dropdown_sets_dpi() {
         let layout = &h.state().editor.canvas.mapping.as_ref().unwrap().layout;
         (layout.dpi_y, layout.pins)
     };
-    assert_eq!(h.state().editor.template().dpi, 180);
+    assert_eq!(h.state().editor.template().media.resolution(), 180);
     assert_eq!(pins(&h), (180, 70.0));
     combo(&h, "Resolution").click();
     h.run();
     h.get_by_label("360 dpi").click();
     h.run();
-    assert_eq!(h.state().editor.template().dpi, 360);
+    assert_eq!(h.state().editor.template().media.resolution(), 360);
     assert_eq!(undo_len(&h), 1);
     // 12 mm TZe: 70 pins at 180 dpi, 150 pins at 360 dpi.
     assert_eq!(pins(&h), (360, 150.0));
@@ -578,5 +577,10 @@ fn resolution_dropdown_sets_dpi() {
             .last()
             .cloned()
     };
-    assert!(format!("{last:?}").contains("SetDpi"), "{last:?}");
+    // Undo restores the media at 180 dpi.
+    let last = format!("{last:?}");
+    assert!(
+        last.contains("SetMedia") && last.contains("resolution: 180"),
+        "{last}"
+    );
 }

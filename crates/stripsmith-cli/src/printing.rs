@@ -10,7 +10,7 @@ use stripsmith_app::{
     ModelSource, PrintInput, PrintOptions, TapeSetRequest, Warning, describe_spec, describe_tape,
     load_template, parse_sets, read_rows, renderer, select_rows, state_name,
 };
-use stripsmith_model::{Color, MediaKind, ProfileWarning, Severity, device_profile};
+use stripsmith_model::{Color, MaterialType, ProfileWarning, Severity, device_profile};
 use stripsmith_printer::ProbeSource;
 use stripsmith_printer::error::{Mm, describe_reasons};
 
@@ -237,13 +237,16 @@ pub fn tape(ctx: &Ctx, cmd: TapeCmd) -> Result<(), AppError> {
         } => {
             let template_tape = from_template
                 .as_deref()
-                .map(|p| load_template(p, ctx.font_dirs).map(|l| l.template.tape))
+                .map(|p| -> Result<_, AppError> {
+                    let l = load_template(p, ctx.font_dirs)?;
+                    Ok(l.template.media.brother_tape()?.cassette())
+                })
                 .transpose()?;
             let req = TapeSetRequest {
                 width_mm: width,
                 media: media
                     .as_deref()
-                    .map(|m| parse_enum::<MediaKind>("media", m))
+                    .map(|m| parse_enum::<MaterialType>("media", m))
                     .transpose()?,
                 tape_color: tape_color
                     .as_deref()

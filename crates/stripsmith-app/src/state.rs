@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use stripsmith_model::{Color, MediaKind};
+use stripsmith_model::{Color, MaterialType};
 
 use crate::error::AppError;
 
@@ -89,7 +89,7 @@ pub struct Session {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfirmedTape {
     pub width_mm: f64,
-    pub media: MediaKind,
+    pub media: MaterialType,
     pub tape_color: Color,
     pub text_color: Color,
     pub confirmed_at: String,
@@ -105,7 +105,7 @@ pub struct PrinterStateFile {
     /// Media of the chained label; selects tube or tape geometry of the
     /// finish page.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub chain_media: Option<MediaKind>,
+    pub chain_media: Option<MaterialType>,
     pub session: Option<Session>,
     pub tape: Option<ConfirmedTape>,
 }

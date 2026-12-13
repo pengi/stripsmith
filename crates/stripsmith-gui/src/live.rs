@@ -81,7 +81,7 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, commands: &[Command]) ->
         .zip(profile.as_ref())
         .and_then(|(l, p)| {
             LabelLayout::with_length(&template, p, l.length_mm)
-                .map(|layout| (layout, Resolved::from_render(&template, l, p)))
+                .map(|layout| (layout, Resolved::new(l.length_mm, &l.bounds)))
         });
     let (Ok(label), Some((layout, resolved))) = (label, layout) else {
         editor.live.off = true;
@@ -117,24 +117,21 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, commands: &[Command]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{Bounds, ElementKind, FrameProps};
+    use stripsmith_model::Point;
 
     #[test]
     fn draft_applies_commands_and_rejects_unknown_ids() {
-        let mut t = stripsmith_app::new_template("t", 12.0, 180);
-        t.elements.push(stripsmith_model::Element::new(
-            "rect-1",
-            Bounds::new(0.0, 0.0, 5.0, 5.0),
-            ElementKind::Frame(FrameProps::rectangle()),
-        ));
-        let moved = Bounds::new(3.0, 1.0, 5.0, 5.0);
-        let set = |id: &str| Command::SetBounds {
+        let mut t = crate::test_tree::template(12.0);
+        t.elements
+            .push(crate::test_tree::rect("rect-1", [0.0, 0.0, 5.0, 5.0]));
+        let moved = Point::new(3.0, 1.0);
+        let set = |id: &str| Command::SetPosition {
             id: id.into(),
-            bounds: moved,
+            position: moved,
         };
         let d = draft(&t, &[set("rect-1")]).unwrap();
-        assert_eq!(d.elements[0].bounds, moved);
-        assert_eq!(t.elements[0].bounds, Bounds::new(0.0, 0.0, 5.0, 5.0));
+        assert_eq!(d.elements[0].position, moved);
+        assert_eq!(t.elements[0].position, Point::default());
         assert!(draft(&t, &[set("nope")]).is_none());
     }
 }

@@ -8,7 +8,9 @@ use stripsmith_app::{
     parse_sets, profile_for, read_font_dirs, read_rows, renderer, row_tag, select_rows,
 };
 use stripsmith_bundle::Bundle;
-use stripsmith_model::{Color, MediaKind, TapeSpec, command_schema, resolutions, template_schema};
+use stripsmith_model::{
+    Cassette, Color, Material, MaterialType, command_schema, resolutions, template_schema,
+};
 use stripsmith_render::{PreviewOptions, encode_png};
 
 use crate::cli::{Cli, Cmd, NewArgs, PreviewArgs, SchemaKind, ValidateArgs};
@@ -111,27 +113,29 @@ fn validate_cmd(
     let profile = profile_for(&loaded.template, args.input.device.as_deref())?;
     let tape = args
         .tape_width
-        .map(|width_mm| -> Result<TapeSpec, AppError> {
-            Ok(TapeSpec {
-                width_mm,
-                media: args
-                    .media
-                    .as_deref()
-                    .map(|v| parse_enum::<MediaKind>("media", v))
-                    .transpose()?
-                    .unwrap_or_default(),
-                tape_color: args
-                    .tape_color
-                    .as_deref()
-                    .map(|v| parse_enum::<Color>("tape-color", v))
-                    .transpose()?
-                    .unwrap_or(Color::White),
-                text_color: args
-                    .text_color
-                    .as_deref()
-                    .map(|v| parse_enum::<Color>("text-color", v))
-                    .transpose()?
-                    .unwrap_or(Color::Black),
+        .map(|size| -> Result<Cassette, AppError> {
+            Ok(Cassette {
+                size,
+                material: Material {
+                    r#type: args
+                        .media
+                        .as_deref()
+                        .map(|v| parse_enum::<MaterialType>("media", v))
+                        .transpose()?
+                        .unwrap_or_default(),
+                    color: args
+                        .tape_color
+                        .as_deref()
+                        .map(|v| parse_enum::<Color>("tape-color", v))
+                        .transpose()?
+                        .unwrap_or(Color::White),
+                    text_color: args
+                        .text_color
+                        .as_deref()
+                        .map(|v| parse_enum::<Color>("text-color", v))
+                        .transpose()?
+                        .unwrap_or(Color::Black),
+                },
             })
         })
         .transpose()?;
@@ -217,7 +221,7 @@ fn new(args: &NewArgs) -> Result<(), AppError> {
             expected.join(" or ")
         )));
     }
-    let template = new_template(name, args.tape_width, dpi);
+    let template = new_template(name, args.tape_width, dpi)?;
     let bundle = Bundle::new(template);
     if args
         .path

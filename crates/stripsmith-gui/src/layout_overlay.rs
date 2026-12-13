@@ -6,10 +6,10 @@ use eframe::egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
-use stripsmith_model::{Bounds, LayoutDirection, SizeMode};
+use stripsmith_model::{Bounds, LayoutDirection};
 
 use crate::mapping::Mapping;
-use crate::resolved;
+use crate::resolved::{self, SizeMode};
 use crate::state::Editor;
 use crate::theme::Palette;
 
@@ -33,34 +33,35 @@ pub fn paint(painter: &Painter, mapping: &Mapping, editor: &Editor, p: &Palette)
         return;
     };
     let outer = mapping.bounds_rect(&bounds);
-    if let Some(layout) = e.auto_layout() {
-        let pad = layout.padding;
+    if let Some(layout) = e.node().auto_layout() {
+        let pad = layout.padding();
         let inner = Bounds::new(
-            bounds.x + pad.left_mm,
-            bounds.y + pad.top_mm,
-            (bounds.w - pad.left_mm - pad.right_mm).max(0.0),
-            (bounds.h - pad.top_mm - pad.bottom_mm).max(0.0),
+            bounds.x + pad.left,
+            bounds.y + pad.top,
+            (bounds.width - pad.left - pad.right).max(0.0),
+            (bounds.height - pad.top - pad.bottom).max(0.0),
         );
         paint_padding(painter, outer, mapping.bounds_rect(&inner), p);
         let children: Vec<Bounds> = e
-            .children
+            .children()
             .iter()
-            .filter_map(|c| editor.bounds(&c.id))
+            .filter_map(|c| editor.bounds(c.id()))
             .collect();
+        let direction = layout.direction();
         for pair in children.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            let (bar, gap) = match layout.direction {
+            let (bar, gap) = match direction {
                 LayoutDirection::Horizontal => (
-                    Bounds::new(a.right(), inner.y, b.x - a.right(), inner.h),
+                    Bounds::new(a.right(), inner.y, b.x - a.right(), inner.height),
                     b.x - a.right(),
                 ),
                 LayoutDirection::Vertical => (
-                    Bounds::new(inner.x, a.bottom(), inner.w, b.y - a.bottom()),
+                    Bounds::new(inner.x, a.bottom(), inner.width, b.y - a.bottom()),
                     b.y - a.bottom(),
                 ),
             };
             if gap > 1e-6 {
-                paint_gap(painter, mapping.bounds_rect(&bar), gap, layout.direction, p);
+                paint_gap(painter, mapping.bounds_rect(&bar), gap, direction, p);
             }
         }
     }

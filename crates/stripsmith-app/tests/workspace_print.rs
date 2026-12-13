@@ -11,7 +11,7 @@ use serde_json::json;
 use stripsmith_app::{
     FinishAction, Note, PrintOptions, Workspace, WorkspaceOptions, finish, start,
 };
-use stripsmith_model::{Bounds, Command, ElementKind, FrameProps, pt_p750w};
+use stripsmith_model::{Command, ElementKind, FrameProps, Point, Size, SizeRule, pt_p750w};
 use stripsmith_printer::brother::job::encode_finish;
 use stripsmith_printer::{JobOptions, PrinterUri};
 
@@ -60,13 +60,14 @@ fn print_open_document_to_file_printer() {
         font_dirs: vec![fonts],
     })
     .unwrap();
-    let id = ws.new_document(12.0, 180, "unsaved");
+    let id = ws.new_document(12.0, 180, "unsaved").unwrap();
     ws.apply(
         &id,
         vec![
             Command::AddElement {
                 kind: ElementKind::Frame(FrameProps::rectangle()),
-                bounds: Bounds::new(0.0, 0.0, 10.0, 5.0),
+                size: Size::<SizeRule>::fixed(10.0, 5.0),
+                position: Some(Point::new(0.0, 0.0)),
                 name: None,
                 id: None,
                 index: None,
@@ -75,7 +76,8 @@ fn print_open_document_to_file_printer() {
             // An image without asset path is no image and refuses nothing.
             Command::AddElement {
                 kind: ElementKind::Image(Default::default()),
-                bounds: Bounds::new(12.0, 0.0, 5.0, 5.0),
+                size: Size::<SizeRule>::fixed(5.0, 5.0),
+                position: Some(Point::new(12.0, 0.0)),
                 name: None,
                 id: None,
                 index: None,
@@ -203,12 +205,13 @@ fn tape_child(name: &str, probe: &str) -> Option<std::path::PathBuf> {
 }
 
 fn rect_document(ws: &mut Workspace, width: f64) -> stripsmith_app::DocId {
-    let id = ws.new_document(width, 180, "t");
+    let id = ws.new_document(width, 180, "t").unwrap();
     ws.apply(
         &id,
         vec![Command::AddElement {
             kind: ElementKind::Frame(FrameProps::rectangle()),
-            bounds: Bounds::new(0.0, 0.0, 10.0, 5.0),
+            size: Size::<SizeRule>::fixed(10.0, 5.0),
+            position: Some(Point::new(0.0, 0.0)),
             name: None,
             id: None,
             index: None,

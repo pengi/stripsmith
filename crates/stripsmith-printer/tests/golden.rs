@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use stripsmith_model::{
-    Bitmap, DeviceProfile, MediaKind, RasterProtocol, TapeFamily, device_profile, pt_p750w,
+    Bitmap, DeviceProfile, MaterialType, RasterProtocol, TapeFamily, device_profile, pt_p750w,
 };
 use stripsmith_printer::brother::annotate::annotate;
 use stripsmith_printer::brother::job::finish_lines;
@@ -113,7 +113,7 @@ fn opts(chain: bool, half_cut: bool) -> JobOptions {
         } else {
             CutMode::FullCut
         },
-        media: Some(MediaKind::Laminated),
+        media: Some(MaterialType::Laminated),
         ..JobOptions::new(12.0)
     }
 }
@@ -187,7 +187,7 @@ fn heat_shrink_17_7() {
     let o = JobOptions {
         chain: false,
         cut: CutMode::FullCut,
-        media: Some(MediaKind::HeatShrink),
+        media: Some(MaterialType::HeatShrink),
         ..JobOptions::new(17.7)
     };
     let bytes = run(&[b], (2.0, 2.0), &o);
@@ -353,7 +353,7 @@ fn laminated(width_mm: f64, chain: bool, cut: CutMode) -> JobOptions {
     JobOptions {
         chain,
         cut,
-        media: Some(MediaKind::Laminated),
+        media: Some(MaterialType::Laminated),
         ..JobOptions::new(width_mm)
     }
 }
@@ -583,7 +583,7 @@ fn e560bt_high_res() {
     let mem = MemoryTransport::new();
     let mut printer = BrotherPt::with_parts(Box::new(mem), p.clone(), None);
     let non_laminated = JobOptions {
-        media: Some(MediaKind::NonLaminated),
+        media: Some(MaterialType::NonLaminated),
         ..opts
     };
     assert_eq!(

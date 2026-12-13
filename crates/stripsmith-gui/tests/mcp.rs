@@ -104,8 +104,8 @@ fn ai_edits_arrive_in_the_editor() {
     assert_eq!(docs["documents"][0]["id"], doc);
     assert_eq!(docs["documents"][0]["pinned"], true);
 
-    let commands = json!([{"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
-                           "bounds": {"x": 1, "y": 1, "w": 5, "h": 5}}]);
+    let commands = json!([{"op": "add_element", "kind": {"type": "frame", "stroke": {"width": 0.3}},
+                           "position": {"x": 1, "y": 1}, "size": {"width": 5, "height": 5}}]);
     rt.block_on(call(
         &client,
         "apply_commands",

@@ -30,7 +30,7 @@ async fn host(options: ServerOptions) -> Host {
         font_dirs: vec![fonts],
     })
     .unwrap();
-    let doc = ws.new_document(12.0, 180, "host");
+    let doc = ws.new_document(12.0, 180, "host").unwrap();
     ws.set_editor(Some(doc.clone())).unwrap();
     let ws = Arc::new(Mutex::new(ws));
     let endpoint = serve_http(ws.clone(), options, "127.0.0.1:0".parse().unwrap())
@@ -95,8 +95,8 @@ fn text(r: &CallToolResult) -> String {
 }
 
 fn rect(x: f64) -> Value {
-    json!({"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
-           "bounds": {"x": x, "y": 0, "w": 5, "h": 5}})
+    json!({"op": "add_element", "kind": {"type": "frame", "stroke": {"width": 0.3}},
+           "position": {"x": x, "y": 0}, "size": {"width": 5, "height": 5}})
 }
 
 fn with_editor() -> ServerOptions {
@@ -212,8 +212,8 @@ async fn show_in_editor_refuses_unsaved_editor_document() {
         json!({"doc": "editor", "commands": [rect(0.0)]}),
     )
     .await;
-    let new = h.ok("new_template", json!({"tape_width_mm": 9})).await;
-    assert!(new["layout"]["printable_height_mm"].as_f64().unwrap() > 0.0);
+    let new = h.ok("new_template", json!({"size": 9})).await;
+    assert!(new["layout"]["printable_height"].as_f64().unwrap() > 0.0);
     let new = new["doc"].as_str().unwrap().to_owned();
 
     let msg = h.err("show_in_editor", json!({"doc": new})).await;
@@ -326,7 +326,7 @@ async fn tools_have_titles_and_structured_output() {
     }
     let read = structured("get_template", json!({"doc": "editor"})).await;
     assert_eq!(read["selection"], json!([]));
-    assert!(read["layout"]["printable_height_mm"].is_number());
+    assert!(read["layout"]["printable_height"].is_number());
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("saved.strip");
@@ -335,8 +335,8 @@ async fn tools_have_titles_and_structured_output() {
         .await;
     let opened = structured("open_template", json!({"path": path})).await;
     assert_eq!(opened["summary"]["elements"][0]["type"], "frame");
-    let created = structured("new_template", json!({"tape_width_mm": 9})).await;
-    assert_eq!(created["layout"]["printable_height_mm"], 7.05);
+    let created = structured("new_template", json!({"size": 9})).await;
+    assert_eq!(created["layout"]["printable_height"], 7.05);
     let shown = structured("show_in_editor", json!({"doc": created["doc"]})).await;
     assert_eq!(shown["editor"], created["doc"]);
     assert_eq!(shown["closed"], h.doc.as_str());

@@ -208,16 +208,20 @@ impl PrintDialog {
 pub fn half_cut_blocker(
     t: &Template,
     profile: Option<&stripsmith_model::DeviceProfile>,
-    loaded_media: Option<&stripsmith_model::MediaKind>,
+    loaded_media: Option<&stripsmith_model::MaterialType>,
 ) -> Option<String> {
     if let Some(p) = profile.filter(|p| !p.supports_half_cut) {
         return Some(format!("{} has no half cutter: full cuts only", p.name));
     }
-    let media = loaded_media.unwrap_or(&t.tape.media);
+    let tape = match t.media.brother_tape() {
+        Ok(tape) => tape,
+        Err(e) => return Some(e.to_string()),
+    };
+    let media = loaded_media.unwrap_or(&tape.common.material.r#type);
     if !media.supports_half_cut() {
         return Some(format!("{media} media takes full cuts only"));
     }
-    if !t.half_cut {
+    if !tape.half_cut() {
         return Some("Half cut is off in the template settings".to_owned());
     }
     None
@@ -554,13 +558,19 @@ pub fn show(
     let loaded_media = panel
         .probe()
         .and_then(|s| s.loaded_tape.as_ref())
-        .map(|t| t.media.clone());
+        .map(|t| t.material.r#type.clone());
     let blocker = half_cut_blocker(&template, profile.as_ref(), loaded_media.as_ref());
-    let check = match (panel.state_file(), profile.as_ref(), &panel.status) {
+    let checked = match (panel.state_file(), profile.as_ref(), &panel.status) {
         (Some(state), Some(prof), Some(_)) => {
             Some(tape_check(&template, prof, panel.probe(), state))
         }
         _ => None,
+    };
+    // Media the printer cannot take refuses the job before any tape check.
+    let (check, check_error) = match checked {
+        Some(Ok(c)) => (Some(c), None),
+        Some(Err(e)) => (None, Some(e.to_string())),
+        None => (None, None),
     };
     let unsupported = panel.unsupported_model().cloned();
     // Unconfirmed values of the model that apply to this job.
@@ -579,7 +589,8 @@ pub fn show(
         // A tick must not carry over to a later, different mismatch.
         d.allow_mismatch = false;
     }
-    let refused = check.as_ref().is_some_and(|c| c.refused(d.allow_mismatch));
+    let refused =
+        check_error.is_some() || check.as_ref().is_some_and(|c| c.refused(d.allow_mismatch));
     let missing: Vec<String> = indices
         .iter()
         .flat_map(|i| {
@@ -702,6 +713,11 @@ pub fn show(
                     error_with_link(ui, &e.to_string(), e.issue_url().as_deref());
                 }
             }
+            None if check_error.is_some() => {
+                if let Some(e) = &check_error {
+                    ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
+                }
+            }
             None if panel.selected.is_none() => {
                 ui.label(RichText::new("No printer selected: add one in the printer menu").color(p.warn));
             }
@@ -761,20 +777,24 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{MediaKind, PT_P750W_ID, device_profile};
+    use stripsmith_model::{MaterialType, PT_P750W_ID, System, device_profile};
 
     #[test]
     fn half_cut_availability() {
-        let mut t = stripsmith_app::new_template("t", 12.0, 180);
+        let mut t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
         let profile = device_profile(PT_P750W_ID);
-        t.half_cut = true;
+        let set_half_cut = |t: &mut Template, half_cut: bool| {
+            let tape = t.media.as_tape_mut().unwrap();
+            tape.common.system = Some(System::BrotherPtouch { half_cut });
+        };
+        set_half_cut(&mut t, true);
         assert!(half_cut_blocker(&t, profile.as_ref(), None).is_none());
         assert!(
-            half_cut_blocker(&t, profile.as_ref(), Some(&MediaKind::HeatShrink))
+            half_cut_blocker(&t, profile.as_ref(), Some(&MaterialType::HeatShrink))
                 .unwrap()
                 .contains("full cuts only")
         );
-        t.half_cut = false;
+        set_half_cut(&mut t, false);
         assert!(half_cut_blocker(&t, profile.as_ref(), None).is_some());
     }
 }

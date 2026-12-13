@@ -154,10 +154,10 @@ fn bounds_overlay_outlines_empty_elements() {
     // An image without an asset draws nothing.
     let t: Template = serde_json::from_value(serde_json::json!({
         "name": "bounds",
-        "tape": {"width_mm": 12.0, "media": "laminated",
-                 "tape_color": "white", "text_color": "black"},
-        "length": {"mode": "fixed", "mm": 30.0},
-        "elements": [{"id": "image-1", "bounds": {"x": 5, "y": 2, "w": 6, "h": 4},
+        "media": {"type": "tape", "size": 12, "printable": {"size": 9.87}, "length": 30,
+                  "system": {"type": "brother_ptouch"}},
+        "elements": [{"id": "image-1", "position": {"x": 5, "y": 2},
+                      "size": {"width": 6, "height": 4},
                       "kind": {"type": "image", "asset": ""}}]
     }))
     .unwrap();

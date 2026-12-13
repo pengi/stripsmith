@@ -5,10 +5,14 @@
 
 use eframe::egui::{self, Ui};
 use egui_phosphor::regular as icon;
-use stripsmith_model::{Bounds, Command, Rotation, Template, ZPosition};
+use serde_json::json;
+use stripsmith_model::{
+    Bounds, Command, ElementKind, ElementRef, Point, Rotation, Size, Template, ZPosition,
+};
 
 use crate::auto_layout;
 use crate::clipboard;
+use crate::properties::update;
 use crate::state::{Editor, outermost, round_mm};
 use crate::theme::IconButton;
 
@@ -152,7 +156,7 @@ pub fn perform(ctx: &egui::Context, editor: &mut Editor, action: EditAction) {
                 .template()
                 .elements
                 .iter()
-                .map(|e| e.id.clone())
+                .map(|e| e.node.id.clone())
                 .collect();
         }
     }
@@ -182,8 +186,8 @@ fn selected_groups(editor: &Editor) -> Vec<String> {
     outermost(t, &editor.selection)
         .into_iter()
         .filter(|id| {
-            t.element(id)
-                .is_some_and(|e| e.is_frame() && !e.children.is_empty())
+            t.node(id)
+                .is_some_and(|n| n.is_frame() && !n.children().is_empty())
         })
         .collect()
 }
@@ -198,11 +202,14 @@ fn group(editor: &mut Editor) {
             return;
         }
     };
+    // In an auto-layout parent the workspace places the grouped elements
+    // where the shown row lays them out.
     let command = Command::GroupElements {
         ids,
         id: None,
         name: None,
         layout: None,
+        placements: Vec::new(),
     };
     if let Some(new_ids) = editor.apply_ids(vec![command]) {
         editor.selection = new_ids;
@@ -221,7 +228,7 @@ fn ungroup(editor: &mut Editor) {
     for id in outermost(t, &editor.selection) {
         match t.element(&id) {
             Some(e) if groups.contains(&id) => {
-                selection.extend(e.children.iter().map(|c| c.id.clone()));
+                selection.extend(e.children().iter().map(|c| c.id().to_owned()));
             }
             Some(_) => selection.push(id),
             None => {}
@@ -229,27 +236,62 @@ fn ungroup(editor: &mut Editor) {
     }
     let commands = groups
         .into_iter()
-        .map(|id| Command::Ungroup { id })
+        // Children of an auto-layout frame get their shown place from the
+        // workspace.
+        .map(|id| Command::Ungroup {
+            id,
+            placements: Vec::new(),
+        })
         .collect();
     if editor.apply(commands) {
         editor.selection = selection;
     }
 }
 
-/// Returns `f` turned by 90° about its centre: the content turns and the
-/// box swaps width and height, so the content keeps its size.
-pub fn rotated(f: &Bounds, clockwise: bool) -> Bounds {
+/// Returns whether content of `kind` rotates: frames and lines do not.
+pub fn rotates(kind: &ElementKind) -> bool {
+    matches!(
+        kind,
+        ElementKind::Text(_) | ElementKind::Barcode(_) | ElementKind::Qr(_) | ElementKind::Image(_)
+    )
+}
+
+/// Returns `r` turned on by 90°.
+pub fn turned(r: Rotation, clockwise: bool) -> Rotation {
     let order = [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270];
-    let i = order.iter().position(|r| *r == f.rotation).unwrap_or(0);
-    let next = order[if clockwise { (i + 1) % 4 } else { (i + 3) % 4 }];
-    let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
-    Bounds {
-        x: round_mm(cx - f.h / 2.0),
-        y: round_mm(cy - f.w / 2.0),
-        w: f.h,
-        h: f.w,
-        rotation: next,
+    let i = order.iter().position(|o| *o == r).unwrap_or(0);
+    order[if clockwise { (i + 1) % 4 } else { (i + 3) % 4 }]
+}
+
+/// Returns the commands that turn `e` by 90° about the centre of its box
+/// `shown`: the content turns and the size rules swap axes, so the content
+/// keeps its size. A free element moves so the centre stays.
+pub fn rotate_commands(e: ElementRef<'_>, shown: Option<Bounds>, clockwise: bool) -> Vec<Command> {
+    let id = e.id();
+    let next = turned(e.node().rotation(), clockwise);
+    let mut out = vec![update(id, "rotation", json!(next.degrees()))];
+    let size = e.size();
+    let swapped = Size {
+        width: size.height,
+        height: size.width,
+    };
+    if swapped != size {
+        out.push(Command::SetSize {
+            id: id.to_owned(),
+            size: swapped,
+        });
     }
+    if let (Some(p), Some(b)) = (e.position(), shown) {
+        let d = (b.width - b.height) / 2.0;
+        let moved = Point::new(round_mm(p.x + d), round_mm(p.y - d));
+        if moved != p {
+            out.push(Command::SetPosition {
+                id: id.to_owned(),
+                position: moved,
+            });
+        }
+    }
+    out
 }
 
 fn rotate(editor: &mut Editor, clockwise: bool) {
@@ -258,12 +300,10 @@ fn rotate(editor: &mut Editor, clockwise: bool) {
         .selection
         .iter()
         .filter_map(|id| t.element(id))
-        // A frame's bounds stay unrotated; its children do not turn with it.
-        .filter(|e| !e.is_frame())
-        .map(|e| Command::SetBounds {
-            id: e.id.clone(),
-            bounds: rotated(&e.bounds, clockwise),
-        })
+        // Frames and lines have no rotation; a frame's children do not
+        // turn with it.
+        .filter(|e| rotates(e.kind()))
+        .flat_map(|e| rotate_commands(e, editor.bounds(e.id()), clockwise))
         .collect();
     editor.apply(commands);
 }
@@ -279,8 +319,8 @@ fn duplicate(editor: &mut Editor) {
         .map(|id| Command::DuplicateElement {
             id,
             new_id: None,
-            dx_mm: COPY_OFFSET_MM,
-            dy_mm: COPY_OFFSET_MM,
+            dx: COPY_OFFSET_MM,
+            dy: COPY_OFFSET_MM,
         })
         .collect();
     if let Some(new_ids) = editor.apply_ids(commands) {
@@ -302,8 +342,8 @@ pub fn reorder_commands(t: &Template, selection: &[String], action: EditAction) 
     }
     let mut commands = Vec::new();
     for parent in parents {
-        if let Ok(siblings) = t.siblings(parent.as_deref()) {
-            let order = siblings.iter().map(|e| e.id.as_str()).collect();
+        if let Ok(siblings) = t.children(parent.as_deref()) {
+            let order = siblings.iter().map(|e| e.id()).collect();
             reorder_siblings(order, selection, action, &mut commands);
         }
     }
@@ -451,16 +491,13 @@ pub fn menu_entry(ui: &mut Ui, editor: &Editor, action: EditAction) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{Element, ElementKind, FrameProps, TapeSpec};
+    use crate::test_tree::{free, group, rect};
+    use stripsmith_model::{FontSize, FreeRule, Point, SizeRule, TextProps};
 
     fn template(ids: &[&str]) -> Template {
-        let mut t = Template::new("t", TapeSpec::default());
+        let mut t = crate::test_tree::template(12.0);
         for id in ids {
-            t.elements.push(Element::new(
-                *id,
-                Bounds::new(0.0, 0.0, 1.0, 1.0),
-                ElementKind::Frame(FrameProps::rectangle()),
-            ));
+            t.elements.push(rect(id, [0.0, 0.0, 1.0, 1.0]));
         }
         t
     }
@@ -470,7 +507,7 @@ mod tests {
         for c in reorder_commands(t, &sel, action) {
             c.apply(t).unwrap();
         }
-        t.elements.iter().map(|e| e.id.clone()).collect()
+        t.elements.iter().map(|e| e.node.id.clone()).collect()
     }
 
     #[test]
@@ -501,36 +538,53 @@ mod tests {
     #[test]
     fn reorder_within_parents() {
         let mut t = template(&["a", "b"]);
-        let mut g = Element::new(
+        let g = group(
             "g",
-            Bounds::new(0.0, 0.0, 5.0, 5.0),
-            ElementKind::Frame(Default::default()),
+            [0.0, 0.0, 5.0, 5.0],
+            template(&["c", "d", "e"]).elements,
         );
-        g.children = template(&["c", "d", "e"]).elements;
         t.elements.push(g);
         let sel = ["a".to_owned(), "c".to_owned()];
         for c in reorder_commands(&t, &sel, EditAction::BringToFront) {
             c.apply(&mut t).unwrap();
         }
-        let top: Vec<&str> = t.elements.iter().map(|e| e.id.as_str()).collect();
+        let top: Vec<&str> = t.elements.iter().map(|e| e.node.id.as_str()).collect();
         assert_eq!(top, ["b", "g", "a"]);
         let inner: Vec<&str> = t.elements[1]
-            .children
+            .node
+            .children()
             .iter()
-            .map(|e| e.id.as_str())
+            .map(|e| e.id())
             .collect();
         assert_eq!(inner, ["d", "e", "c"]);
     }
 
     #[test]
     fn rotation_swaps_about_centre() {
-        let f = Bounds::new(10.0, 2.0, 20.0, 6.0);
-        let r = rotated(&f, true);
-        assert_eq!(
-            (r.x, r.y, r.w, r.h, r.rotation),
-            (17.0, -5.0, 6.0, 20.0, Rotation::R90)
+        let mut t = crate::test_tree::template(12.0);
+        let mut text = free(
+            "text-1",
+            [10.0, 2.0, 20.0, 6.0],
+            ElementKind::Text(TextProps {
+                size: FontSize::Fixed(10.0),
+                ..TextProps::default()
+            }),
         );
-        assert_eq!(rotated(&r, false), f);
-        assert_eq!(rotated(&f, false).rotation, Rotation::R270);
+        text.size.height = FreeRule::hug();
+        t.elements.push(text);
+        let shown = Bounds::new(10.0, 2.0, 20.0, 6.0);
+        let e = t.element("text-1").unwrap();
+        for c in rotate_commands(e, Some(shown), true) {
+            c.apply(&mut t).unwrap();
+        }
+        let e = t.element("text-1").unwrap();
+        assert_eq!(e.node().rotation(), Rotation::R90);
+        assert_eq!(e.position(), Some(Point::new(17.0, -5.0)));
+        assert_eq!(e.size_rule(stripsmith_model::Axis::X), SizeRule::hug());
+        assert_eq!(
+            e.size_rule(stripsmith_model::Axis::Y),
+            SizeRule::Fixed(20.0)
+        );
+        assert_eq!(turned(Rotation::R0, false), Rotation::R270);
     }
 }

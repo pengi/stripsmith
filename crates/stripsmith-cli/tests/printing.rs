@@ -444,7 +444,7 @@ fn width_mismatch_refuses_without_sending() {
     let o = e.run_with(probe, &["print", s(&sample())]);
     assert_eq!(code(&o), 1, "{}", stderr(&o));
     assert!(
-        stderr(&o).contains("Expected tape width 12 mm, loaded 9 mm"),
+        stderr(&o).contains("Expected tape size 12 mm, loaded 9 mm"),
         "{}",
         stderr(&o)
     );
@@ -777,11 +777,12 @@ fn heat_shrink_auto_prints_full_cut() {
     let tpl = e.path("tube.json");
     std::fs::write(
         &tpl,
-        r#"{"name":"tube","device":"brother-pt-p750w",
-            "tape":{"width_mm":17.7,"media":"heat_shrink"},
-            "length":{"mode":"fixed","mm":30},"half_cut":true,
-            "elements":[{"id":"r","kind":{"type":"frame","stroke_mm":0.3},
-                         "bounds":{"x":0,"y":0,"w":10,"h":5}}]}"#,
+        r#"{"name":"tube",
+            "media":{"type":"tape","size":17.7,"printable":{"size":14.95},"length":30,
+                     "material":{"type":"heat_shrink"},
+                     "system":{"type":"brother_ptouch","half_cut":true}},
+            "elements":[{"id":"r","kind":{"type":"frame","stroke":{"width":0.3}},
+                         "position":{"x":0,"y":0},"size":{"width":10,"height":5}}]}"#,
     )
     .unwrap();
     let probe = Some("state=idle,tape=17.7:heat_shrink:white:black");

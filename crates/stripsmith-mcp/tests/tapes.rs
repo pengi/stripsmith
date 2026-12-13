@@ -93,8 +93,8 @@ fn products_and_detected_tape() {
         assert_eq!(probe["loaded_width_mm"], 9.0);
         assert_eq!(
             probe["detected_tape"],
-            json!({"width_mm": 9.0, "media": "laminated",
-                   "tape_color": "yellow", "text_color": "black"})
+            json!({"size": 9.0, "material": {"type": "laminated",
+                   "color": "yellow", "text_color": "black"}})
         );
         let products = probe["detected_products"].as_array().unwrap();
         assert!(products.contains(&json!("TZe-621")), "{products:?}");

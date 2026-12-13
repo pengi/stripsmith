@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
-    Command, Element, ElementKind, LabelLength, LayoutDirection, Template, ZPosition,
+    Command, ElementKind, LayoutDirection, Node, Point, Size, SizeRule, Template, ZPosition,
     is_valid_field_name,
 };
 
@@ -164,13 +164,13 @@ fn visible_rows(t: &Template, collapsed: &HashSet<String>) -> Vec<Row> {
     let mut hidden: Vec<&str> = Vec::new();
     let mut rows = Vec::new();
     for n in t.walk() {
-        let id = n.element.id.as_str();
+        let id = n.element.id();
         if n.parent.is_some_and(|p| hidden.contains(&p)) {
             hidden.push(id);
             continue;
         }
-        let frame = n.element.is_frame();
-        let parent = !n.element.children.is_empty();
+        let frame = n.element.node().is_frame();
+        let parent = !n.element.children().is_empty();
         let open = parent && !collapsed.contains(id);
         if parent && collapsed.contains(id) {
             hidden.push(id);
@@ -201,7 +201,7 @@ pub fn single_placeholder(content: &str) -> Option<&str> {
 /// its field name if the content is one placeholder, otherwise the first
 /// line of its content shortened to [`NAME_CHARS`] characters; else the
 /// id.
-pub fn display_name(e: &Element) -> String {
+pub fn display_name(e: &Node) -> String {
     if let Some(name) = e.name.as_deref().filter(|n| !n.is_empty()) {
         return name.to_owned();
     }
@@ -229,13 +229,13 @@ fn shorten(s: &str, max: usize) -> String {
 
 /// Returns the icon of an element: its palette tool's, the rectangle's
 /// for an empty frame, and the group icon for a frame with children.
-pub fn element_icon(e: &Element) -> &'static str {
+pub fn element_icon(e: &Node) -> &'static str {
     match &e.kind {
         ElementKind::Text(_) => Tool::Text.icon(),
         ElementKind::Barcode(_) => Tool::Barcode.icon(),
         ElementKind::Qr(_) => Tool::Qr.icon(),
         ElementKind::Image(_) => Tool::Image.icon(),
-        ElementKind::Frame(_) if e.children.is_empty() => Tool::Rect.icon(),
+        ElementKind::Frame(_) if e.children().is_empty() => Tool::Rect.icon(),
         ElementKind::Frame(_) => icon::BOUNDING_BOX,
         ElementKind::Line(_) => Tool::Line.icon(),
     }
@@ -251,12 +251,12 @@ struct Chip {
     hover: &'static str,
 }
 
-fn chips(e: &Element) -> Vec<Chip> {
+fn chips(e: &Node) -> Vec<Chip> {
     let mut out = Vec::new();
     match &e.kind {
         ElementKind::Frame(g) => {
-            if let Some(layout) = &g.layout {
-                let (glyph, hover) = match layout.direction {
+            if let Some(layout) = g.arrangement.layout() {
+                let (glyph, hover) = match layout.direction() {
                     LayoutDirection::Horizontal => (icon::ARROW_RIGHT, "Horizontal auto layout"),
                     LayoutDirection::Vertical => (icon::ARROW_DOWN, "Vertical auto layout"),
                 };
@@ -282,13 +282,13 @@ fn chips(e: &Element) -> Vec<Chip> {
 }
 
 fn length_chip(t: &Template) -> Chip {
-    match t.length {
-        LabelLength::Auto { .. } => Chip {
+    match t.media.fixed_length() {
+        None => Chip {
             text: format!("{} hug", icon::ARROW_RIGHT),
             accent: false,
             hover: "Length follows the content",
         },
-        LabelLength::Fixed { mm } => Chip {
+        Some(mm) => Chip {
             text: format!("{} mm", (mm * 10.0).round() / 10.0),
             accent: false,
             hover: "Fixed length",
@@ -472,7 +472,7 @@ fn element_row(
 ) -> Rect {
     let row = &rows[i];
     let p = theme::current(ui);
-    let Some(e) = editor.template().element(&row.id).cloned() else {
+    let Some(e) = editor.template().node(&row.id).cloned() else {
         return Rect::NOTHING;
     };
     let name = display_name(&e);
@@ -562,7 +562,7 @@ fn element_row(
     rect
 }
 
-fn start_rename(state: &mut OutlineState, e: &Element) {
+fn start_rename(state: &mut OutlineState, e: &Node) {
     state.rename = Some(Rename {
         id: e.id.clone(),
         text: display_name(e),
@@ -575,7 +575,7 @@ fn start_rename(state: &mut OutlineState, e: &Element) {
 fn rename_field(
     ui: &mut Ui,
     state: &mut OutlineState,
-    e: &Element,
+    e: &Node,
     rect: Rect,
     requests: &mut Vec<Request>,
 ) {
@@ -638,7 +638,7 @@ fn row_menu(
     ui: &mut Ui,
     state: &mut OutlineState,
     editor: &Editor,
-    e: &Element,
+    e: &Node,
     requests: &mut Vec<Request>,
 ) {
     ui.set_min_width(200.0);
@@ -803,7 +803,7 @@ pub fn refusal(t: &Template, ids: &[String], target: &DropTarget) -> Option<Stri
         return Some("[outline error]: Unknown drop target".to_owned());
     };
     let p = parent.as_deref()?;
-    if !t.element(p).is_some_and(Element::is_frame) {
+    if !t.node(p).is_some_and(Node::is_frame) {
         return Some(format!(
             "[outline error]: Cannot drop into `{p}`, not a frame"
         ));
@@ -817,6 +817,10 @@ pub fn refusal(t: &Template, ids: &[String], target: &DropTarget) -> Option<Stri
 /// them, in draw order) to `target`, keeping their order: `reorder_element`
 /// within their parent, `move_to_parent` into another, which keeps their
 /// position on the label. Moves that change nothing are left out.
+///
+/// `move_to_parent` leaves out the position and size: the model keeps the
+/// place on the label of a stored free chain, and the workspace fills in
+/// what only the layout knows.
 pub fn drop_commands(
     t: &Template,
     ids: &[String],
@@ -828,10 +832,10 @@ pub fn drop_commands(
     let moving = outermost(t, ids);
     let parent = target_parent(t, target).flatten();
     let siblings: Vec<&str> = t
-        .siblings(parent.as_deref())
+        .children(parent.as_deref())
         .map_err(|e| e.to_string())?
         .iter()
-        .map(|e| e.id.as_str())
+        .map(|e| e.id())
         .collect();
     let staying: Vec<&str> = siblings
         .iter()
@@ -866,10 +870,10 @@ pub fn drop_commands(
     let mut previous: Option<&str> = None;
     for m in &moving {
         let list: Vec<String> = scratch
-            .siblings(parent.as_deref())
+            .children(parent.as_deref())
             .map_err(|e| e.to_string())?
             .iter()
-            .map(|e| e.id.clone())
+            .map(|e| e.id().to_owned())
             .filter(|s| s != m)
             .collect();
         let find = |id: &str| list.iter().position(|s| s == id);
@@ -880,23 +884,51 @@ pub fn drop_commands(
         };
         let from = scratch.location(m).map_err(|e| e.to_string())?;
         previous = Some(m);
-        let command = if from.parent == parent {
+        if from.parent == parent {
             if from.index == index {
                 continue;
             }
-            Command::ReorderElement {
+            let command = Command::ReorderElement {
                 id: m.clone(),
                 position: ZPosition::Index(index),
-            }
-        } else {
+            };
+            command.apply(&mut scratch).map_err(|e| e.to_string())?;
+            commands.push(command);
+            continue;
+        }
+        let command = Command::MoveToParent {
+            id: m.clone(),
+            parent: parent.clone(),
+            index: Some(index),
+            position: None,
+            size: None,
+        };
+        // The scratch copy only tracks sibling order; where the model
+        // cannot place the element, a stand-in placement does.
+        if command.clone().apply(&mut scratch).is_err() {
+            let size = scratch
+                .element(m)
+                .map(|e| {
+                    e.size().map(|r| match r {
+                        SizeRule::Fill(_) => SizeRule::Fixed(0.0),
+                        r => r,
+                    })
+                })
+                .unwrap_or_else(|| Size::both(SizeRule::Fixed(0.0)));
+            let free = !scratch
+                .children(parent.as_deref())
+                .map_err(|e| e.to_string())?
+                .is_auto();
             Command::MoveToParent {
                 id: m.clone(),
                 parent: parent.clone(),
                 index: Some(index),
-                bounds: None,
+                position: free.then(Point::default),
+                size: Some(size),
             }
-        };
-        command.apply(&mut scratch).map_err(|e| e.to_string())?;
+            .apply(&mut scratch)
+            .map_err(|e| e.to_string())?;
+        }
         commands.push(command);
     }
     Ok(commands)
@@ -905,31 +937,34 @@ pub fn drop_commands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{Bounds, FrameProps, TapeSpec};
-
-    fn rect(id: &str, x: f64) -> Element {
-        Element::new(
-            id,
-            Bounds::new(x, 0.0, 1.0, 1.0),
-            ElementKind::Frame(FrameProps::rectangle()),
-        )
-    }
+    use crate::test_tree::{group, rect};
+    use stripsmith_model::{Elements, FreeChild};
 
     /// Top level `a`, `g` (holding `c`, `d`), `b`.
     fn template() -> Template {
-        let mut t = Template::new("t", TapeSpec::default());
-        let mut g = Element::new(
+        let mut t = crate::test_tree::template(12.0);
+        let g = group(
             "g",
-            Bounds::new(10.0, 1.0, 5.0, 5.0),
-            ElementKind::Frame(FrameProps::default()),
+            [10.0, 1.0, 5.0, 5.0],
+            vec![
+                rect("c", [0.0, 0.0, 1.0, 1.0]),
+                rect("d", [2.0, 0.0, 1.0, 1.0]),
+            ],
         );
-        g.children = vec![rect("c", 0.0), rect("d", 2.0)];
-        t.elements = vec![rect("a", 0.0), g, rect("b", 20.0)];
+        t.elements = vec![
+            rect("a", [0.0, 0.0, 1.0, 1.0]),
+            g,
+            rect("b", [20.0, 0.0, 1.0, 1.0]),
+        ];
         t
     }
 
-    fn ids(list: &[Element]) -> Vec<&str> {
-        list.iter().map(|e| e.id.as_str()).collect()
+    fn ids(list: &[FreeChild]) -> Vec<&str> {
+        list.iter().map(|e| e.node.id.as_str()).collect()
+    }
+
+    fn child_ids(list: Elements<'_>) -> Vec<&str> {
+        list.iter().map(|e| e.id()).collect()
     }
 
     fn drop(t: &mut Template, moving: &[&str], target: DropTarget) -> usize {
@@ -958,13 +993,16 @@ mod tests {
         let mut t = template();
         drop(&mut t, &["b", "a"], DropTarget::Into(Some("g".into())));
         assert_eq!(ids(&t.elements), ["g"]);
-        assert_eq!(ids(&t.elements[0].children), ["c", "d", "a", "b"]);
-        assert_eq!(t.absolute_bounds("b").unwrap().x, 20.0);
+        assert_eq!(
+            child_ids(t.elements[0].node.children()),
+            ["c", "d", "a", "b"]
+        );
+        assert_eq!(t.absolute_position("b").unwrap().x, 20.0);
         drop(&mut t, &["c"], DropTarget::Into(None));
         assert_eq!(ids(&t.elements), ["g", "c"]);
         drop(&mut t, &["d"], DropTarget::Before("g".into()));
         assert_eq!(ids(&t.elements), ["d", "g", "c"]);
-        assert_eq!(t.absolute_bounds("d").unwrap().x, 12.0);
+        assert_eq!(t.absolute_position("d").unwrap().x, 12.0);
     }
 
     /// Any frame row nests a drop on its middle, an empty one too; only
@@ -976,8 +1014,8 @@ mod tests {
         let (a, g) = (&rows[0], &rows[1]);
         assert!(a.frame && !a.parent && !a.open);
         assert!(g.frame && g.parent && g.open);
-        assert_eq!(element_icon(&t.elements[0]), Tool::Rect.icon());
-        assert_eq!(element_icon(&t.elements[1]), icon::BOUNDING_BOX);
+        assert_eq!(element_icon(&t.elements[0].node), Tool::Rect.icon());
+        assert_eq!(element_icon(&t.elements[1].node), icon::BOUNDING_BOX);
 
         let rects: Vec<Rect> = (0..rows.len())
             .map(|i| Rect::from_min_size(pos2(0.0, 20.0 * i as f32), vec2(100.0, 20.0)))
@@ -990,7 +1028,7 @@ mod tests {
         );
         assert!(refusal(&t, &["b".to_owned()], &DropTarget::Into(Some("a".into()))).is_none());
         drop(&mut t, &["b"], DropTarget::Into(Some("a".into())));
-        assert_eq!(ids(&t.elements[0].children), ["b"]);
+        assert_eq!(child_ids(t.elements[0].node.children()), ["b"]);
     }
 
     #[test]
@@ -1007,9 +1045,8 @@ mod tests {
 
     #[test]
     fn names_and_chips() {
-        let mut e = Element::new(
+        let mut e = Node::new(
             "text-1",
-            Bounds::new(0.0, 0.0, 1.0, 1.0),
             ElementKind::Text(stripsmith_model::TextProps {
                 content: " {{ room }} ".into(),
                 ..Default::default()

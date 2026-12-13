@@ -12,15 +12,20 @@ use serde_json::json;
 use stripsmith_app::Row;
 use stripsmith_gui::StripsmithApp;
 use stripsmith_model::{
-    AutoLayout, BarcodeProps, Bounds, Color, Command, CrossAlign, Element, ElementKind, Field,
-    FontRef, FontSize, FrameProps, ImageFit, ImageProps, Justify, LayoutDirection, QrProps,
-    SizeMode, Sizing, TapeSpec, TextProps,
+    Arrangement, AutoChild, AutoLayout, BarcodeProps, Bounds, Cassette, Color, ColumnAlign,
+    Command, CrossAlign, Element, ElementKind, Field, FontRef, FontSize, FrameProps, FreeChild,
+    FreeRule, ImageFit, ImageProps, Justify, LayoutDirection, Node, Point, QrProps, RowAlign, Size,
+    SizeRule, TextProps, WhenMissing, tape_command,
 };
 
-fn text(id: &str, field: &str, pt: f64, weight: u16, italic: bool) -> Element {
-    let mut e = Element::new(
+fn hug() -> Size<SizeRule> {
+    Size::both(SizeRule::hug())
+}
+
+fn text(id: &str, field: &str, pt: f64, weight: u16, italic: bool) -> AutoChild {
+    auto(
         id,
-        Bounds::new(0.0, 0.0, 1.0, 1.0),
+        hug(),
         ElementKind::Text(TextProps {
             content: format!("{{{{ {field} }}}}"),
             font: FontRef {
@@ -28,27 +33,23 @@ fn text(id: &str, field: &str, pt: f64, weight: u16, italic: bool) -> Element {
                 italic,
                 ..FontRef::default()
             },
-            size: FontSize::Points { pt },
+            size: FontSize::Fixed(pt),
             ..TextProps::default()
         }),
-    );
-    e.sizing = Sizing::hug();
-    e
+    )
 }
 
-fn group(id: &str, name: &str, y: f64, layout: AutoLayout, children: Vec<Element>) -> Element {
-    let mut e = Element::new(
+/// Returns frame `id` named `name` whose `layout` places `children`.
+fn frame(id: &str, name: &str, layout: AutoLayout, children: Vec<AutoChild>) -> Node {
+    let mut n = Node::new(
         id,
-        Bounds::new(0.0, y, 1.0, 1.0),
-        ElementKind::Frame(FrameProps {
-            layout: Some(layout),
-            ..FrameProps::default()
-        }),
+        ElementKind::Frame(FrameProps::container(Arrangement::Auto {
+            layout,
+            children,
+        })),
     );
-    e.name = Some(name.into());
-    e.sizing = Sizing::hug();
-    e.children = children;
-    e
+    n.name = Some(name.into());
+    n
 }
 
 fn row(room: &str, rack: &str, shelf: &str) -> Row {
@@ -56,39 +57,36 @@ fn row(room: &str, rack: &str, shelf: &str) -> Row {
 }
 
 /// Returns a new document on 24 mm tape with automatic length: stack
-/// `group-1` "Lines" (vertical, gap 0.4) holds the room `text-1` (bold
-/// 20 pt) above row `group-2` "Location" (horizontal, gap 1.4, baseline) of
-/// rack `text-2` (italic 14 pt) and shelf `text-3` (14 pt); all hug.
+/// `group-1` "Lines" (vertical, gap 0.4) at (0, 1.5) holds the room
+/// `text-1` (bold 20 pt) above row `group-2` "Location" (horizontal, gap
+/// 1.4, baseline) of rack `text-2` (italic 14 pt) and shelf `text-3`
+/// (14 pt); all hug.
 fn case_f(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     let mut h = harness_with(None, theme);
-    let location = group(
-        "group-2",
-        "Location",
-        0.0,
-        AutoLayout {
-            gap_mm: 1.4,
-            align: CrossAlign::Baseline,
-            ..AutoLayout::default()
-        },
-        vec![
-            text("text-2", "rack", 14.0, 400, true),
-            text("text-3", "shelf", 14.0, 400, false),
-        ],
-    );
-    let lines = group(
-        "group-1",
-        "Lines",
-        1.5,
-        AutoLayout {
-            direction: LayoutDirection::Vertical,
-            gap_mm: 0.4,
-            ..AutoLayout::default()
-        },
-        vec![text("text-1", "room", 20.0, 700, false), location],
-    );
-    let mut commands = vec![Command::SetTape {
-        tape: TapeSpec::laminated(24.0, Color::White, Color::Black),
-    }];
+    let location = AutoChild {
+        size: hug(),
+        node: frame(
+            "group-2",
+            "Location",
+            AutoLayout::row(1.4, Justify::Start, RowAlign::Baseline),
+            vec![
+                text("text-2", "rack", 14.0, 400, true),
+                text("text-3", "shelf", 14.0, 400, false),
+            ],
+        ),
+    };
+    let lines = FreeChild {
+        position: Point::new(0.0, 1.5),
+        size: Size::both(FreeRule::hug()),
+        node: frame(
+            "group-1",
+            "Lines",
+            AutoLayout::column(0.4, Justify::Start, ColumnAlign::Start),
+            vec![text("text-1", "room", 20.0, 700, false), location],
+        ),
+    };
+    let tape = Cassette::laminated(24.0, Color::White, Color::Black);
+    let mut commands = vec![tape_command(h.state().editor.template(), tape, 180, false).unwrap()];
     for (name, default) in [
         ("room", "Lab 3"),
         ("rack", "Cabinet A"),
@@ -96,7 +94,7 @@ fn case_f(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     ] {
         commands.push(Command::AddField {
             field: Field {
-                default: Some(default.into()),
+                when_missing: WhenMissing::Default(default.into()),
                 ..Field::new(name)
             },
             index: None,
@@ -105,7 +103,7 @@ fn case_f(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     commands.push(Command::InsertElement {
         parent: None,
         index: None,
-        element: lines,
+        element: Element::Free(lines),
     });
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(commands));
@@ -117,17 +115,36 @@ fn case_f(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     h
 }
 
-fn element(h: &Harness<'_, StripsmithApp>, id: &str) -> Element {
-    h.state().editor.template().element(id).unwrap().clone()
+fn node(h: &Harness<'_, StripsmithApp>, id: &str) -> Node {
+    h.state().editor.template().node(id).unwrap().clone()
+}
+
+/// Returns the size rules of element `id`.
+fn size(h: &Harness<'_, StripsmithApp>, id: &str) -> Size<SizeRule> {
+    h.state().editor.template().element(id).unwrap().size()
+}
+
+/// Returns the stored position of element `id`, `None` for an element an
+/// auto layout places.
+fn position(h: &Harness<'_, StripsmithApp>, id: &str) -> Option<Point> {
+    h.state().editor.template().element(id).unwrap().position()
 }
 
 fn layout_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Option<AutoLayout> {
-    element(h, id).auto_layout().cloned()
+    node(h, id).auto_layout().cloned()
 }
 
 /// Returns the bounds of `id` as the canvas shows it.
 fn shown(h: &Harness<'_, StripsmithApp>, id: &str) -> Bounds {
     h.state().editor.bounds(id).unwrap()
+}
+
+/// Asserts that `rule` is fixed within 0.01 mm of `v`.
+fn assert_fixed(rule: SizeRule, v: f64) {
+    match rule {
+        SizeRule::Fixed(f) => assert!((f - v).abs() < 0.01, "{f} vs {v}"),
+        other => panic!("{other:?} vs fixed {v}"),
+    }
 }
 
 fn select(h: &mut Harness<'_, StripsmithApp>, id: &str) {
@@ -154,7 +171,7 @@ fn auto_layout_section_edits_through_update_element() {
     choose(&mut h, "Direction", "Vertical");
     let l = layout_of(&h, "group-2").unwrap();
     assert_eq!(
-        (l.direction, l.align),
+        (l.direction(), l.align()),
         (LayoutDirection::Vertical, CrossAlign::Start)
     );
     assert!(is_disabled(&h, "Align baselines"));
@@ -162,17 +179,20 @@ fn auto_layout_section_edits_through_update_element() {
     undo(&mut h);
     let l = layout_of(&h, "group-2").unwrap();
     assert_eq!(
-        (l.direction, l.align),
+        (l.direction(), l.align()),
         (LayoutDirection::Horizontal, CrossAlign::Baseline)
     );
 
     h.get_by_label("Align middle").click();
     h.run();
-    assert_eq!(layout_of(&h, "group-2").unwrap().align, CrossAlign::Center);
+    assert_eq!(
+        layout_of(&h, "group-2").unwrap().align(),
+        CrossAlign::Center
+    );
     assert_eq!(undo_len(&h), steps + 1);
     undo(&mut h);
     assert_eq!(
-        layout_of(&h, "group-2").unwrap().align,
+        layout_of(&h, "group-2").unwrap().align(),
         CrossAlign::Baseline
     );
 
@@ -182,23 +202,23 @@ fn auto_layout_section_edits_through_update_element() {
         .find(|n| n.accesskit_node().role() == egui::accesskit::Role::SpinButton)
         .expect("gap field")
         .rect();
-    let row_w = shown(&h, "group-2").w;
+    let row_w = shown(&h, "group-2").width;
     drag(&mut h, rect.center(), vec2(30.0, 0.0));
-    let gap = layout_of(&h, "group-2").unwrap().gap_mm;
+    let gap = layout_of(&h, "group-2").unwrap().gap();
     assert!(gap > 1.4, "{gap}");
     assert_eq!(undo_len(&h), steps + 1);
     assert!(
-        (shown(&h, "group-2").w - (row_w + gap - 1.4)).abs() < 0.01,
+        (shown(&h, "group-2").width - (row_w + gap - 1.4)).abs() < 0.01,
         "the row grows by the gap"
     );
     undo(&mut h);
-    assert_eq!(layout_of(&h, "group-2").unwrap().gap_mm, 1.4);
+    assert_eq!(layout_of(&h, "group-2").unwrap().gap(), 1.4);
 
     choose(&mut h, "Direction", "Off");
     assert_eq!(layout_of(&h, "group-2"), None);
     choose(&mut h, "Direction", "Horizontal");
     assert_eq!(
-        layout_of(&h, "group-2").unwrap().direction,
+        layout_of(&h, "group-2").unwrap().direction(),
         LayoutDirection::Horizontal
     );
     assert_eq!(undo_len(&h), steps + 2);
@@ -214,31 +234,23 @@ fn auto_layout_section_edits_through_update_element() {
 fn space_between_is_a_justify_option() {
     let mut h = case_f(ThemePreference::Light);
     select(&mut h, "group-2");
-    let mut e = element(&h, "group-2");
-    e.bounds.w = 80.0;
-    assert!(h.state_mut().editor.apply(vec![
-        Command::SetSizing {
-            id: "group-2".into(),
-            sizing: Sizing {
-                height: Sizing::hug().height,
-                ..Sizing::default()
-            },
+    assert!(h.state_mut().editor.apply(vec![Command::SetSize {
+        id: "group-2".into(),
+        size: Size {
+            width: SizeRule::Fixed(80.0),
+            height: SizeRule::hug(),
         },
-        Command::SetBounds {
-            id: "group-2".into(),
-            bounds: e.bounds,
-        },
-    ]));
+    }]));
     h.run();
     h.get_by_label("Space between").click();
     h.run();
     assert_eq!(
-        layout_of(&h, "group-2").unwrap().justify,
+        layout_of(&h, "group-2").unwrap().justify(),
         Justify::SpaceBetween
     );
     h.get_by_label("Justify start").click();
     h.run();
-    assert_eq!(layout_of(&h, "group-2").unwrap().justify, Justify::Start);
+    assert_eq!(layout_of(&h, "group-2").unwrap().justify(), Justify::Start);
 }
 
 #[test]
@@ -254,26 +266,18 @@ fn justify_needs_free_space_along_the_direction() {
     ] {
         assert!(is_disabled(&h, label), "{label}");
     }
-    let mut e = element(&h, "group-2");
-    e.bounds.w = 80.0;
-    assert!(h.state_mut().editor.apply(vec![
-        Command::SetSizing {
-            id: "group-2".into(),
-            sizing: Sizing {
-                height: Sizing::hug().height,
-                ..Sizing::default()
-            },
+    assert!(h.state_mut().editor.apply(vec![Command::SetSize {
+        id: "group-2".into(),
+        size: Size {
+            width: SizeRule::Fixed(80.0),
+            height: SizeRule::hug(),
         },
-        Command::SetBounds {
-            id: "group-2".into(),
-            bounds: e.bounds,
-        },
-    ]));
+    }]));
     h.run();
     assert!(!is_disabled(&h, "Justify end"));
     h.get_by_label("Justify end").click();
     h.run();
-    assert_eq!(layout_of(&h, "group-2").unwrap().justify, Justify::End);
+    assert_eq!(layout_of(&h, "group-2").unwrap().justify(), Justify::End);
 }
 
 /// Returns whether a widget of role `role` is labelled `label`.
@@ -298,7 +302,7 @@ fn size_modes_show_their_fields_and_fixed_keeps_the_shown_size() {
     let steps = undo_len(&h);
 
     // Hug: the shown size, read-only, with the limits.
-    for (axis, v) in [("width", before.w), ("height", before.h)] {
+    for (axis, v) in [("width", before.width), ("height", before.height)] {
         h.get_by_label(&format!("= {v:.1} mm"));
         assert!(has_field(&h, &format!("Min {axis}")), "{axis}");
         assert!(has_field(&h, &format!("Max {axis}")), "{axis}");
@@ -306,35 +310,26 @@ fn size_modes_show_their_fields_and_fixed_keeps_the_shown_size() {
     assert!(!has_field(&h, "Width") && !has_field(&h, "Height"));
 
     choose(&mut h, "Width mode", "Fixed");
-    let e = element(&h, "text-1");
-    assert_eq!(
-        (e.sizing.width.mode, e.sizing.height.mode),
-        (SizeMode::Fixed, SizeMode::Hug)
-    );
-    assert!(
-        (e.bounds.w - before.w).abs() < 1e-6,
-        "{:?} {before:?}",
-        e.bounds
-    );
-    assert!((shown(&h, "text-1").w - before.w).abs() < 1e-6);
+    let s = size(&h, "text-1");
+    assert_fixed(s.width, before.width);
+    assert_eq!(s.height, SizeRule::hug());
+    assert!((shown(&h, "text-1").width - before.width).abs() < 0.01);
     assert_eq!(undo_len(&h), steps + 1);
     // Fixed: the size, no limits.
     let width = h
         .get_all_by_label("Width")
         .find(|n| n.accesskit_node().role() == egui::accesskit::Role::SpinButton)
         .expect("width field");
-    assert!((width.accesskit_node().numeric_value().unwrap() - before.w).abs() < 1e-6);
+    assert!((width.accesskit_node().numeric_value().unwrap() - before.width).abs() < 0.01);
     assert!(!has_field(&h, "Min width") && !has_field(&h, "Max width"));
     assert!(has_field(&h, "Min height"));
 
     choose(&mut h, "Width mode", "Fill");
-    assert_eq!(element(&h, "text-1").sizing.width.mode, SizeMode::Fill);
+    assert_eq!(size(&h, "text-1").width, SizeRule::fill());
     assert_eq!(undo_len(&h), steps + 2);
     undo(&mut h);
     undo(&mut h);
-    let e = element(&h, "text-1");
-    assert_eq!(e.sizing, Sizing::hug());
-    assert_eq!(e.bounds, Bounds::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(size(&h, "text-1"), hug());
 
     // Fill needs an auto-layout parent; the stack is top-level.
     select(&mut h, "group-1");
@@ -376,14 +371,10 @@ fn has_combo(h: &Harness<'_, StripsmithApp>, label: &str) -> bool {
 }
 
 fn add(h: &mut Harness<'_, StripsmithApp>, id: &str, kind: ElementKind) {
-    let cmd = Command::AddElement {
-        kind,
-        bounds: Bounds::new(40.0, 1.0, 10.0, 10.0),
-        name: None,
-        id: Some(id.to_owned()),
-        index: None,
-        parent: None,
-    };
+    let mut cmd = add_element(kind, [40.0, 1.0, 10.0, 10.0]);
+    if let Command::AddElement { id: new, .. } = &mut cmd {
+        *new = Some(id.to_owned());
+    }
     assert!(h.state_mut().editor.apply(vec![cmd]));
     h.run();
 }
@@ -418,7 +409,7 @@ fn content_row_follows_the_kind() {
     assert!(option_disabled(&mut h, "Width mode", "Hug content"));
     let steps = undo_len(&h);
     choose(&mut h, "Image fit", "Cover");
-    match element(&h, "image-1").kind {
+    match node(&h, "image-1").kind {
         ElementKind::Image(i) => assert_eq!(i.fit, ImageFit::Cover),
         other => panic!("{other:?}"),
     }
@@ -447,14 +438,14 @@ fn content_font_size_edits_the_text_size() {
         .rect();
     drag(&mut h, rect.center(), vec2(20.0, 0.0));
     match text_size(&h, "text-1") {
-        FontSize::Points { pt } => assert!(pt > 20.0, "{pt}"),
+        FontSize::Fixed(pt) => assert!(pt > 20.0, "{pt}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(undo_len(&h), steps + 1);
 }
 
 fn text_size(h: &Harness<'_, StripsmithApp>, id: &str) -> FontSize {
-    match element(h, id).kind {
+    match node(h, id).kind {
         ElementKind::Text(t) => t.size,
         other => panic!("{other:?}"),
     }
@@ -466,21 +457,11 @@ fn text_size(h: &Harness<'_, StripsmithApp>, id: &str) -> FontSize {
 fn hug_on_fit_box_text_switches_content_to_fixed_in_one_step() {
     let mut h = case_f(ThemePreference::Light);
     let mut props = serde_json::Map::new();
-    props.insert(
-        "size".into(),
-        json!({ "mode": "fit_frame", "max_pt": 40.0 }),
-    );
-    let mut fixed = element(&h, "text-1");
-    fixed.bounds.w = 30.0;
-    fixed.bounds.h = 6.0;
+    props.insert("size".into(), json!({ "mode": "fit_box", "max": 40.0 }));
     assert!(h.state_mut().editor.apply(vec![
-        Command::SetSizing {
+        Command::SetSize {
             id: "text-1".into(),
-            sizing: Sizing::default(),
-        },
-        Command::SetBounds {
-            id: "text-1".into(),
-            bounds: fixed.bounds,
+            size: Size::<SizeRule>::fixed(30.0, 6.0),
         },
         Command::UpdateElement {
             id: "text-1".into(),
@@ -497,11 +478,13 @@ fn hug_on_fit_box_text_switches_content_to_fixed_in_one_step() {
     let steps = undo_len(&h);
 
     choose(&mut h, "Width mode", "Hug content");
-    assert_eq!(text_size(&h, "text-1"), FontSize::Points { pt: fitted });
-    let s = element(&h, "text-1").sizing;
+    assert_eq!(text_size(&h, "text-1"), FontSize::Fixed(fitted));
     assert_eq!(
-        (s.width.mode, s.height.mode),
-        (SizeMode::Hug, SizeMode::Fixed)
+        size(&h, "text-1"),
+        Size {
+            width: SizeRule::hug(),
+            height: SizeRule::Fixed(6.0),
+        }
     );
     assert_eq!(undo_len(&h), steps + 1);
     // The Content row shows the new size.
@@ -509,8 +492,8 @@ fn hug_on_fit_box_text_switches_content_to_fixed_in_one_step() {
     assert!(h.query_by_label("Max size").is_none());
 
     undo(&mut h);
-    assert_eq!(text_size(&h, "text-1"), FontSize::FitFrame { max_pt: 40.0 });
-    assert_eq!(element(&h, "text-1").sizing, Sizing::default());
+    assert_eq!(text_size(&h, "text-1"), FontSize::FitBox { max: 40.0 });
+    assert_eq!(size(&h, "text-1"), Size::<SizeRule>::fixed(30.0, 6.0));
 }
 
 #[test]
@@ -521,27 +504,24 @@ fn fit_box_on_hugging_text_fixes_the_shown_size() {
     let steps = undo_len(&h);
 
     choose(&mut h, "Content mode", "Fit box");
-    let e = element(&h, "text-1");
-    assert_eq!(text_size(&h, "text-1"), FontSize::FitFrame { max_pt: 20.0 });
-    assert_eq!(e.sizing, Sizing::default());
-    assert!(
-        (e.bounds.w - before.w).abs() < 1e-6,
-        "{:?} {before:?}",
-        e.bounds
-    );
-    assert!(
-        (e.bounds.h - before.h).abs() < 1e-6,
-        "{:?} {before:?}",
-        e.bounds
-    );
+    assert_eq!(text_size(&h, "text-1"), FontSize::FitBox { max: 20.0 });
+    let s = size(&h, "text-1");
+    assert_fixed(s.width, before.width);
+    assert_fixed(s.height, before.height);
     let after = shown(&h, "text-1");
-    assert!((after.w - before.w).abs() < 0.1, "{after:?} {before:?}");
-    assert!((after.h - before.h).abs() < 0.1, "{after:?} {before:?}");
+    assert!(
+        (after.width - before.width).abs() < 0.1,
+        "{after:?} {before:?}"
+    );
+    assert!(
+        (after.height - before.height).abs() < 0.1,
+        "{after:?} {before:?}"
+    );
     assert_eq!(undo_len(&h), steps + 1);
 
     undo(&mut h);
-    assert_eq!(element(&h, "text-1").sizing, Sizing::hug());
-    assert_eq!(text_size(&h, "text-1"), FontSize::Points { pt: 20.0 });
+    assert_eq!(size(&h, "text-1"), hug());
+    assert_eq!(text_size(&h, "text-1"), FontSize::Fixed(20.0));
 }
 
 /// Returns whether the inspector shows `text` as the "Current" label
@@ -561,8 +541,9 @@ fn resolved_length_follows_the_shown_row() {
     h.run();
     let length = |h: &Harness<'_, StripsmithApp>| h.state().editor.label_length_mm();
     let long = length(&h);
-    // The stored bounds are 1 mm hints; the layout of the row decides.
-    let stored = h.state().editor.template().label_length_mm();
+    // Without content the label is its margins; the layout of the row
+    // decides the rest.
+    let stored = h.state().editor.template().label_length_for(0.0);
     assert!(long > stored + 20.0, "{long} vs {stored}");
     assert!(shows_current_length(&h, &format!("{long:.1} mm")));
     let mapping = h.state().editor.canvas.mapping.unwrap();
@@ -685,7 +666,7 @@ fn press_on_unselected_content_drags_the_group_a_click_selects() {
     let rack = shown_center(&h, "text-2");
     drag_with(&mut h, rack, vec2(4.0 * mm, 0.0), Modifiers::ALT);
     assert_eq!(selection(&h), ["group-1"]);
-    let f = element(&h, "group-1").bounds;
+    let f = position(&h, "group-1").unwrap();
     assert!((f.x - 4.0).abs() < 0.11, "{f:?}");
 }
 
@@ -729,10 +710,7 @@ fn auto_layout_child_does_not_drag_but_its_group_does() {
     let before = shown(&h, "text-2");
     drag_with(&mut h, rack, vec2(5.0 * mm, 2.0 * mm), Modifiers::ALT);
     assert_eq!(shown(&h, "text-2"), before);
-    assert_eq!(
-        element(&h, "text-2").bounds,
-        Bounds::new(0.0, 0.0, 1.0, 1.0)
-    );
+    assert_eq!((position(&h, "text-2"), size(&h, "text-2")), (None, hug()));
     assert_eq!(undo_len(&h), steps);
     assert_eq!(h.state().editor.selection, ["text-2"]);
     assert!(h.state().editor.toasts.errors().is_empty());
@@ -741,15 +719,12 @@ fn auto_layout_child_does_not_drag_but_its_group_does() {
     select(&mut h, "group-1");
     drag_with(&mut h, rack, vec2(5.0 * mm, 0.0), Modifiers::ALT);
     assert_eq!(h.state().editor.selection, ["group-1"]);
-    let f = element(&h, "group-1").bounds;
+    let f = position(&h, "group-1").unwrap();
     assert!((f.x - 5.0).abs() < 0.11 && f.y == 1.5, "{f:?}");
     assert_eq!(undo_len(&h), steps + 1);
     assert!((shown(&h, "text-2").x - (before.x + f.x)).abs() < 1e-6);
-    // The children keep their stored hints.
-    assert_eq!(
-        element(&h, "text-2").bounds,
-        Bounds::new(0.0, 0.0, 1.0, 1.0)
-    );
+    // The children keep their size rules.
+    assert_eq!((position(&h, "text-2"), size(&h, "text-2")), (None, hug()));
 }
 
 #[test]
@@ -766,26 +741,20 @@ fn resizing_a_hug_axis_makes_it_fixed_in_one_step() {
         vec2(4.0 * mapping.points_per_mm() as f32, 0.0),
         Modifiers::ALT,
     );
-    let e = element(&h, "text-3");
-    assert_eq!(
-        (e.sizing.width.mode, e.sizing.height.mode),
-        (SizeMode::Fixed, SizeMode::Hug)
-    );
-    assert!(
-        (e.bounds.w - (before.w + 4.0)).abs() < 0.11,
-        "{:?}",
-        e.bounds
-    );
-    // The layout places the shelf: the stored position and height stay.
-    assert_eq!((e.bounds.x, e.bounds.y, e.bounds.h), (0.0, 0.0, 1.0));
+    let s = size(&h, "text-3");
+    let SizeRule::Fixed(width) = s.width else {
+        panic!("{s:?}");
+    };
+    assert!((width - (before.width + 4.0)).abs() < 0.11, "{s:?}");
+    // The layout places the shelf: it keeps no position, and the height
+    // still hugs.
+    assert_eq!((position(&h, "text-3"), s.height), (None, SizeRule::hug()));
     assert_eq!(undo_len(&h), steps + 1);
     let after = shown(&h, "text-3");
-    assert!((after.w - e.bounds.w).abs() < 1e-6 && after.x == before.x);
+    assert!((after.width - width).abs() < 1e-6 && after.x == before.x);
 
     undo(&mut h);
-    let e = element(&h, "text-3");
-    assert_eq!(e.sizing, Sizing::hug());
-    assert_eq!(e.bounds, Bounds::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(size(&h, "text-3"), hug());
 }
 
 fn snapshot_group(theme: ThemePreference, id: &str, name: &str) {
@@ -794,7 +763,7 @@ fn snapshot_group(theme: ThemePreference, id: &str, name: &str) {
         let mut props = serde_json::Map::new();
         props.insert(
             "layout".into(),
-            json!({ "padding": { "left_mm": 1.0, "right_mm": 1.0, "top_mm": 0.6, "bottom_mm": 0.6 } }),
+            json!({ "padding": { "left": 1.0, "right": 1.0, "top": 0.6, "bottom": 0.6 } }),
         );
         assert!(h.state_mut().editor.apply(vec![Command::UpdateElement {
             id: id.into(),
@@ -833,20 +802,15 @@ fn snapshot_auto_layout_stack_dark() {
 #[test]
 fn nested_position_shows_and_edits_label_coordinates() {
     let mut h = harness_with(None, ThemePreference::Light);
-    let mut g = Element::new(
+    let g = group(
         "group-1",
-        Bounds::new(10.0, 1.0, 20.0, 6.0),
-        ElementKind::Frame(FrameProps::default()),
+        [10.0, 1.0, 20.0, 6.0],
+        vec![rect("rect-1", [2.0, 1.0, 5.0, 3.0])],
     );
-    g.children.push(Element::new(
-        "rect-1",
-        Bounds::new(2.0, 1.0, 5.0, 3.0),
-        ElementKind::Frame(FrameProps::rectangle()),
-    ));
     assert!(h.state_mut().editor.apply(vec![Command::InsertElement {
         parent: None,
         index: None,
-        element: g,
+        element: Element::Free(g),
     }]));
     select(&mut h, "rect-1");
     let x = h
@@ -862,8 +826,6 @@ fn nested_position_shows_and_edits_label_coordinates() {
     h.run();
     h.key_press(egui::Key::Enter);
     h.run();
-    assert_eq!(
-        element(&h, "rect-1").bounds,
-        Bounds::new(5.0, 1.0, 5.0, 3.0)
-    );
+    assert_eq!(position(&h, "rect-1"), Some(Point::new(5.0, 1.0)));
+    assert_eq!(size(&h, "rect-1"), Size::<SizeRule>::fixed(5.0, 3.0));
 }

@@ -1,78 +1,95 @@
 {
   "name": "Name tag",
   "description": "12 mm name label with QR code and frame",
-  "dpi": 180,
-  "tape": {
-    "width_mm": 12.0,
-    "media": "laminated",
-    "tape_color": "white",
-    "text_color": "black"
+  "media": {
+    "type": "tape",
+    "size": 12.0,
+    "printable": {
+      "size": 9.87
+    },
+    "length": 54.0,
+    "margins": {
+      "leading": 2.0,
+      "trailing": 2.0
+    },
+    "orientation": "horizontal",
+    "resolution": 180,
+    "material": {
+      "type": "laminated",
+      "color": "white",
+      "text_color": "black"
+    },
+    "system": {
+      "type": "brother_ptouch",
+      "half_cut": true
+    },
+    "enforce": {
+      "size": true,
+      "system": true,
+      "material": {
+        "type": true,
+        "color": true,
+        "text_color": true
+      }
+    }
   },
-  "requirements": {
-    "enforce_media": true,
-    "enforce_tape_color": true,
-    "enforce_text_color": true
-  },
-  "length": {
-    "mode": "fixed",
-    "mm": 54.0
-  },
-  "margins": {
-    "leading_mm": 2.0,
-    "trailing_mm": 2.0
-  },
-  "half_cut": true,
   "fields": [
     {
       "name": "name",
       "label": "Name",
       "description": "Name printed on the label and encoded in the QR code",
-      "default": "Ada Lovelace",
-      "required": true
+      "when_missing": {
+        "default": "Ada Lovelace"
+      }
     }
   ],
   "elements": [
     {
       "id": "rect-1",
       "name": "Frame",
-      "bounds": {
+      "position": {
         "x": 0.0,
-        "y": 0.0,
-        "w": 50.0,
-        "h": 9.8,
-        "rotation": "r0"
+        "y": 0.0
+      },
+      "size": {
+        "width": 50.0,
+        "height": 9.8
       },
       "kind": {
         "type": "frame",
-        "stroke_mm": 0.3,
+        "stroke": {
+          "width": 0.3
+        },
         "fill": false,
-        "corner_radius_mm": 1.0
+        "corner_radius": 1.0
       }
     },
     {
       "id": "qr-1",
-      "bounds": {
+      "position": {
         "x": 0.5,
-        "y": 0.4,
-        "w": 9.0,
-        "h": 9.0,
-        "rotation": "r0"
+        "y": 0.4
+      },
+      "size": {
+        "width": 9.0,
+        "height": 9.0
       },
       "kind": {
         "type": "qr",
         "data": "{{ name }}",
-        "ecc": "medium"
+        "error_correction": "medium"
       }
     },
     {
       "id": "text-1",
       "name": "Name",
-      "bounds": {
+      "position": {
         "x": 11.0,
-        "y": 0.9,
-        "w": 37.0,
-        "h": 8.0,
-        "rotation": "r0"
+        "y": 0.9
+      },
+      "size": {
+        "width": 37.0,
+        "height": 8.0
       },
       "kind": {
         "type": "text",
@@ -83,11 +100,13 @@
           "italic": false
         },
         "size": {
-          "mode": "fit_frame",
-          "max_pt": 24.0
+          "mode": "fit_box",
+          "max": 24.0
         },
-        "align_h": "left",
-        "align_v": "center",
+        "align": {
+          "horizontal": "left",
+          "vertical": "center"
+        },
         "line_spacing": 1.0
       }
     }

@@ -29,7 +29,7 @@ use stripsmith_gui::products::Outlines;
 use stripsmith_gui::status_worker::StatusUpdate;
 use stripsmith_gui::theme::palette;
 use stripsmith_gui::toasts::Level;
-use stripsmith_model::{Bounds, Color, Command, ElementKind, Field, FontRef, TapeSpec, TextProps};
+use stripsmith_model::{Cassette, Color, Command, ElementKind, Field, FontRef, TextProps};
 use stripsmith_printer::{PrinterState, PrinterUri, ProbeResult, ProbeSource};
 
 const CHILD: &str = "STRIPSMITH_GUI_TEST_CHILD";
@@ -99,8 +99,8 @@ fn app_with_rows_themed(rows: usize, theme: ThemePreference) -> Harness<'static,
             field: Field::new("x"),
             index: None,
         },
-        Command::AddElement {
-            kind: ElementKind::Text(TextProps {
+        add_element(
+            ElementKind::Text(TextProps {
                 content: "{{ x }}".into(),
                 font: FontRef {
                     family: "DejaVu Sans".into(),
@@ -108,12 +108,8 @@ fn app_with_rows_themed(rows: usize, theme: ThemePreference) -> Harness<'static,
                 },
                 ..TextProps::default()
             }),
-            bounds: Bounds::new(0.0, 0.0, 20.0, 6.0),
-            name: None,
-            id: None,
-            index: None,
-            parent: None,
-        },
+            [0.0, 0.0, 20.0, 6.0],
+        ),
     ]));
     let data: Vec<Row> = (1..=rows)
         .map(|i| serde_json::from_value(json!({ "x": format!("L{i}") })).unwrap())
@@ -246,12 +242,12 @@ fn adapt_to_loaded_tape_is_one_undo_step() {
     h.get_by_label_contains("Adapt template to loaded tape")
         .click();
     h.run();
-    let tape = h.state().editor.template().tape.clone();
-    assert_eq!(tape, TapeSpec::laminated(9.0, Color::Yellow, Color::Black));
+    let tape = tape_of(&h).cassette();
+    assert_eq!(tape, Cassette::laminated(9.0, Color::Yellow, Color::Black));
     assert_eq!(undo_len(&h), before + 1);
     assert_eq!(summary(&h).tape_match, TapeMatch::Match);
     h.state_mut().editor.undo();
-    assert_eq!(h.state().editor.template().tape.width_mm, 12.0);
+    assert_eq!(tape_of(&h).size, 12.0);
 }
 
 #[test]
@@ -464,7 +460,7 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
         report
             .notes
             .iter()
-            .any(|n| n.starts_with("[validation error]: Expected tape width 12 mm")),
+            .any(|n| n.starts_with("[validation error]: Expected tape size 12 mm")),
         "{report:?}"
     );
     assert!(!dump_path(&dir).exists(), "no bytes written");
@@ -488,7 +484,7 @@ fn refused_print_keeps_dialog_open_with_error_toast() {
     // check passes, the library's check of the 9 mm tape refuses.
     let mut report = stripsmith_app::status(Some(PRINTER)).unwrap();
     let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Ipp);
-    probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::White, Color::Black));
+    probe.loaded_tape = Some(Cassette::laminated(12.0, Color::White, Color::Black));
     probe.loaded_width_mm = Some(12.0);
     report.probe = Ok(Some(probe));
     h.state_mut().printers.status = Some(Arc::new(StatusUpdate {
@@ -505,7 +501,7 @@ fn refused_print_keeps_dialog_open_with_error_toast() {
     assert_eq!(t[0].0, Level::Warning, "{t:?}");
     assert!(
         t[0].1
-            .contains("[validation error]: Expected tape width 12 mm"),
+            .contains("[validation error]: Expected tape size 12 mm"),
         "{t:?}"
     );
     assert_eq!(t[1], (Level::Error, REFUSED.to_owned()));
@@ -616,7 +612,7 @@ fn confirm_tape_dialog_sets_loaded_tape() {
     h.get_by_label("Flexible ID").click();
     h.run();
     let d = h.state().printers.confirm.as_ref().unwrap();
-    assert_eq!(d.spec.width_mm, 12.0);
+    assert_eq!(d.spec.size, 12.0);
     assert_eq!(d.product.as_deref(), Some("TZe-FX231"));
     // Back to the template's laminated tape.
     dropdown(&h, "Tape type").click();
@@ -656,13 +652,7 @@ fn confirm_tape_failure_keeps_error_in_dialog_and_notes_as_toast() {
     h.get_by_label_contains("Confirm loaded tape").click();
     h.run();
     // The dialog locks the width; another one fails in the library.
-    h.state_mut()
-        .printers
-        .confirm
-        .as_mut()
-        .unwrap()
-        .spec
-        .width_mm = 9.0;
+    h.state_mut().printers.confirm.as_mut().unwrap().spec.size = 9.0;
     h.get_by_role_and_label(Role::Button, "Confirm").click();
     h.step();
     wait_for(&mut h, "confirmation", |a| {
@@ -776,9 +766,9 @@ fn tape_from_printer(h: &mut Harness<'_, StripsmithApp>) {
 }
 
 /// Returns the template's tape and resolution.
-fn tape_and_dpi(h: &Harness<'_, StripsmithApp>) -> (TapeSpec, u32) {
-    let t = h.state().editor.template();
-    (t.tape.clone(), t.dpi)
+fn tape_and_dpi(h: &Harness<'_, StripsmithApp>) -> (Cassette, u32) {
+    let tape = tape_of(h);
+    (tape.cassette(), tape.common.resolution)
 }
 
 #[test]
@@ -882,11 +872,7 @@ fn resolution_warning_until_tape_from_printer() {
     };
     let mut h = setup(&dir, 1);
     // New documents take the default printer's resolution.
-    assert!(
-        h.state_mut()
-            .editor
-            .apply(vec![Command::SetDpi { dpi: 180 }])
-    );
+    assert!(h.state_mut().editor.apply(vec![set_resolution(180)]));
     h.run();
     let p = palette(egui::Theme::Light);
     let w = warnings(&h);
@@ -901,7 +887,7 @@ fn resolution_warning_until_tape_from_printer() {
     assert!(h.query_by_label("Tape warning").is_none());
 
     tape_from_printer(&mut h);
-    assert_eq!(h.state().editor.template().dpi, 360);
+    assert_eq!(h.state().editor.template().media.resolution(), 360);
     h.run();
     assert!(h.query_by_label("Resolution warning").is_none());
     assert_eq!(warnings(&h), Warnings::default());
@@ -917,11 +903,7 @@ fn snapshot_tape_warnings_light() {
         return;
     };
     let mut h = setup(&dir, 1);
-    assert!(
-        h.state_mut()
-            .editor
-            .apply(vec![Command::SetDpi { dpi: 180 }])
-    );
+    assert!(h.state_mut().editor.apply(vec![set_resolution(180)]));
     h.run();
     let w = warnings(&h);
     assert!(w.tape.is_some() && w.resolution.is_some());
@@ -937,11 +919,7 @@ fn snapshot_tape_check_icons(name: &str, theme: ThemePreference) {
         return;
     };
     let mut h = setup_themed(&dir, 1, theme);
-    assert!(
-        h.state_mut()
-            .editor
-            .apply(vec![Command::SetDpi { dpi: 180 }])
-    );
+    assert!(h.state_mut().editor.apply(vec![set_resolution(180)]));
     open_print_dialog(&mut h);
     for label in ["Width ok", "Type ok", "Wrong colour", "Other resolution"] {
         h.get_by_label(label);
@@ -969,14 +947,10 @@ fn tape_from_printer_sets_tape_and_dpi_in_one_step() {
         return;
     };
     let mut h = setup(&dir, 1);
-    assert!(
-        h.state_mut()
-            .editor
-            .apply(vec![Command::SetDpi { dpi: 180 }])
-    );
+    assert!(h.state_mut().editor.apply(vec![set_resolution(180)]));
     h.run();
     let before = tape_and_dpi(&h);
-    assert_eq!(before.0.width_mm, 12.0);
+    assert_eq!(before.0.size, 12.0);
     assert_eq!(
         from_printer_hover(&h),
         "Use the tape loaded in dump\nAsks the printer, sets tape and 360 dpi"
@@ -1007,7 +981,7 @@ fn tape_from_printer_sets_tape_and_dpi_in_one_step() {
     let (tape, dpi) = tape_and_dpi(&h);
     assert_eq!(
         (tape, dpi),
-        (TapeSpec::laminated(24.0, Color::Yellow, Color::Black), 360)
+        (Cassette::laminated(24.0, Color::Yellow, Color::Black), 360)
     );
     assert_eq!(undo_len(&h), undo + 1);
     // The change shows in the template; no message repeats it.
@@ -1093,7 +1067,7 @@ fn tape_from_printer_confirms_width_only_tape() {
     });
     assert_eq!(
         tape_and_dpi(&h),
-        (TapeSpec::laminated(9.0, Color::White, Color::Black), 180)
+        (Cassette::laminated(9.0, Color::White, Color::Black), 180)
     );
     assert_eq!(undo_len(&h), undo + 1);
     assert!(h.query_by_label_contains("Set to").is_none());

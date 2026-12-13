@@ -60,14 +60,18 @@ pub struct ServerOptions {
 
 const INSTRUCTIONS: &str = "\
 Designs and prints labels for Brother P-touch tape printers. Units are mm. \
-Coordinates: x runs along the tape, y across it, from the top-left of the \
+A template's `media` holds the tape: `size`, `printable` size, `length`, \
+`margins`, `resolution`, `material`; change it with update_media. \
+Coordinates: x runs along the feed, y across it, from the top-left of the \
 printable area; new_template, get_template and render_preview report its \
-height (`layout`). \
+height (`layout`). Elements in a free parent (the top level, a frame \
+without layout) have a `position` relative to the parent's top-left \
+corner; every element has a `size`. \
 Workflow: open_template or new_template returns a document id; change it \
 with apply_commands (one undo step per call; get_schema `command` lists \
 every command); call render_preview to look at the result and fix issues; \
 save_template writes it. Elements are text, barcode, qr, image, frame and \
-line; a frame is a box with optional outline (`stroke_mm`, default 0) and \
+line; a frame is a box with optional outline (`stroke` {`width`}) and \
 fill, drawn as a rectangle, and the only element that holds children; text can use `{{ field }}` placeholders filled from `data`. \
 Templates hold layout and fields only: data rows come with each call \
 (`data`, `rows`) or from CSV/JSON files the user keeps. This is by design; \
@@ -82,13 +86,18 @@ opened document into the window. Pass `expected_revision` from the last \
 read to apply_commands so the user's edits are not overwritten, and give \
 each change a short `label` for the user's undo history; the server adds \
 the `AI: ` prefix, so do not include it. \
-QR size: `quiet_zone` (blank modules inside the bounds, 0-4) and \
-`module_dots` (fixed dots per module) on qr elements; render_preview \
-`elements` reports the resulting modules, dots per module and size. \
-Frames arrange their children with an auto layout (`direction` \
-horizontal or vertical); elements size each axis (`sizing` `width`, \
-`height`) as fixed, hug or fill. These resolve per data row; \
-measure_labels returns each row's length and resolved bounds. \
+QR size: `quiet_zone` (blank modules inside the box, 0-4) and \
+`module_size` (printer dots per module, or fit_box) on qr elements; \
+render_preview `elements` reports the resulting modules, dots per module \
+and size. \
+Frames arrange their children with an auto `layout` (`direction` \
+horizontal or vertical); elements size each axis (`size` `width`, \
+`height`) as fixed mm, hug or fill. These resolve per data row; \
+measure_labels and render_preview return each row's length and the \
+resolved box {x, y, width, height} of every element. Values that come \
+from the layout (placements when leaving an auto-layout frame, \
+auto_layout bounds) are optional in apply_commands: the server computes \
+them from the label laid out for `row`. \
 Printer tools exist only while printing is allowed (`stripsmith-mcp \
 --allow-print`, or \"Allow AI to print\" in the editor settings, which \
 the user can toggle at any time: the server then sends \

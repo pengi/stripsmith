@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use stripsmith_model::{DEFAULT_DPI, DeviceProfile, PT_P750W_ID, device_profile};
+use stripsmith_model::{DEFAULT_RESOLUTION, DeviceProfile, PT_P750W_ID, device_profile};
 use stripsmith_printer::{Error as PrinterError, Printer, ProbeResult};
 
 use crate::error::AppError;
@@ -70,13 +70,13 @@ impl Config {
 }
 
 /// Returns the resolution of new templates: the default printer's
-/// ([`Config::default_printer_dpi`]), else [`DEFAULT_DPI`]. An unreadable
+/// ([`Config::default_printer_dpi`]), else [`DEFAULT_RESOLUTION`]. An unreadable
 /// configuration counts as none: creating a template does not depend on it.
 pub fn default_dpi() -> u32 {
     Config::load()
         .ok()
         .and_then(|c| c.default_printer_dpi())
-        .unwrap_or(DEFAULT_DPI)
+        .unwrap_or(DEFAULT_RESOLUTION)
 }
 
 /// Returns whether `name` is usable as a printer name. Names end up in state

@@ -9,7 +9,7 @@ use stripsmith_app::{
     AddPrinterOutcome, DeviceChoice, DiscoveredPrinter, TapeSetRequest, confirmed_spec,
     describe_tape, valid_name,
 };
-use stripsmith_model::{PT_P750W_ID, TapeSpec, device_profile, device_profiles};
+use stripsmith_model::{Cassette, PT_P750W_ID, device_profile, device_profiles};
 use stripsmith_printer::error::Mm;
 
 use crate::files::{dialog_frame, primary_button, secondary_button};
@@ -181,7 +181,7 @@ pub fn printer_name(instance: &str) -> String {
 pub struct ConfirmTapeDialog {
     pub printer: String,
     /// Tape to confirm; a product fills it.
-    pub spec: TapeSpec,
+    pub spec: Cassette,
     /// Catalogue code of the picked product.
     pub product: Option<String>,
     /// Width the printer reports; the tape must match it.
@@ -201,16 +201,16 @@ pub struct Confirmed {
     /// warnings collected before a failure.
     pub messages: Vec<Message>,
     /// The confirmed tape, or the error the dialog shows.
-    pub tape: Result<TapeSpec, String>,
+    pub tape: Result<Cassette, String>,
 }
 
 impl ConfirmTapeDialog {
     /// Starts from the template's tape at the detected width.
-    pub fn new(printer: String, detected_width: Option<f64>, template_tape: &TapeSpec) -> Self {
+    pub fn new(printer: String, detected_width: Option<f64>, template_tape: &Cassette) -> Self {
         Self {
             printer,
-            spec: TapeSpec {
-                width_mm: detected_width.unwrap_or(template_tape.width_mm),
+            spec: Cassette {
+                size: detected_width.unwrap_or(template_tape.size),
                 ..template_tape.clone()
             },
             product: None,
@@ -234,10 +234,10 @@ impl ConfirmTapeDialog {
     fn confirm(&mut self, ctx: &egui::Context) {
         self.error = None;
         let req = TapeSetRequest {
-            width_mm: Some(self.spec.width_mm),
-            media: Some(self.spec.media.clone()),
-            tape_color: Some(self.spec.tape_color.clone()),
-            text_color: Some(self.spec.text_color.clone()),
+            width_mm: Some(self.spec.size),
+            media: Some(self.spec.material.r#type.clone()),
+            tape_color: Some(self.spec.material.color.clone()),
+            text_color: Some(self.spec.material.text_color.clone()),
             template_tape: None,
             product: self.product.clone(),
         };

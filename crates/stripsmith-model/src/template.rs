@@ -1,64 +1,46 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::element::{Bounds, Element, ElementKind};
+use crate::element::{ElementKind, Node};
 use crate::error::ModelError;
+use crate::media::{Media, System};
+use crate::placement::{Axis, ElementRef, Elements, ElementsIter, ElementsMut, FreeChild, Point};
 use crate::profile::{DeviceProfile, device_profiles, reference_profile};
-use crate::tape::{Requirements, TapeSpec};
 
-/// Label design: target tape, layout and the fields it takes as input.
+/// Label design: target media, layout and the fields it takes as input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Template {
+    /// Display name.
     pub name: String,
     #[serde(default)]
     pub description: String,
-    /// Resolution the label is designed for, in dots per inch along and
-    /// across the tape: the normal-mode resolution of a printer family, 180
-    /// (PT-P750W, PT-H500 and PT-E families) or 360 (PT-P900 family).
-    /// Selects the pin table for the printable area and tape conversion. A
-    /// printer of another resolution prints the label at its own
-    /// resolution, with a warning.
-    #[serde(default = "default_dpi")]
-    pub dpi: u32,
-    /// Tape the template is designed for.
-    pub tape: TapeSpec,
-    /// Attributes of `tape` enforced against the loaded tape.
-    #[serde(default)]
-    pub requirements: Requirements,
-    #[serde(default)]
-    pub length: LabelLength,
-    #[serde(default)]
-    pub margins: Margins,
-    /// Separates consecutive labels of one job with half cuts (laminated
-    /// tape only).
-    #[serde(default = "default_half_cut")]
-    pub half_cut: bool,
-    /// Inputs the placeholders refer to.
+    pub media: Media,
+    /// Inputs that `{{ name }}` placeholders refer to.
     #[serde(default)]
     pub fields: Vec<Field>,
-    /// Top-level elements of the element tree in draw order: later elements
-    /// draw on top. Their bounds are in label coordinates.
+    /// Top-level elements in draw order: later elements draw on top.
     #[serde(default)]
-    pub elements: Vec<Element>,
+    pub elements: Vec<FreeChild>,
 }
 
 /// Element of the tree as visited by [`Template::walk`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Node<'a> {
-    pub element: &'a Element,
+pub struct WalkEntry<'a> {
+    pub element: ElementRef<'a>,
     /// Nesting depth, 0 for top-level elements.
     pub depth: usize,
     /// Id of the parent frame, `None` at the top level.
     pub parent: Option<&'a str>,
-    /// Bounds in label coordinates: the stored bounds offset by the origins
-    /// of all ancestors.
-    pub absolute: Bounds,
+    /// Position in label coordinates when the element and all its ancestors
+    /// are placed freely; `None` below an auto-layout frame, where only the
+    /// layout knows it.
+    pub absolute: Option<Point>,
 }
 
 /// Open level of a [`Walk`]: remaining siblings, their parent and its
-/// absolute origin.
-type Level<'a> = (std::slice::Iter<'a, Element>, Option<&'a str>, (f64, f64));
+/// absolute position.
+type Level<'a> = (ElementsIter<'a>, Option<&'a str>, Option<Point>);
 
 /// Depth-first iterator over the element tree in draw order.
 pub struct Walk<'a> {
@@ -66,25 +48,24 @@ pub struct Walk<'a> {
 }
 
 impl<'a> Iterator for Walk<'a> {
-    type Item = Node<'a>;
+    type Item = WalkEntry<'a>;
 
-    fn next(&mut self) -> Option<Node<'a>> {
+    fn next(&mut self) -> Option<WalkEntry<'a>> {
         loop {
             let depth = self.stack.len().checked_sub(1)?;
-            let (iter, parent, (ox, oy)) = self.stack.last_mut()?;
-            let (parent, ox, oy) = (*parent, *ox, *oy);
+            let (iter, parent, origin) = self.stack.last_mut()?;
+            let (parent, origin) = (*parent, *origin);
             let Some(e) = iter.next() else {
                 self.stack.pop();
                 continue;
             };
-            let absolute = Bounds {
-                x: ox + e.bounds.x,
-                y: oy + e.bounds.y,
-                ..e.bounds
+            let absolute = match (origin, e.position()) {
+                (Some(o), Some(p)) => Some(o + p),
+                _ => None,
             };
             self.stack
-                .push((e.children.iter(), Some(&e.id), (absolute.x, absolute.y)));
-            return Some(Node {
+                .push((e.children().iter(), Some(e.id()), absolute));
+            return Some(WalkEntry {
                 element: e,
                 depth,
                 parent,
@@ -103,88 +84,34 @@ pub struct Location {
     pub index: usize,
 }
 
-fn find<'a>(list: &'a [Element], id: &str) -> Option<&'a Element> {
-    list.iter().find_map(|e| {
-        if e.id == id {
-            Some(e)
-        } else {
-            find(&e.children, id)
-        }
-    })
-}
-
-fn find_mut<'a>(list: &'a mut [Element], id: &str) -> Option<&'a mut Element> {
-    for e in list {
-        if e.id == id {
-            return Some(e);
-        }
-        if let Some(found) = find_mut(&mut e.children, id) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn locate(list: &[Element], parent: Option<&str>, id: &str) -> Option<Location> {
+fn locate(list: Elements<'_>, parent: Option<&str>, id: &str) -> Option<Location> {
     for (index, e) in list.iter().enumerate() {
-        if e.id == id {
+        if e.id() == id {
             return Some(Location {
                 parent: parent.map(str::to_owned),
                 index,
             });
         }
-        if let Some(loc) = locate(&e.children, Some(&e.id), id) {
+        if let Some(loc) = locate(e.children(), Some(e.id()), id) {
             return Some(loc);
         }
     }
     None
 }
 
-/// Resolution of templates that state none: the 180 dpi families (PT-P750W
-/// and others), which all templates before format version 2 targeted.
-pub const DEFAULT_DPI: u32 = 180;
-
-fn default_dpi() -> u32 {
-    DEFAULT_DPI
-}
-
-fn default_half_cut() -> bool {
-    true
-}
-
-/// Total label length along the tape, leading and trailing margins included.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum LabelLength {
-    /// Margins plus the extent of the elements, at least `min_mm`.
-    Auto {
-        #[serde(default)]
-        min_mm: f64,
-    },
-    Fixed {
-        mm: f64,
-    },
-}
-
-impl Default for LabelLength {
-    fn default() -> Self {
-        LabelLength::Auto { min_mm: 0.0 }
+fn find_mut<'a>(node: &'a mut Node, id: &str) -> Option<&'a mut Node> {
+    if node.id == id {
+        return Some(node);
     }
-}
-
-/// Blank tape before and after the content, in mm.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Margins {
-    pub leading_mm: f64,
-    pub trailing_mm: f64,
-}
-
-impl Default for Margins {
-    fn default() -> Self {
-        Self {
-            leading_mm: 2.0,
-            trailing_mm: 2.0,
+    let ElementKind::Frame(f) = &mut node.kind else {
+        return None;
+    };
+    match &mut f.arrangement {
+        crate::element::Arrangement::Free { children } => {
+            children.iter_mut().find_map(|c| find_mut(&mut c.node, id))
+        }
+        crate::element::Arrangement::Auto { children, .. } => {
+            children.iter_mut().find_map(|c| find_mut(&mut c.node, id))
         }
     }
 }
@@ -196,28 +123,45 @@ pub struct Field {
     /// Identifier used in placeholders: letters, digits and `_`, not
     /// starting with a digit.
     pub name: String,
-    /// Human-readable label for input forms.
+    /// Label in input forms.
     #[serde(default)]
     pub label: String,
+    /// Help text.
     #[serde(default)]
     pub description: String,
-    /// Value used when the data has none; also feeds previews.
     #[serde(default)]
-    pub default: Option<String>,
-    /// Binding fails when the data has no value and no default exists.
-    #[serde(default)]
-    pub required: bool,
+    pub when_missing: WhenMissing,
+}
+
+/// Value of a field when a data row has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenMissing {
+    /// Empty text.
+    #[default]
+    Empty,
+    /// The row fails to bind.
+    Required,
+    /// This text; previews use it as well.
+    Default(String),
 }
 
 impl Field {
-    /// Returns a required field without label, description or default.
+    /// Returns a required field without label or description.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             label: String::new(),
             description: String::new(),
-            default: None,
-            required: true,
+            when_missing: WhenMissing::Required,
+        }
+    }
+
+    /// Returns the default text, if any.
+    pub fn default_value(&self) -> Option<&str> {
+        match &self.when_missing {
+            WhenMissing::Default(v) => Some(v),
+            WhenMissing::Empty | WhenMissing::Required => None,
         }
     }
 }
@@ -246,7 +190,7 @@ pub(crate) struct IdAllocator {
 impl IdAllocator {
     pub fn new(t: &Template) -> Self {
         Self {
-            taken: t.walk().map(|n| n.element.id.clone()).collect(),
+            taken: t.walk().map(|n| n.element.id().to_owned()).collect(),
         }
     }
 
@@ -265,67 +209,85 @@ pub fn is_valid_field_name(name: &str) -> bool {
 }
 
 impl Template {
-    /// Returns an empty template for `tape` at [`DEFAULT_DPI`].
-    pub fn new(name: impl Into<String>, tape: TapeSpec) -> Self {
+    /// Returns an empty template for `media`.
+    pub fn new(name: impl Into<String>, media: Media) -> Self {
         Self {
             name: name.into(),
             description: String::new(),
-            dpi: DEFAULT_DPI,
-            tape,
-            requirements: Requirements::default(),
-            length: LabelLength::default(),
-            margins: Margins::default(),
-            half_cut: true,
+            media,
             fields: Vec::new(),
             elements: Vec::new(),
         }
     }
 
     /// Returns the profile the template is validated, previewed and
-    /// converted against: [`reference_profile`] of its tape and resolution,
-    /// else the first profile of that resolution, so validation reports the
-    /// unsupported width. `None` for a resolution no profile has.
+    /// converted against: for `brother_ptouch` tape [`reference_profile`]
+    /// of its cassette and resolution, else the first profile of the
+    /// media's resolution, so validation reports the unsupported size or
+    /// media. `None` for a resolution no profile has.
     pub fn reference_profile(&self) -> Option<DeviceProfile> {
-        reference_profile(&self.tape, self.dpi)
-            .or_else(|| device_profiles().into_iter().find(|p| p.dpi() == self.dpi))
+        let resolution = self.media.resolution();
+        let brother = self
+            .media
+            .as_tape()
+            .filter(|t| matches!(t.common.system, Some(System::BrotherPtouch { .. })));
+        brother
+            .and_then(|t| reference_profile(&t.cassette(), resolution))
+            .or_else(|| {
+                device_profiles()
+                    .into_iter()
+                    .find(|p| p.dpi() == resolution)
+            })
+    }
+
+    /// Returns the top-level elements.
+    pub fn top_level(&self) -> Elements<'_> {
+        Elements::Free(&self.elements)
     }
 
     /// Returns every element of the tree, depth-first in draw order, with
-    /// depth, parent and absolute bounds.
+    /// depth, parent and, for freely placed chains, absolute position.
     pub fn walk(&self) -> Walk<'_> {
         Walk {
-            stack: vec![(self.elements.iter(), None, (0.0, 0.0))],
+            stack: vec![(self.top_level().iter(), None, Some(Point::default()))],
         }
     }
 
-    /// Calls `f` on every element of the tree, depth-first in draw order.
-    pub fn for_each_element_mut(&mut self, mut f: impl FnMut(&mut Element)) {
+    /// Calls `f` on every node of the tree, depth-first in draw order.
+    pub fn for_each_node_mut(&mut self, mut f: impl FnMut(&mut Node)) {
         for e in &mut self.elements {
-            e.for_each_mut(&mut f);
+            e.node.for_each_mut(&mut f);
         }
     }
 
     /// Returns the element with the given id anywhere in the tree.
-    pub fn element(&self, id: &str) -> Option<&Element> {
-        find(&self.elements, id)
+    pub fn element(&self, id: &str) -> Option<ElementRef<'_>> {
+        self.walk().map(|n| n.element).find(|e| e.id() == id)
     }
 
-    /// Returns the element with the given id anywhere in the tree, mutably.
-    pub fn element_mut(&mut self, id: &str) -> Option<&mut Element> {
-        find_mut(&mut self.elements, id)
+    /// Returns the node with the given id anywhere in the tree.
+    pub fn node(&self, id: &str) -> Option<&Node> {
+        self.element(id).map(ElementRef::node)
+    }
+
+    /// Returns the node with the given id anywhere in the tree, mutably.
+    pub fn node_mut(&mut self, id: &str) -> Option<&mut Node> {
+        self.elements
+            .iter_mut()
+            .find_map(|e| find_mut(&mut e.node, id))
     }
 
     /// Returns the parent frame and sibling index of the element with the
     /// given id.
     pub fn location(&self, id: &str) -> Result<Location, ModelError> {
-        locate(&self.elements, None, id).ok_or_else(|| ModelError::UnknownElement(id.to_owned()))
+        locate(self.top_level(), None, id).ok_or_else(|| ModelError::UnknownElement(id.to_owned()))
     }
 
     /// Returns the parent frame of the element with the given id, `None`
     /// for a top-level element.
-    pub fn parent_of(&self, id: &str) -> Result<Option<&Element>, ModelError> {
+    pub fn parent_of(&self, id: &str) -> Result<Option<&Node>, ModelError> {
         Ok(match self.location(id)?.parent {
-            Some(p) => self.element(&p),
+            Some(p) => self.node(&p),
             None => None,
         })
     }
@@ -338,52 +300,59 @@ impl Template {
 
     /// Returns the children of frame `parent`, or the top-level elements
     /// for `None`.
-    pub fn siblings(&self, parent: Option<&str>) -> Result<&Vec<Element>, ModelError> {
+    pub fn children(&self, parent: Option<&str>) -> Result<Elements<'_>, ModelError> {
         match parent {
-            None => Ok(&self.elements),
+            None => Ok(self.top_level()),
             Some(p) => {
-                let e = self
-                    .element(p)
+                let n = self
+                    .node(p)
                     .ok_or_else(|| ModelError::UnknownElement(p.to_owned()))?;
-                if !e.is_frame() {
-                    return Err(ModelError::NotAFrame(p.to_owned()));
+                match &n.kind {
+                    ElementKind::Frame(f) => Ok(f.arrangement.children()),
+                    _ => Err(ModelError::NotAFrame(p.to_owned())),
                 }
-                Ok(&e.children)
             }
         }
     }
 
     /// Returns the children of frame `parent`, or the top-level elements
     /// for `None`, mutably.
-    pub fn siblings_mut(&mut self, parent: Option<&str>) -> Result<&mut Vec<Element>, ModelError> {
+    pub(crate) fn children_mut(
+        &mut self,
+        parent: Option<&str>,
+    ) -> Result<ElementsMut<'_>, ModelError> {
         match parent {
-            None => Ok(&mut self.elements),
+            None => Ok(ElementsMut::Free(&mut self.elements)),
             Some(p) => {
-                let e = self
-                    .element_mut(p)
+                let n = self
+                    .node_mut(p)
                     .ok_or_else(|| ModelError::UnknownElement(p.to_owned()))?;
-                if !e.is_frame() {
-                    return Err(ModelError::NotAFrame(p.to_owned()));
+                match &mut n.kind {
+                    ElementKind::Frame(f) => Ok(f.arrangement.children_mut()),
+                    _ => Err(ModelError::NotAFrame(p.to_owned())),
                 }
-                Ok(&mut e.children)
             }
         }
     }
 
-    /// Returns the bounds of the element with the given id in label
-    /// coordinates.
-    pub fn absolute_bounds(&self, id: &str) -> Option<Bounds> {
-        self.walk().find(|n| n.element.id == id).map(|n| n.absolute)
+    /// Returns the position of the element in label coordinates, when the
+    /// element and all its ancestors are placed freely.
+    pub fn absolute_position(&self, id: &str) -> Option<Point> {
+        self.walk()
+            .find(|n| n.element.id() == id)
+            .and_then(|n| n.absolute)
     }
 
-    /// Returns the origin in label coordinates that bounds of the children
-    /// of `parent` are relative to: (0, 0) for the top level.
-    pub fn origin(&self, parent: Option<&str>) -> Result<(f64, f64), ModelError> {
+    /// Returns the origin in label coordinates that positions of the
+    /// children of `parent` are relative to: (0, 0) for the top level.
+    /// `None` when an auto layout places `parent` or an ancestor.
+    pub fn origin(&self, parent: Option<&str>) -> Result<Option<Point>, ModelError> {
         match parent {
-            None => Ok((0.0, 0.0)),
+            None => Ok(Some(Point::default())),
             Some(p) => self
-                .absolute_bounds(p)
-                .map(|f| (f.x, f.y))
+                .walk()
+                .find(|n| n.element.id() == p)
+                .map(|n| n.absolute)
                 .ok_or_else(|| ModelError::UnknownElement(p.to_owned())),
         }
     }
@@ -404,49 +373,53 @@ impl Template {
     /// Returns an unused id `<kind>-<n>`, one above the highest `n` in use
     /// for that kind anywhere in the tree.
     pub fn next_element_id(&self, kind: &ElementKind) -> String {
-        next_id(self.walk().map(|n| n.element.id.as_str()), kind.type_name())
+        next_id(self.walk().map(|n| n.element.id()), kind.type_name())
     }
 
-    /// Gives every element of `roots` and their descendants a new id like
+    /// Gives every node of `roots` and their descendants a new id like
     /// [`Template::next_element_id`], unique in the template and among
     /// each other, depth-first in order.
-    pub fn assign_fresh_ids(&self, roots: &mut [Element]) {
+    pub fn assign_fresh_ids<'a>(&self, roots: impl IntoIterator<Item = &'a mut Node>) {
         let mut ids = IdAllocator::new(self);
         for root in roots {
-            root.for_each_mut(&mut |e| e.id = ids.next(&e.kind));
+            root.for_each_mut(&mut |n| n.id = ids.next(&n.kind));
         }
     }
 
-    /// Returns the far edge of the rightmost top-level element in mm, 0
-    /// without elements. Children are expected inside their frames' bounds.
-    pub fn content_extent_mm(&self) -> f64 {
-        self.elements
-            .iter()
-            .map(|e| e.bounds.right())
-            .fold(0.0, f64::max)
+    /// Returns the far edge of the top-level element reaching furthest
+    /// along the feed in mm, 0 without elements. `None` when a top-level
+    /// size along the feed depends on layout (hug with natural size); the
+    /// renderer resolves those.
+    pub fn content_extent(&self) -> Option<f64> {
+        let axis = self.media.feed_axis();
+        self.top_level().iter().try_fold(0.0, |acc: f64, e| {
+            let start = e.position().map_or(0.0, |p| match axis {
+                Axis::X => p.x,
+                Axis::Y => p.y,
+            });
+            Some(acc.max(start + e.known_size(axis)?))
+        })
     }
 
-    /// Returns the total label length in mm, margins included.
-    pub fn label_length_mm(&self) -> f64 {
-        match self.length {
-            LabelLength::Fixed { mm } => mm,
-            LabelLength::Auto { min_mm } => {
-                let natural =
-                    self.margins.leading_mm + self.content_extent_mm() + self.margins.trailing_mm;
-                natural.max(min_mm)
-            }
-        }
+    /// Returns the label length for content of `extent` mm along the feed,
+    /// margins included ([`Media::length_for`]).
+    pub fn label_length_for(&self, extent: f64) -> f64 {
+        self.media.length_for(extent)
     }
 
-    /// Returns the length available to content between the margins, if the
-    /// length is fixed.
-    pub fn fixed_content_length_mm(&self) -> Option<f64> {
-        match self.length {
-            LabelLength::Fixed { mm } => {
-                Some(mm - self.margins.leading_mm - self.margins.trailing_mm)
-            }
-            LabelLength::Auto { .. } => None,
-        }
+    /// Returns the total label length along the feed in mm, margins
+    /// included; `None` for an auto length whose content extent depends on
+    /// layout.
+    pub fn label_length(&self) -> Option<f64> {
+        self.media
+            .fixed_length()
+            .or_else(|| self.content_extent().map(|e| self.label_length_for(e)))
+    }
+
+    /// Returns the length available to content along the feed when it does
+    /// not depend on the content: [`Media::canvas`] on the feed axis.
+    pub fn fixed_content_length(&self) -> Option<f64> {
+        self.media.canvas(self.media.feed_axis())
     }
 }
 
@@ -454,6 +427,8 @@ impl Template {
 mod tests {
     use super::*;
     use crate::element::FrameProps;
+    use crate::media::LabelLength;
+    use crate::placement::{FreeRule, Size};
 
     #[test]
     fn field_names() {
@@ -466,17 +441,46 @@ mod tests {
 
     #[test]
     fn ids_and_length() {
-        let mut t = Template::new("t", TapeSpec::default());
+        let mut t = Template::new("t", Media::default());
         let kind = ElementKind::Frame(FrameProps::default());
         assert_eq!(t.next_element_id(&kind), "frame-1");
-        t.elements.push(Element::new(
-            "frame-7",
-            Bounds::new(1.0, 0.0, 10.0, 5.0),
-            kind.clone(),
-        ));
+        t.elements.push(FreeChild {
+            position: Point::new(1.0, 0.0),
+            size: Size::<FreeRule>::fixed(10.0, 5.0),
+            node: Node::new("frame-7", kind.clone()),
+        });
         assert_eq!(t.next_element_id(&kind), "frame-8");
-        assert_eq!(t.label_length_mm(), 15.0);
-        t.length = LabelLength::Auto { min_mm: 30.0 };
-        assert_eq!(t.label_length_mm(), 30.0);
+        assert_eq!(t.label_length(), Some(15.0));
+        t.media.as_tape_mut().unwrap().length = LabelLength::Auto { min: 30.0 };
+        assert_eq!(t.label_length(), Some(30.0));
+        // An empty frame hugs nothing: it acts as fixed at its minimum.
+        t.elements[0].size.width = FreeRule::hug();
+        assert_eq!(t.content_extent(), Some(1.0));
+    }
+
+    #[test]
+    fn length_and_when_missing_forms() {
+        for (json, length) in [
+            ("54.0", LabelLength::Fixed(54.0)),
+            (
+                r#"{"mode":"auto","min":20.0}"#,
+                LabelLength::Auto { min: 20.0 },
+            ),
+        ] {
+            assert_eq!(serde_json::from_str::<LabelLength>(json).unwrap(), length);
+            assert_eq!(serde_json::to_string(&length).unwrap(), json);
+        }
+        let auto: LabelLength = serde_json::from_str(r#"{"mode":"auto"}"#).unwrap();
+        assert_eq!(auto, LabelLength::Auto { min: 0.0 });
+        assert!(serde_json::from_str::<LabelLength>(r#"{"mode":"fixed","mm":3}"#).is_err());
+
+        for (json, w) in [
+            (r#""empty""#, WhenMissing::Empty),
+            (r#""required""#, WhenMissing::Required),
+            (r#"{"default":"x"}"#, WhenMissing::Default("x".into())),
+        ] {
+            assert_eq!(serde_json::from_str::<WhenMissing>(json).unwrap(), w);
+            assert_eq!(serde_json::to_string(&w).unwrap(), json);
+        }
     }
 }

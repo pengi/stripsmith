@@ -21,7 +21,7 @@
 //! label on tape has the length of the preview.
 
 use stripsmith_model::{
-    DeviceProfile, DotRange, MediaKind, ProfileWarning, TapeFamily, TapeWidth, mm_to_dots,
+    DeviceProfile, DotRange, MaterialType, ProfileWarning, TapeFamily, TapeWidth, mm_to_dots,
 };
 
 use super::commands::{AdvancedMode, Compression, PageKind, VariousMode};
@@ -90,7 +90,7 @@ impl Setup<'_> {
 pub fn job_family(opts: &JobOptions) -> TapeFamily {
     opts.media
         .as_ref()
-        .map_or(TapeFamily::Tape, MediaKind::family)
+        .map_or(TapeFamily::Tape, MaterialType::family)
 }
 
 fn setup<'p>(
@@ -199,7 +199,10 @@ fn setup<'p>(
         // The PT-P900 and PT-E310BT families print high resolution on
         // laminated tape only and code it as its own media type.
         if protocol.media_type_high_res.is_some()
-            && let Some(m) = opts.media.as_ref().filter(|m| **m != MediaKind::Laminated)
+            && let Some(m) = opts
+                .media
+                .as_ref()
+                .filter(|m| **m != MaterialType::Laminated)
         {
             return Err(Error::InvalidJob(format!(
                 "Unsupported high resolution on {m} tape: laminated tape only"
@@ -702,7 +705,7 @@ mod tests {
         assert!(err(&[Label::new(&b, 300)], JobOptions::new(9.0)).contains("300 dpi"));
         let o = JobOptions {
             cut: CutMode::HalfCut,
-            media: Some(MediaKind::NonLaminated),
+            media: Some(MaterialType::NonLaminated),
             ..JobOptions::new(9.0)
         };
         assert_eq!(
@@ -729,22 +732,22 @@ mod tests {
         };
         let err = |o: JobOptions| encode_job(&p, &[l], &o).unwrap_err().to_string();
         assert_eq!(
-            err(tube(17.7, MediaKind::HeatShrink, CutMode::HalfCut)),
+            err(tube(17.7, MaterialType::HeatShrink, CutMode::HalfCut)),
             "[job error]: Cannot half cut heat-shrink tube 2:1: full cut only"
         );
         assert_eq!(
-            err(tube(17.7, MediaKind::HeatShrink, CutMode::None)),
+            err(tube(17.7, MaterialType::HeatShrink, CutMode::None)),
             "[job error]: Missing cuts on heat-shrink tube 2:1: full cut only"
         );
         assert_eq!(
             err(JobOptions {
                 high_res: true,
-                ..tube(17.7, MediaKind::HeatShrink, CutMode::FullCut)
+                ..tube(17.7, MaterialType::HeatShrink, CutMode::FullCut)
             }),
             "[job error]: Unsupported high resolution on heat-shrink tube 2:1"
         );
         assert_eq!(
-            err(tube(18.0, MediaKind::HeatShrink, CutMode::FullCut)),
+            err(tube(18.0, MaterialType::HeatShrink, CutMode::FullCut)),
             "[job error]: Unknown heat-shrink tube 2:1 width 18 mm for Brother PT-P750W"
         );
         let long = Bitmap::new(128, 3600);
@@ -752,7 +755,7 @@ mod tests {
             encode_job(
                 &p,
                 &[Label::new(&long, 180)],
-                &tube(17.7, MediaKind::HeatShrink, CutMode::FullCut)
+                &tube(17.7, MaterialType::HeatShrink, CutMode::FullCut)
             )
             .unwrap_err()
             .to_string()
@@ -763,7 +766,7 @@ mod tests {
         let job = encode_job(
             &p,
             &[l],
-            &tube(9.0, MediaKind::HeatShrink3To1, CutMode::FullCut),
+            &tube(9.0, MaterialType::HeatShrink3To1, CutMode::FullCut),
         )
         .unwrap();
         let t = texts(&job.bytes);
@@ -778,7 +781,7 @@ mod tests {
             err_on(
                 &p,
                 &edge,
-                tube(9.0, MediaKind::HeatShrink3To1, CutMode::FullCut)
+                tube(9.0, MaterialType::HeatShrink3To1, CutMode::FullCut)
             )
             .contains("outside printable pins 42-85")
         );
@@ -800,7 +803,7 @@ mod tests {
         let opts = JobOptions {
             chain: true,
             cut: CutMode::HalfCut,
-            media: Some(MediaKind::Laminated),
+            media: Some(MaterialType::Laminated),
             ..JobOptions::new(9.0)
         };
         let job = encode_job(&p, &[l, l, l], &opts).unwrap();
@@ -853,7 +856,7 @@ mod tests {
                 feed_and_cut,
                 cut,
                 high_res,
-                media: Some(MediaKind::Laminated),
+                media: Some(MaterialType::Laminated),
                 ..JobOptions::new(9.0)
             };
             let job = encode_job(&p, &vec![l; n], &opts).unwrap();
@@ -921,7 +924,7 @@ mod tests {
             chain: true,
             feed_and_cut: true,
             cut: CutMode::FullCut,
-            media: Some(MediaKind::HeatShrink),
+            media: Some(MaterialType::HeatShrink),
             ..JobOptions::new(17.7)
         };
         let job = encode_job(&p, &[l, l], &opts).unwrap();
@@ -955,7 +958,7 @@ mod tests {
             chain: true,
             cut,
             high_res,
-            media: Some(MediaKind::Laminated),
+            media: Some(MaterialType::Laminated),
             ..JobOptions::new(9.0)
         };
         assert_eq!(
@@ -1016,7 +1019,7 @@ mod tests {
         let mut b = Bitmap::new(560, 100);
         b.set(50, 250, true);
         let tube = JobOptions {
-            media: Some(MediaKind::HeatShrink),
+            media: Some(MaterialType::HeatShrink),
             ..JobOptions::new(17.7)
         };
         assert_eq!(
@@ -1043,7 +1046,9 @@ mod tests {
     #[test]
     fn tube_width_codes_from_the_rows() {
         let tube_info_on = |p: &DeviceProfile, media, width: f64| {
-            let t = p.tape_geometry(MediaKind::family(&media), width).unwrap();
+            let t = p
+                .tape_geometry(MaterialType::family(&media), width)
+                .unwrap();
             let mut b = Bitmap::new(p.head_pins as usize, 200);
             b.set(100, (t.pin_offset + 1) as usize, true);
             let o = JobOptions {
@@ -1059,27 +1064,27 @@ mod tests {
         };
         let tube_info =
             |id: &str, media, width| tube_info_on(&device_profile(id).unwrap(), media, width);
-        let t = tube_info("brother-pt-p950nw", MediaKind::HeatShrink, 8.8);
+        let t = tube_info("brother-pt-p950nw", MaterialType::HeatShrink, 8.8);
         assert!(
             t.contains("valid 86h") && t.contains("media type 11h, width 9 mm"),
             "{t}"
         );
-        let t = tube_info("brother-pt-e560bt", MediaKind::HeatShrink3To1, 5.2);
+        let t = tube_info("brother-pt-e560bt", MaterialType::HeatShrink3To1, 5.2);
         assert!(t.contains("media type 17h, width 5 mm"), "{t}");
-        let t = tube_info("brother-pt-e560bt", MediaKind::HeatShrink3To1, 11.2);
+        let t = tube_info("brother-pt-e560bt", MaterialType::HeatShrink3To1, 11.2);
         assert!(t.contains("valid 86h") && t.contains("width 11 mm"), "{t}");
-        let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink, 11.7);
+        let t = tube_info("brother-pt-p750w", MaterialType::HeatShrink, 11.7);
         assert!(t.contains("valid 86h") && t.contains("width 12 mm"), "{t}");
-        let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink, 8.8);
+        let t = tube_info("brother-pt-p750w", MaterialType::HeatShrink, 8.8);
         assert!(t.contains("valid 86h") && t.contains("width 9 mm"), "{t}");
-        let t = tube_info("brother-pt-p750w", MediaKind::HeatShrink3To1, 21.0);
+        let t = tube_info("brother-pt-p750w", MaterialType::HeatShrink3To1, 21.0);
         assert!(t.contains("valid 86h") && t.contains("width 21 mm"), "{t}");
         // Every built-in row has a code; a profile row without one sends 0.
         let mut p = pt_p750w();
         for t in &mut p.tube_widths {
             t.geometry.status_width_code = None;
         }
-        let t = tube_info_on(&p, MediaKind::HeatShrink, 8.8);
+        let t = tube_info_on(&p, MaterialType::HeatShrink, 8.8);
         assert!(t.contains("valid 82h") && t.contains("width 0 mm"), "{t}");
     }
 

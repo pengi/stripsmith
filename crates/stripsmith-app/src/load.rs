@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use stripsmith_bundle::{Bundle, load_template_json};
 
 use stripsmith_model::{
-    Color, DeviceProfile, ElementKind, LabelLength, TapeSpec, Template, device_profile, resolutions,
+    Cassette, Color, DeviceProfile, ElementKind, LabelLength, Media, TapeMedia, Template,
+    device_profile, resolutions,
 };
 use stripsmith_render::{MemoryResources, Renderer, RendererOptions};
 
@@ -96,7 +97,7 @@ pub fn template_profile(template: &Template) -> Result<DeviceProfile, String> {
         let expected: Vec<String> = resolutions().iter().map(u32::to_string).collect();
         format!(
             "Unsupported resolution {} dpi, expected {}",
-            template.dpi,
+            template.media.resolution(),
             expected.join(" or ")
         )
     })
@@ -109,17 +110,19 @@ pub fn renderer(no_system_fonts: bool) -> Renderer {
     })
 }
 
-/// Returns an empty laminated black-on-white template of `tape_width_mm` at
-/// `dpi` (see [`crate::config::default_dpi`]).
-pub fn new_template(name: impl Into<String>, tape_width_mm: f64, dpi: u32) -> Template {
-    let mut template = Template::new(
-        name,
-        TapeSpec::laminated(tape_width_mm, Color::White, Color::Black),
-    );
-    template.dpi = dpi;
-    // The model's default 4 mm length is below the device minimum.
-    template.length = LabelLength::Auto { min_mm: 20.0 };
-    template
+/// Returns an empty template on laminated black-on-white Brother tape of
+/// `size` mm at `resolution` (see [`crate::config::default_dpi`]). Fails
+/// for a size no profile of the resolution takes.
+pub fn new_template(
+    name: impl Into<String>,
+    size: f64,
+    resolution: u32,
+) -> Result<Template, AppError> {
+    let cassette = Cassette::laminated(size, Color::White, Color::Black);
+    let mut tape = TapeMedia::brother(cassette, resolution)?;
+    // An empty label at the margins alone is below the device minimum.
+    tape.length = LabelLength::Auto { min: 20.0 };
+    Ok(Template::new(name, Media::Tape(tape)))
 }
 
 /// Returns image asset paths that the template references but `assets`
@@ -128,7 +131,7 @@ pub fn new_template(name: impl Into<String>, tape_width_mm: f64, dpi: u32) -> Te
 pub fn missing_assets(template: &Template, assets: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
     let mut missing: Vec<String> = template
         .walk()
-        .filter_map(|n| match &n.element.kind {
+        .filter_map(|n| match n.element.kind() {
             ElementKind::Image(i) => Some(i.asset.as_str()),
             _ => None,
         })

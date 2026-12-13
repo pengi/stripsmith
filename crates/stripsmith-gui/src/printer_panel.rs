@@ -17,12 +17,12 @@ use stripsmith_app::{
     AppError, Config, FinishAction, PrinterStateFile, Session, TapeChecks, TapeSource,
     UnsupportedModel, describe_spec, tape_check,
 };
-use stripsmith_model::{DeviceProfile, TapeProduct, TapeSpec, Template, device_profile};
+use stripsmith_model::{Cassette, DeviceProfile, TapeProduct, Template, device_profile};
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{PrinterState, ProbeResult};
 
 use crate::printer_dialogs::{AddPrinterDialog, ConfirmTapeDialog};
-use crate::state::Editor;
+use crate::state::{Editor, template_cassette};
 use crate::status_worker::{StatusUpdate, StatusWorker};
 use crate::task::Task;
 use crate::toasts::{self, Message, Toasts};
@@ -55,7 +55,7 @@ pub enum TapeMatch {
         /// `Switch tape to TZe-231 / 12 mm laminated, black on white`.
         switch_to: String,
         /// Tape to adapt the template to.
-        loaded: TapeSpec,
+        loaded: Cassette,
     },
     /// Printing refuses before comparing (tape colours unconfirmed); the
     /// library message.
@@ -155,13 +155,16 @@ fn state_text(s: &ProbeResult) -> (String, Level) {
 /// catalogue products holding the target tape, then the enforced
 /// attributes.
 fn switch_text(t: &Template, catalogue: &[TapeProduct]) -> String {
+    let Some(tape) = template_cassette(t) else {
+        return "Switch tape".to_owned();
+    };
     let codes: Vec<&str> = catalogue
         .iter()
-        .filter(|p| p.matches(&t.tape))
+        .filter(|p| p.matches(&tape))
         .map(|p| p.code.as_str())
         .take(2)
         .collect();
-    let target = t.requirements.describe_target(&t.tape);
+    let target = t.media.enforce().describe_target(&tape);
     if codes.is_empty() {
         format!("Switch tape to {target}")
     } else {
@@ -239,7 +242,14 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
     let Some(profile) = profile else {
         return summary;
     };
-    let check = tape_check(t, &profile, probe, &report.state);
+    // Media other than Brother tape has no tape to check.
+    let check = match tape_check(t, &profile, probe, &report.state) {
+        Ok(check) => check,
+        Err(e) => {
+            summary.detail = Some(e.to_string());
+            return summary;
+        }
+    };
     summary.checks = Some(check.checks.clone());
     match check.loaded {
         Err(e) => {
@@ -258,7 +268,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
             };
             summary.tape = match loaded.source {
                 TapeSource::Assumed if known_width => {
-                    Some(format!("{} mm, colours unknown", Mm(loaded.spec.width_mm)))
+                    Some(format!("{} mm, colours unknown", Mm(loaded.spec.size)))
                 }
                 TapeSource::Assumed => None,
                 _ => Some(format!("{} ({source})", describe_spec(&loaded.spec))),
@@ -296,7 +306,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
 pub enum PanelAction {
     /// Makes the loaded tape the target tape and the selected printer's
     /// resolution the template's (one undo step).
-    AdaptTemplate(TapeSpec),
+    AdaptTemplate(Cassette),
     /// Opens the print dialog.
     OpenPrintDialog,
 }
@@ -570,7 +580,8 @@ fn pill_tape(summary: &Summary, t: &Template) -> Option<String> {
                 .first()
                 .cloned()
                 .or_else(|| summary.tape.as_ref().map(|s| short_tape(s)))
-                .unwrap_or_else(|| format!("{} mm", Mm(t.tape.width_mm))),
+                .or_else(|| template_cassette(t).map(|c| format!("{} mm", Mm(c.size))))
+                .unwrap_or_default(),
         ),
         TapeMatch::Unconfirmed(_) => Some("Tape unconfirmed".to_owned()),
         TapeMatch::Unknown => None,
@@ -727,7 +738,11 @@ fn details(
                 ui.add(egui::Label::new(loaded).wrap());
                 ui.end_row();
                 ui.label(RichText::new("Template").color(p.text_weak));
-                ui.add(egui::Label::new(describe_spec(&editor.template().tape)).wrap());
+                let target = match editor.template().media.brother_tape() {
+                    Ok(tape) => describe_spec(&tape.cassette()),
+                    Err(e) => e.to_string(),
+                };
+                ui.add(egui::Label::new(target).wrap());
                 ui.end_row();
             });
         for w in &summary.warnings {
@@ -779,11 +794,8 @@ fn details(
                 .clicked()
         {
             let width = panel.probe().and_then(|s| s.loaded_width_mm);
-            panel.confirm = Some(ConfirmTapeDialog::new(
-                name.clone(),
-                width,
-                &editor.template().tape,
-            ));
+            let target = template_cassette(editor.template()).unwrap_or_default();
+            panel.confirm = Some(ConfirmTapeDialog::new(name.clone(), width, &target));
             ui.close();
         }
         ui.add_space(4.0);
@@ -1012,9 +1024,9 @@ mod tests {
 
     #[test]
     fn evaluates_match_mismatch_and_stop() {
-        let t = stripsmith_app::new_template("t", 12.0, 180);
+        let t = stripsmith_app::new_template("t", 12.0, 180).unwrap();
         let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
-        probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::White, Color::Black));
+        probe.loaded_tape = Some(Cassette::laminated(12.0, Color::White, Color::Black));
         probe.loaded_width_mm = Some(12.0);
         let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
         assert_eq!(
@@ -1023,7 +1035,7 @@ mod tests {
         );
 
         // Another print width: red.
-        probe.loaded_tape = Some(TapeSpec::laminated(9.0, Color::Yellow, Color::Black));
+        probe.loaded_tape = Some(Cassette::laminated(9.0, Color::Yellow, Color::Black));
         probe.loaded_width_mm = Some(9.0);
         let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
         assert_eq!(s.level, Level::Error);
@@ -1038,7 +1050,7 @@ mod tests {
         );
 
         // Same width, other colour: amber.
-        probe.loaded_tape = Some(TapeSpec::laminated(12.0, Color::Yellow, Color::Black));
+        probe.loaded_tape = Some(Cassette::laminated(12.0, Color::Yellow, Color::Black));
         probe.loaded_width_mm = Some(12.0);
         let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
         assert_eq!(s.level, Level::Warn);
