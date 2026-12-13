@@ -4570,6 +4570,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stripsmith-layout"
+version = "0.1.0"
+
+[[package]]
 name = "stripsmith-mcp"
 version = "0.1.0"
 dependencies = [

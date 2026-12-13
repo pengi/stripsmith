@@ -1,0 +1,15 @@
+[package]
+name = "stripsmith-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Auto layout engine: hug, fill and fixed sizing with stacks, free frames and baseline alignment"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
