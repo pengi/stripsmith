@@ -1,4 +1,4 @@
-//! Coverage buffers, frame placement, rotation and the 1-bit conversion.
+//! Coverage buffers, bounds placement, rotation and the 1-bit conversion.
 
 use stripsmith_model::{Bitmap, Rotation, TapeWidth};
 use tiny_skia::Pixmap;
@@ -90,10 +90,10 @@ fn over(dst: u8, src: u8) -> u8 {
     (s + (d * (255 - s) + 127) / 255).min(255) as u8
 }
 
-/// Element frame snapped to whole dots on the canvas. Edges round to the
-/// nearest dot, so adjacent frames share edges without gaps or overlap.
+/// Element bounds snapped to whole dots on the canvas. Edges round to the
+/// nearest dot, so adjacent bounds share edges without gaps or overlap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DotFrame {
+pub struct DotBounds {
     pub x0: i64,
     pub y0: i64,
     pub x1: i64,
@@ -101,7 +101,7 @@ pub struct DotFrame {
     pub rotation: Rotation,
 }
 
-impl DotFrame {
+impl DotBounds {
     /// Returns the content size (width, height) before rotation: for `r90`
     /// and `r270` the content width runs along the canvas y axis.
     pub fn content_size(&self) -> (usize, usize) {
@@ -114,7 +114,7 @@ impl DotFrame {
     }
 
     /// Maps a content pixel to its canvas pixel, turning the content
-    /// clockwise by the frame rotation.
+    /// clockwise by the bounds rotation.
     pub fn to_canvas(&self, u: i64, v: i64) -> (i64, i64) {
         match self.rotation {
             Rotation::R0 => (self.x0 + u, self.y0 + v),
@@ -205,7 +205,7 @@ mod tests {
         // Content 3 wide, 2 high; the top-left pixel marks the orientation.
         let mut content = Coverage::new(3, 2);
         content.set(0, 0, 255);
-        let frame = |rotation| DotFrame {
+        let bounds = |rotation| DotBounds {
             x0: 0,
             y0: 0,
             x1: if matches!(rotation, Rotation::R90 | Rotation::R270) {
@@ -227,7 +227,7 @@ mod tests {
             (Rotation::R270, (0, 2)),
         ];
         for (rotation, (x, y)) in cases {
-            let f = frame(rotation);
+            let f = bounds(rotation);
             assert_eq!(f.content_size(), (3, 2));
             let mut canvas = Coverage::new(3, 3);
             f.composite(&content, &mut canvas);

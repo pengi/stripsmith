@@ -8,6 +8,12 @@
 //!
 //! Dots are treated as square: content renders at `dpi_y`. Profiles with
 //! `dpi_x != dpi_y` print rotated content distorted by that ratio.
+//!
+//! Before the length is computed and anything is drawn, hug, fill and auto
+//! layout resolve per data row: text with a point size and QR codes with a
+//! fixed module size are measured as they draw, and the resulting bounds
+//! replace the stored ones. [`Renderer::measure_labels`] runs the same
+//! steps without drawing.
 
 mod barcode;
 mod facts;
@@ -16,14 +22,17 @@ mod issue;
 mod picture;
 mod preview;
 pub mod raster;
+mod resolve;
 mod resources;
 mod shapes;
 mod text;
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_model::{
-    Bitmap, DeviceProfile, Element, ElementKind, FontRef, FontSize, TapeSpec, TapeWidth, Template,
-    bind,
+    Bitmap, Bounds, DeviceProfile, Element, ElementKind, FontRef, FontSize, TapeSpec, TapeWidth,
+    Template, bind, outside_printable_area,
 };
 
 pub use facts::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
@@ -34,10 +43,10 @@ pub use resources::{MemoryResources, Resources};
 pub use text::FontSample;
 
 use facts::round2;
-use raster::{Coverage, DotFrame, to_bitmap};
+use raster::{Coverage, DotBounds, to_bitmap};
 use text::{BoxPx, SizeRule, TextSpec, draw_sample, draw_text};
 
-/// Largest element content rasterised, in dots (about a 24 mm × 3 m frame).
+/// Largest element content rasterised, in dots (about 24 mm × 3 m bounds).
 const MAX_CONTENT_DOTS: usize = 64 * 1024 * 1024;
 
 /// Text overflow below this many dots is rounding noise, not an issue.
@@ -81,21 +90,54 @@ pub struct RenderedLabel {
     pub issues: Vec<RenderIssue>,
     /// Resolved sizes of text, barcode and QR elements, in z-order.
     pub facts: Vec<ElementFacts>,
-    /// Frames of all elements with a finite frame, in z-order, for
-    /// preview overlays; elements that draw nothing have one too.
-    pub frames: Vec<FrameDots>,
+    /// Resolved bounds of all elements with finite bounds, in z-order,
+    /// for preview overlays; elements that draw nothing have one too.
+    pub bounds: Vec<BoundsDots>,
 }
 
-/// Element frame in dots, unrounded: `x` in raster lines from the start of
+/// Element bounds in dots, unrounded: `x` in raster lines from the start of
 /// the label (leading margin included), `y` in pins from the top of the
 /// printable area.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FrameDots {
+pub struct BoundsDots {
     pub element_id: String,
     pub x0: f64,
     pub y0: f64,
     pub x1: f64,
     pub y1: f64,
+}
+
+/// Result of [`Renderer::measure_labels`] for one data row: the label as
+/// [`Renderer::render`] lays it out, without drawing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MeasuredLabel {
+    /// Total length, margins included; equals [`RenderedLabel::length_mm`].
+    pub length_mm: f64,
+    /// Resolved bounds of all elements, depth-first in draw order.
+    pub bounds: Vec<ElementBounds>,
+}
+
+/// Resolved bounds of an element in mm, in the coordinates of
+/// [`stripsmith_model::Node::absolute`]: `x` along the tape from the end of
+/// the leading margin, `y` across the tape from the top of the printable
+/// area.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ElementBounds {
+    pub element_id: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Bound template with resolved layout and the label geometry derived
+/// from it, shared by rendering and measuring.
+struct Prepared {
+    template: Template,
+    tape_width: TapeWidth,
+    length_mm: f64,
+    /// Layout resolution ran, so bounds differ from the stored ones.
+    laid_out: bool,
 }
 
 impl RenderedLabel {
@@ -157,18 +199,15 @@ impl Renderer {
         draw_sample(&mut self.fonts, font, text, size_px)
     }
 
-    /// Binds `data` into the template's placeholders and renders the label
-    /// for `profile`. Problems with single elements become issues; only
-    /// binding and geometry failures are errors.
-    pub fn render(
+    /// Binds `data`, resolves the layout and computes the label length.
+    fn prepare(
         &mut self,
         template: &Template,
         data: &Map<String, Value>,
         profile: &DeviceProfile,
         resources: &dyn Resources,
-    ) -> Result<RenderedLabel, RenderError> {
-        let bound = bind(template, data)?;
-        let t = &bound.template;
+    ) -> Result<Prepared, RenderError> {
+        let mut t = bind(template, data)?.template;
         // Heat-shrink tubes and flat tape of the same nominal width differ in
         // geometry (e.g. HS 3:1 9.0 mm vs TZe 9 mm), so look up by family.
         let tape_width = profile.tape_for(&t.tape).cloned().ok_or_else(|| {
@@ -177,6 +216,12 @@ impl Renderer {
                 device: profile.id.clone(),
             }
         })?;
+        self.fonts.sync(resources);
+        let laid_out = resolve::needs_layout(&t);
+        if laid_out {
+            let height_mm = profile.y_dots_to_mm(f64::from(tape_width.pin_count));
+            resolve::resolve(&mut t, profile, height_mm, &mut self.fonts);
+        }
         let length_mm = t.label_length_mm();
         if !(length_mm.is_finite() && length_mm > 0.0) {
             return Err(RenderError::InvalidLength { length_mm });
@@ -185,6 +230,63 @@ impl Renderer {
         if length_mm > max_mm {
             return Err(RenderError::LengthTooLong { length_mm, max_mm });
         }
+        Ok(Prepared {
+            template: t,
+            tape_width,
+            length_mm,
+            laid_out,
+        })
+    }
+
+    /// Binds each row of `rows` into the template and returns the label
+    /// length and resolved element bounds [`Renderer::render`] would use,
+    /// without drawing. Fails per row where `render` fails.
+    pub fn measure_labels(
+        &mut self,
+        template: &Template,
+        rows: &[Map<String, Value>],
+        profile: &DeviceProfile,
+        resources: &dyn Resources,
+    ) -> Vec<Result<MeasuredLabel, RenderError>> {
+        rows.iter()
+            .map(|row| {
+                let p = self.prepare(template, row, profile, resources)?;
+                let bounds = p
+                    .template
+                    .walk()
+                    .map(|n| ElementBounds {
+                        element_id: n.element.id.clone(),
+                        x: n.absolute.x,
+                        y: n.absolute.y,
+                        w: n.absolute.w,
+                        h: n.absolute.h,
+                    })
+                    .collect();
+                Ok(MeasuredLabel {
+                    length_mm: p.length_mm,
+                    bounds,
+                })
+            })
+            .collect()
+    }
+
+    /// Binds `data` into the template's placeholders, resolves the layout
+    /// and renders the label for `profile`. Problems with single elements
+    /// become issues; only binding and geometry failures are errors.
+    pub fn render(
+        &mut self,
+        template: &Template,
+        data: &Map<String, Value>,
+        profile: &DeviceProfile,
+        resources: &dyn Resources,
+    ) -> Result<RenderedLabel, RenderError> {
+        let Prepared {
+            template: t,
+            tape_width,
+            length_mm,
+            laid_out,
+        } = self.prepare(template, data, profile, resources)?;
+        let t = &t;
         let length_dots = (profile.x_mm_to_dots(length_mm).round() as usize).max(1);
         let mut issues = Vec::new();
         if length_mm < profile.min_length_mm {
@@ -198,21 +300,37 @@ impl Renderer {
             ));
         }
 
-        self.fonts.sync(resources);
+        if laid_out {
+            // Without layout the stored bounds are the resolved bounds, which
+            // validation checks.
+            let printable_h = profile.printable_height_for(&t.tape);
+            let content_len = t.fixed_content_length_mm();
+            for n in t.walk() {
+                if let Some(message) =
+                    outside_printable_area(&n.element.id, &n.absolute, printable_h, content_len)
+                {
+                    issues.push(RenderIssue::new(
+                        RenderIssueCode::OutsidePrintableArea,
+                        Some(&n.element.id),
+                        message,
+                    ));
+                }
+            }
+        }
+
         let mut canvas = Coverage::new(length_dots, tape_width.pin_count as usize);
         let scale = Scale {
             dots_per_mm: f64::from(profile.dpi_y) / 25.4,
             px_per_pt: f64::from(profile.dpi_y) / 72.0,
         };
         let mut facts = Vec::new();
-        let frames = t
-            .elements
-            .iter()
-            .filter_map(|e| {
-                let f = &e.frame;
+        let bounds = t
+            .walk()
+            .filter_map(|n| {
+                let f = &n.absolute;
                 let leading = t.margins.leading_mm;
-                let d = FrameDots {
-                    element_id: e.id.clone(),
+                let d = BoundsDots {
+                    element_id: n.element.id.clone(),
                     x0: profile.x_mm_to_dots(leading + f.x),
                     y0: profile.y_mm_to_dots(f.y),
                     x1: profile.x_mm_to_dots(leading + f.right()),
@@ -224,16 +342,17 @@ impl Renderer {
                     .then_some(d)
             })
             .collect();
-        // Binding keeps the element order, so the source element of each
-        // bound one sits at the same index.
-        for (element, source) in t.elements.iter().zip(&template.elements) {
+        // Binding keeps the element tree, so the walks of the bound and the
+        // source template visit the same elements in the same order.
+        for (node, source) in t.walk().zip(template.walk()) {
             let mut out = Drawn {
                 issues: &mut issues,
                 facts: &mut facts,
             };
             self.draw_element(
-                element,
-                source,
+                node.element,
+                &node.absolute,
+                source.element,
                 t.margins.leading_mm,
                 profile,
                 &scale,
@@ -257,15 +376,18 @@ impl Renderer {
             },
             issues,
             facts,
-            frames,
+            bounds,
         })
     }
 
-    /// Draws one bound element; `source` is the element before binding.
+    /// Draws one bound element at `f`, its bounds in label coordinates;
+    /// `source` is the element before binding. A frame draws only its own
+    /// stroke and fill; its children are drawn as elements of their own.
     #[allow(clippy::too_many_arguments)]
     fn draw_element(
         &mut self,
         element: &Element,
+        f: &Bounds,
         source: &Element,
         leading_mm: f64,
         profile: &DeviceProfile,
@@ -274,8 +396,14 @@ impl Renderer {
         canvas: &mut Coverage,
         out: &mut Drawn<'_>,
     ) {
+        if let ElementKind::Frame(g) = &element.kind
+            && !g.fill
+            && g.stroke_mm <= 0.0
+        {
+            // Invisible: nothing to draw, so no size limit applies either.
+            return;
+        }
         let issues = &mut *out.issues;
-        let f = &element.frame;
         let id = element.id.as_str();
         let edges = [
             profile.x_mm_to_dots(leading_mm + f.x),
@@ -284,17 +412,17 @@ impl Renderer {
             profile.y_mm_to_dots(f.bottom()),
         ];
         if !edges.iter().all(|v| v.is_finite()) {
-            // Validation reports non-finite frames.
+            // Validation reports non-finite bounds.
             return;
         }
-        let frame = DotFrame {
+        let bounds = DotBounds {
             x0: edges[0].round() as i64,
             y0: edges[1].round() as i64,
             x1: edges[2].round() as i64,
             y1: edges[3].round() as i64,
             rotation: f.rotation,
         };
-        let (cw, ch) = frame.content_size();
+        let (cw, ch) = bounds.content_size();
         if cw == 0 || ch == 0 {
             return;
         }
@@ -362,7 +490,7 @@ impl Renderer {
                         (
                             RenderIssueCode::TextOverflow,
                             format!(
-                                "Cannot fit text of `{id}` in frame at {:.1} pt: {}",
+                                "Cannot fit text of `{id}` in bounds at {:.1} pt: {}",
                                 out.size_pt,
                                 parts.join(", ")
                             ),
@@ -419,10 +547,10 @@ impl Renderer {
                     shapes::draw_cross(&mut cov);
                 }
             }
-            ElementKind::Rect(p) => shapes::draw_rect(&mut cov, p, scale.dots_per_mm),
+            ElementKind::Frame(p) => shapes::draw_rect(&mut cov, p, scale.dots_per_mm),
             ElementKind::Line(p) => shapes::draw_line(&mut cov, p, scale.dots_per_mm),
         }
-        frame.composite(&cov, canvas);
+        bounds.composite(&cov, canvas);
     }
 }
 
@@ -468,7 +596,7 @@ pub(crate) mod test_util {
 mod tests {
     use super::*;
     use stripsmith_model::{
-        BarcodeProps, Frame, ImageProps, LabelLength, Margins, RectProps, Symbology, pt_p750w,
+        BarcodeProps, Bounds, FrameProps, ImageProps, LabelLength, Margins, Symbology, pt_p750w,
     };
 
     fn renderer() -> Renderer {
@@ -483,13 +611,8 @@ mod tests {
         t
     }
 
-    fn el(id: &str, frame: Frame, kind: ElementKind) -> Element {
-        Element {
-            id: id.into(),
-            name: None,
-            frame,
-            kind,
-        }
+    fn el(id: &str, bounds: Bounds, kind: ElementKind) -> Element {
+        Element::new(id, bounds, kind)
     }
 
     #[test]
@@ -504,8 +627,8 @@ mod tests {
         assert_eq!(out.bitmap.length(), 180);
         assert_eq!(out.bitmap.width(), 128);
 
-        let rect = ElementKind::Rect(RectProps::default());
-        let mut t = template(vec![el("rect-1", Frame::new(0.0, 0.0, 21.4, 5.0), rect)]);
+        let rect = ElementKind::Frame(FrameProps::rectangle());
+        let mut t = template(vec![el("rect-1", Bounds::new(0.0, 0.0, 21.4, 5.0), rect)]);
         t.margins = Margins {
             leading_mm: 2.0,
             trailing_mm: 2.0,
@@ -513,12 +636,56 @@ mod tests {
         let out = r.render(&t, &Map::new(), &p, &res).unwrap();
         assert_eq!(out.length_mm, 25.4);
         assert_eq!(out.length_dots, 180);
-        // Rect outline starts after the 2 mm leading margin (14 dots) on the
+        // Frame outline starts after the 2 mm leading margin (14 dots) on the
         // first printable pin.
         let pin0 = p.tape_width(12.0).unwrap().pin_offset as usize;
         assert!(out.bitmap.get(14, pin0));
         assert!(!out.bitmap.get(13, pin0));
         assert!(!out.bitmap.get(14, pin0 - 1));
+    }
+
+    /// A frame draws its stroke below its children, whose bounds are
+    /// relative to the frame's origin.
+    #[test]
+    fn frames_draw_outline_and_offset_children() {
+        let p = pt_p750w();
+        let res = MemoryResources::default();
+        let mut r = renderer();
+        let child = el(
+            "rect-1",
+            Bounds::new(2.0, 2.0, 3.0, 2.0),
+            ElementKind::Frame(FrameProps {
+                fill: true,
+                ..FrameProps::default()
+            }),
+        );
+        let mut group = el(
+            "group-1",
+            Bounds::new(10.0, 1.0, 10.0, 6.0),
+            ElementKind::Frame(stripsmith_model::FrameProps {
+                stroke_mm: 0.3,
+                ..Default::default()
+            }),
+        );
+        group.children.push(child);
+        let t = template(vec![group]);
+        let out = r.render(&t, &Map::new(), &p, &res).unwrap();
+        let pin0 = p.tape_width(12.0).unwrap().pin_offset as usize;
+        // Leading margin 2 mm: the frame spans 12 to 22 mm (85 to 156
+        // dots), 1 to 7 mm across (7 to 50 dots); the child fills 14 to
+        // 17 mm (99 to 120 dots), 3 to 5 mm across (21 to 35 dots).
+        assert!(out.bitmap.get(90, pin0 + 7), "frame top edge");
+        assert!(!out.bitmap.get(90, pin0 + 14), "frame inside blank");
+        assert!(out.bitmap.get(110, pin0 + 28), "child at absolute position");
+        assert!(
+            !out.bitmap.get(35, pin0 + 28),
+            "child not at relative position"
+        );
+        let ids: Vec<&str> = out.bounds.iter().map(|f| f.element_id.as_str()).collect();
+        assert_eq!(ids, ["group-1", "rect-1"]);
+        assert!((out.bounds[1].x0 - p.x_mm_to_dots(14.0)).abs() < 1e-9);
+        assert!(out.facts.is_empty());
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
     }
 
     #[test]
@@ -548,7 +715,11 @@ mod tests {
             data: "ABC".into(),
             show_text: true,
         });
-        let t = template(vec![el("barcode-1", Frame::new(0.0, 0.0, 30.0, 9.0), kind)]);
+        let t = template(vec![el(
+            "barcode-1",
+            Bounds::new(0.0, 0.0, 30.0, 9.0),
+            kind,
+        )]);
         let out = r
             .render(
                 &t,
@@ -575,7 +746,7 @@ mod tests {
             asset: "assets/logo.png".into(),
             ..ImageProps::default()
         });
-        let t = template(vec![el("image-1", Frame::new(0.0, 0.0, 9.0, 9.0), kind)]);
+        let t = template(vec![el("image-1", Bounds::new(0.0, 0.0, 9.0, 9.0), kind)]);
         let out = r
             .render(&t, &Map::new(), &pt_p750w(), &MemoryResources::default())
             .unwrap();
@@ -594,7 +765,7 @@ mod tests {
             asset: "{{ icon }}".into(),
             ..ImageProps::default()
         });
-        let mut t = template(vec![el("icon", Frame::new(0.0, 0.0, 9.0, 9.0), kind)]);
+        let mut t = template(vec![el("icon", Bounds::new(0.0, 0.0, 9.0, 9.0), kind)]);
         let mut field = stripsmith_model::Field::new("icon");
         field.required = false;
         t.fields.push(field);
@@ -636,16 +807,16 @@ mod tests {
         let t = template(vec![
             el(
                 "fixed",
-                Frame::new(0.0, 0.0, 20.0, 8.0),
+                Bounds::new(0.0, 0.0, 20.0, 8.0),
                 text(FontSize::Points { pt: 10.0 }),
             ),
             el(
                 "fit",
-                Frame::new(0.0, 0.0, 20.0, 8.0),
+                Bounds::new(0.0, 0.0, 20.0, 8.0),
                 text(FontSize::FitFrame { max_pt: 72.0 }),
             ),
-            el("b", Frame::new(0.0, 0.0, 20.0, 8.0), ean),
-            el("q", Frame::new(0.0, 0.0, 8.0, 8.0), qr),
+            el("b", Bounds::new(0.0, 0.0, 20.0, 8.0), ean),
+            el("q", Bounds::new(0.0, 0.0, 8.0, 8.0), qr),
         ]);
         let out = r.render(&t, &Map::new(), &pt_p750w(), &res).unwrap();
         let ids: Vec<&str> = out.facts.iter().map(|f| f.element_id.as_str()).collect();
@@ -665,7 +836,7 @@ mod tests {
                 modules: 113,
                 bar_dots: 1,
                 width_mm: 15.95,
-                min_frame_mm: 15.95,
+                min_width_mm: 15.95,
             })
         );
         let warning = out
@@ -676,7 +847,7 @@ mod tests {
         assert_eq!(warning.code, RenderIssueCode::BarcodeLowResolution);
         assert_eq!(
             warning.to_string(),
-            "[render warning]: EAN-13 `b` has 1-dot bars: enlarge frame to 31.9 mm for 2-dot bars"
+            "[render warning]: EAN-13 `b` has 1-dot bars: enlarge bounds to 31.9 mm for 2-dot bars"
         );
         let FactsKind::Qr(q) = &out.facts[3].kind else {
             panic!("expected qr facts")
@@ -701,7 +872,11 @@ mod tests {
             show_text: false,
         });
         // 67 modules + 14 quiet = 81; 40 mm = 283.46 → 283 dots → module 3.
-        let t = template(vec![el("barcode-1", Frame::new(0.0, 0.0, 40.0, 9.0), kind)]);
+        let t = template(vec![el(
+            "barcode-1",
+            Bounds::new(0.0, 0.0, 40.0, 9.0),
+            kind,
+        )]);
         let out = r
             .render(&t, &Map::new(), &pt_p750w(), &MemoryResources::default())
             .unwrap();

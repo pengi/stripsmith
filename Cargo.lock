@@ -4621,6 +4621,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "stripsmith-layout",
  "stripsmith-model",
  "thiserror 2.0.21",
  "tiny-skia",

@@ -12,6 +12,22 @@ pub enum ModelError {
     DuplicateElement(String),
     #[error("[model error]: Invalid element id, expected non-empty string")]
     EmptyElementId,
+    #[error("[model error]: Expected frame, got `{0}`")]
+    NotAFrame(String),
+    #[error("[model error]: Invalid children of `{0}`, expected frame")]
+    ChildrenOutsideFrame(String),
+    #[error("[model error]: Cannot change kind of frame `{0}` with children: ungroup first")]
+    FrameHasChildren(String),
+    #[error("[model error]: Invalid rotation of frame `{0}`, expected r0")]
+    FrameRotation(String),
+    #[error("[model error]: Missing element ids, expected at least one")]
+    EmptySelection,
+    #[error("[model error]: Expected sibling elements for group")]
+    ExpectedSiblings,
+    #[error("[model error]: Cannot move `{id}` into itself or descendant `{parent}`")]
+    ParentCycle { id: String, parent: String },
+    #[error("[model error]: Cannot infer layout of `{a}` and `{b}`: overlapping in one row")]
+    LayoutOverlap { a: String, b: String },
     #[error("[model error]: Unknown field `{0}`")]
     UnknownField(String),
     #[error("[model error]: Duplicate field `{0}`")]

@@ -6,11 +6,16 @@
 //! overlays), [`interact`] (pointer and keyboard on the canvas),
 //! [`issues`] (issue list, inline issues, canvas tooltip),
 //! [`tools`] (element creation), [`snap`] (snapping), [`actions`] (edit
-//! actions), [`clipboard`] (copy and paste), [`live`] (live re-render),
-//! [`mapping`] (mm ↔ screen), [`inspector`] and [`properties`] (property
+//! actions), [`auto_layout`] (auto layout action and preview),
+//! [`clipboard`] (copy and paste), [`live`] (live re-render),
+//! [`field_drag`] (field headers dragged onto the label), [`mapping`]
+//! (mm ↔ screen), [`resolved`] (layout of the shown data row),
+//! [`layout_overlay`] (padding, gap and hug overlays), [`inspector`],
+//! [`properties`] and [`layout_form`] (property, sizing and auto layout
 //! forms), [`fonts`] (font selector), [`products`] (tape product picker),
 //! [`from_printer`] ("Tape from printer" button),
 //! [`fields`] (fields editor), [`data_panel`] (data rows, batch preview),
+//! [`outline`] (element tree, rename, drag and drop),
 //! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences),
 //! [`ui_font`] (UI font preparation), [`printer_panel`] (printer
 //! selection, status pill, session), [`printer_dialogs`] (add printer,
@@ -21,9 +26,11 @@
 
 pub mod actions;
 pub mod app;
+pub mod auto_layout;
 pub mod canvas;
 pub mod clipboard;
 pub mod data_panel;
+pub mod field_drag;
 pub mod fields;
 pub mod files;
 pub mod fonts;
@@ -31,15 +38,19 @@ pub mod from_printer;
 pub mod inspector;
 pub mod interact;
 pub mod issues;
+pub mod layout_form;
+pub mod layout_overlay;
 pub mod live;
 pub mod mapping;
 pub mod mcp_host;
+pub mod outline;
 pub mod prefs;
 pub mod print_dialog;
 pub mod printer_dialogs;
 pub mod printer_panel;
 pub mod products;
 pub mod properties;
+pub mod resolved;
 pub mod settings;
 pub mod snap;
 pub mod state;

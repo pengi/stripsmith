@@ -7,7 +7,7 @@
 //! document; the id [`EDITOR_ALIAS`] names it in every operation.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -19,8 +19,8 @@ use stripsmith_model::{
     Command, DeviceProfile, Document, ElementKind, FontRef, TapeSpec, Template, validate,
 };
 use stripsmith_render::{
-    ElementFacts, FontFamilyInfo, FontSample, MemoryResources, PreviewOptions, RenderedLabel,
-    Renderer, RendererOptions, Resources, encode_png,
+    ElementFacts, FontFamilyInfo, FontSample, MeasuredLabel, MemoryResources, PreviewOptions,
+    RenderedLabel, Renderer, RendererOptions, Resources, encode_png,
 };
 
 use crate::check::{ValidateOutcome, check_template_rows};
@@ -158,7 +158,7 @@ pub struct ApplyOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct LayoutFacts {
     /// Height of the printable area across the tape, in mm: the pins at
-    /// `dpi`, rounded down to 0.01 mm, so a frame ending here is inside.
+    /// `dpi`, rounded down to 0.01 mm, so bounds ending here lie inside.
     pub printable_height_mm: f64,
     /// Printhead pins across the printable height.
     pub printable_dots: u32,
@@ -173,7 +173,8 @@ pub struct LayoutFacts {
 /// Result of [`Workspace::apply`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApplyOutcome {
-    /// Ids of elements that did not exist before, in z-order.
+    /// Ids of elements that did not exist before, in draw order; of a new
+    /// subtree only its root.
     pub new_element_ids: Vec<String>,
     /// Model validation and missing assets after the change; rendering is
     /// left to [`Workspace::validate`] and previews.
@@ -363,7 +364,7 @@ fn preview_outcome(
         scale: request.scale,
         show_printable_area: request.overlays,
         show_margins: request.overlays,
-        show_frames: request.overlays,
+        show_bounds: request.overlays,
     });
     Ok(PreviewOutcome {
         png: encode_png(&image)?,
@@ -668,12 +669,11 @@ impl Workspace {
         {
             return Err(AppError::Conflict { expected, actual });
         }
-        let before: Vec<String> = doc
+        let before: BTreeSet<String> = doc
             .document
             .template
-            .elements
-            .iter()
-            .map(|e| e.id.clone())
+            .walk()
+            .map(|n| n.element.id.clone())
             .collect();
         let cmd = match commands.len() {
             0 => None,
@@ -684,11 +684,14 @@ impl Workspace {
             doc.document.execute_labelled(cmd, options.label)?;
         }
         let template = &doc.document.template;
+        // Roots of new subtrees only: a duplicated frame reports its copy,
+        // not each copied child.
         let new_element_ids = template
-            .elements
-            .iter()
-            .filter(|e| !before.contains(&e.id))
-            .map(|e| e.id.clone())
+            .walk()
+            .filter(|n| {
+                !before.contains(&n.element.id) && n.parent.is_none_or(|p| before.contains(p))
+            })
+            .map(|n| n.element.id.clone())
             .collect();
         Ok(ApplyOutcome {
             new_element_ids,
@@ -774,8 +777,8 @@ impl Workspace {
     pub fn embed_fonts(&mut self, id: &DocId) -> Result<EmbedOutcome> {
         let idx = self.index(id)?;
         let mut refs: Vec<FontRef> = Vec::new();
-        for e in &self.docs[idx].1.document.template.elements {
-            if let ElementKind::Text(t) = &e.kind
+        for n in self.docs[idx].1.document.template.walk() {
+            if let ElementKind::Text(t) = &n.element.kind
                 && !refs.contains(&t.font)
             {
                 refs.push(t.font.clone());
@@ -916,6 +919,32 @@ impl Workspace {
             .iter()
             .map(|(_, row)| self.render_at(idx, row))
             .collect()
+    }
+
+    /// Returns the label length and resolved element bounds of each row
+    /// (no rows: one row of field defaults) as [`Workspace::render_labels`]
+    /// would render them, without drawing. A row that cannot render fails
+    /// alone. See [`Renderer::measure_labels`] for the bounds coordinates.
+    pub fn measure_labels(
+        &mut self,
+        id: &DocId,
+        rows: &[Row],
+    ) -> Result<Vec<Result<MeasuredLabel>>> {
+        let idx = self.index(id)?;
+        let doc = &self.docs[idx].1;
+        let template = &doc.document.template;
+        let profile = profile_of(template)?;
+        let resources = Layered {
+            doc: &doc.resources,
+            extra: &self.extra_fonts,
+        };
+        let rows: Vec<Row> = numbered(rows).into_iter().map(|(_, r)| r).collect();
+        Ok(self
+            .renderer
+            .measure_labels(template, &rows, &profile, &resources)
+            .into_iter()
+            .map(|m| m.map_err(AppError::from))
+            .collect())
     }
 
     /// Checks the document as the CLI's `validate` does: model validation

@@ -54,13 +54,13 @@ fn minimal_element_json_uses_defaults() {
     let cmd: Command = serde_json::from_value(json!({
         "op": "add_element",
         "kind": {"type": "text", "content": "Hi"},
-        "frame": {"x": 0, "y": 0, "w": 10, "h": 5}
+        "bounds": {"x": 0, "y": 0, "w": 10, "h": 5}
     }))
     .unwrap();
     let mut t = sample();
     cmd.apply(&mut t).unwrap();
     let e = t.element("text-2").unwrap();
-    assert_eq!(e.frame.rotation, Rotation::R0);
+    assert_eq!(e.bounds.rotation, Rotation::R0);
     let ElementKind::Text(text) = &e.kind else {
         panic!("expected text")
     };
@@ -75,10 +75,11 @@ fn all_commands() -> Vec<Command> {
     vec![
         Command::AddElement {
             kind: ElementKind::Line(LineProps::default()),
-            frame: Frame::new(1.0, 2.0, 10.0, 0.5),
+            bounds: Bounds::new(1.0, 2.0, 10.0, 0.5),
             name: Some("Rule".into()),
             id: None,
             index: Some(1),
+            parent: None,
         },
         Command::RemoveElement { id: "qr-1".into() },
         Command::DuplicateElement {
@@ -87,11 +88,11 @@ fn all_commands() -> Vec<Command> {
             dx_mm: 3.0,
             dy_mm: 0.0,
         },
-        Command::SetFrame {
-            id: "rect-1".into(),
-            frame: Frame {
+        Command::SetBounds {
+            id: "qr-1".into(),
+            bounds: Bounds {
                 rotation: Rotation::R90,
-                ..Frame::new(0.5, 0.5, 9.0, 9.0)
+                ..Bounds::new(0.5, 0.5, 9.0, 9.0)
             },
         },
         Command::MoveElement {
@@ -113,9 +114,9 @@ fn all_commands() -> Vec<Command> {
         },
         Command::ReplaceElementKind {
             id: "rect-1".into(),
-            kind: ElementKind::Rect(RectProps {
+            kind: ElementKind::Frame(FrameProps {
                 fill: true,
-                ..RectProps::default()
+                ..FrameProps::default()
             }),
         },
         Command::RenameElement {
@@ -232,10 +233,11 @@ fn failing_command_leaves_template_unchanged() {
         Command::RemoveElement { id: "nope".into() },
         Command::AddElement {
             kind: ElementKind::Qr(QrProps::default()),
-            frame: Frame::new(0.0, 0.0, 1.0, 1.0),
+            bounds: Bounds::new(0.0, 0.0, 1.0, 1.0),
             name: None,
             id: Some("text-1".into()),
             index: None,
+            parent: None,
         },
         Command::ReorderElement {
             id: "text-1".into(),
@@ -306,20 +308,21 @@ fn undo_redo_sequence() {
     })
     .unwrap();
     doc.execute(Command::AddElement {
-        kind: ElementKind::Rect(RectProps::default()),
-        frame: Frame::new(0.0, 0.0, 2.0, 2.0),
+        kind: ElementKind::Frame(FrameProps::default()),
+        bounds: Bounds::new(0.0, 0.0, 2.0, 2.0),
         name: None,
         id: None,
         index: None,
+        parent: None,
     })
     .unwrap();
     let two = to_json(&doc.template);
     assert!(doc.is_dirty());
     assert_eq!(doc.revision(), 2);
-    assert!(doc.template.element("rect-2").is_some());
+    assert!(doc.template.element("frame-1").is_some());
 
     assert!(doc.undo().unwrap());
-    assert!(doc.template.element("rect-2").is_none());
+    assert!(doc.template.element("frame-1").is_none());
     assert!(doc.undo().unwrap());
     assert_eq!(to_json(&doc.template), original);
     assert!(!doc.is_dirty());
@@ -329,7 +332,7 @@ fn undo_redo_sequence() {
     assert!(doc.redo().unwrap());
     assert!(!doc.redo().unwrap());
     assert_eq!(to_json(&doc.template), two);
-    assert_eq!(doc.template.element("rect-2").unwrap().id, "rect-2");
+    assert_eq!(doc.template.element("frame-1").unwrap().id, "frame-1");
     assert_eq!(doc.revision(), 6);
 
     doc.mark_saved();
@@ -431,9 +434,9 @@ fn validation_checks() {
 
     // Outside printable area and invalid sizes.
     let mut t = sample();
-    t.elements[1].frame.y = 5.0; // qr bottom 13 mm > 9.88 mm
-    t.elements[2].frame.w = 0.0;
-    t.elements[0].frame.w = 60.0; // past fixed content length of 50 mm
+    t.elements[1].bounds.y = 5.0; // qr bottom 13 mm > 9.88 mm
+    t.elements[2].bounds.w = 0.0;
+    t.elements[0].bounds.w = 60.0; // past fixed content length of 50 mm
     let issues = validate(&t, &p, None);
     let outside: Vec<_> = issues
         .iter()
@@ -537,7 +540,7 @@ fn validation_checks() {
     let mut t = sample();
     t.elements[1].id = "rect-1".into();
     t.fields.push(t.fields[0].clone());
-    if let ElementKind::Rect(r) = &mut t.elements[0].kind {
+    if let ElementKind::Frame(r) = &mut t.elements[0].kind {
         r.stroke_mm = -1.0;
     }
     t.length = LabelLength::Fixed { mm: 2000.0 };
@@ -571,15 +574,15 @@ fn convert_12_to_24_mm() {
     assert_eq!(converted.tape, tape);
     assert_eq!(converted.margins, t.margins);
 
-    let qr = converted.element("qr-1").unwrap().frame;
+    let qr = converted.element("qr-1").unwrap().bounds;
     assert!((qr.x - 0.5 * s).abs() < 1e-9);
     assert!((qr.h - 9.0 * s).abs() < 1e-9);
     let ElementKind::Text(text) = &converted.element("text-1").unwrap().kind else {
         panic!("expected text")
     };
     assert_eq!(text.size, FontSize::FitFrame { max_pt: 24.0 * s });
-    let ElementKind::Rect(rect) = &converted.element("rect-1").unwrap().kind else {
-        panic!("expected rect")
+    let ElementKind::Frame(rect) = &converted.element("rect-1").unwrap().kind else {
+        panic!("expected frame")
     };
     assert!((rect.stroke_mm - 0.3 * s).abs() < 1e-12);
     let LabelLength::Fixed { mm } = converted.length else {
@@ -655,8 +658,8 @@ fn printing_at_other_resolution_warns() {
     assert!(!has_errors(&issues));
     // 10.58 mm printable at 360 dpi, 9.87 mm at 180 dpi.
     let qr = t.elements.iter().position(|e| e.id == "qr-1").unwrap();
-    t.elements[qr].frame.y = 0.0;
-    t.elements[qr].frame.h = 10.5;
+    t.elements[qr].bounds.y = 0.0;
+    t.elements[qr].bounds.h = 10.5;
     let p900 = t.reference_profile().unwrap();
     assert!(!has_errors(&validate(&t, &p900, None)));
     assert!(codes(&validate(&t, &p750w, None)).contains(&IssueCode::OutsidePrintableArea));
@@ -669,7 +672,7 @@ fn convert_uses_template_resolution() {
     let tape = TapeSpec::laminated(24.0, Color::White, Color::Black);
     let converted = convert_to_tape(&t, &tape).unwrap();
     let s = 320.0 / 150.0;
-    let qr = converted.element("qr-1").unwrap().frame;
+    let qr = converted.element("qr-1").unwrap().bounds;
     assert!((qr.h - 9.0 * s).abs() < 1e-9);
     // 36 mm has no pin table at 180 dpi.
     t.dpi = 180;
@@ -702,8 +705,8 @@ fn adapt_to_printer_sets_dpi_then_converts() {
     let inverse = cmd.apply(&mut adapted).unwrap();
     assert_eq!((adapted.dpi, &adapted.tape), (360, &tape));
     // 12 mm is 150 pins and 24 mm 320 pins at 360 dpi.
-    let qr = adapted.element("qr-1").unwrap().frame;
-    let before = t.element("qr-1").unwrap().frame;
+    let qr = adapted.element("qr-1").unwrap().bounds;
+    let before = t.element("qr-1").unwrap().bounds;
     assert!((qr.h - before.h * 320.0 / 150.0).abs() < 1e-9);
     inverse.apply(&mut adapted).unwrap();
     assert_eq!(adapted, t);
@@ -921,20 +924,20 @@ fn printable_height_messages_match_reported_height() {
     let reported = p.reported_height_for(&t.tape).unwrap();
     assert_eq!(reported, 7.05);
 
-    // A frame ending exactly at the reported height passes.
-    t.elements[0].frame.h = reported;
+    // A bounds ending exactly at the reported height passes.
+    t.elements[0].bounds.h = reported;
     assert!(validate(&t, &p, None).is_empty());
 
     // The nominal 7.1 mm lies past the pins; the message rounds the edge
     // up and the limit down.
-    t.elements[0].frame.h = 7.1;
+    t.elements[0].bounds.h = 7.1;
     let issues = validate(&t, &p, None);
     assert_eq!(codes(&issues), [IssueCode::OutsidePrintableArea]);
     assert_eq!(
         issues[0].message,
         "Outside printable area: `rect-1` bottom edge at 7.10 mm, printable height 7.05 mm"
     );
-    t.elements[0].frame.h = 7.0556;
+    t.elements[0].bounds.h = 7.0556;
     let issues = validate(&t, &p, None);
     assert!(
         issues[0]
@@ -945,8 +948,8 @@ fn printable_height_messages_match_reported_height() {
     );
 
     // Past a lower limit the value rounds down.
-    t.elements[0].frame.h = 5.0;
-    t.elements[0].frame.y = -0.001;
+    t.elements[0].bounds.h = 5.0;
+    t.elements[0].bounds.y = -0.001;
     let issues = validate(&t, &p, None);
     assert!(issues[0].message.ends_with("top edge at -0.01 mm"));
 }

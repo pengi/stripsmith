@@ -1,27 +1,38 @@
 //! Pointer and keyboard interaction of the canvas: click selection, rubber
 //! band, move and resize with snapping, element creation by palette tools,
 //! the context menu and the edit shortcuts.
+//!
+//! Click selection goes down the element tree one level per click
+//! ([`click_target`]): the first click on nested content selects the
+//! top-level frame, the next the frame's child under the pointer, and
+//! clicks on the content of a selected element's siblings select those
+//! siblings. A double-click goes one level down ([`double_click_target`]).
+//! Shift adds to or removes from the selection by the same rule; Ctrl (Cmd
+//! on macOS) selects the deepest element under the pointer. Alt keeps its
+//! meaning in drags (no snapping, creation from the centre).
 
 use eframe::egui::{self, CursorIcon, Event, Key, PointerButton, Pos2, Rect, Ui, pos2};
-use stripsmith_model::{Command, Frame, LineDirection, floor_mm};
+use stripsmith_model::{Bounds, Command, LabelLength, LineDirection, SizeMode, Sizing, floor_mm};
 
 use crate::actions::{self, EditAction};
 use crate::clipboard;
+use crate::field_drag;
 use crate::live;
 use crate::mapping::Mapping;
+use crate::resolved::is_placed_by_layout;
 use crate::snap::{self, Guides, Targets};
-use crate::state::{Editor, round_mm};
+use crate::state::{Editor, click_target, double_click_target, outermost, path_to, round_mm};
 use crate::tools::{self, Tool};
 
-/// Smallest frame edge a resize drag produces, mm.
-pub const MIN_FRAME_MM: f64 = 0.5;
+/// Smallest bounds edge a resize drag produces, mm.
+pub const MIN_BOUNDS_MM: f64 = 0.5;
 /// Pointer distance at which a handle reacts, points.
 const HANDLE_HIT: f32 = 7.0;
-/// Pointer distance outside a frame that still hits it, points; thin
+/// Pointer distance outside the bounds that still hits it, points; thin
 /// lines would otherwise be hard to pick.
-const FRAME_HIT: f32 = 3.0;
+const BOUNDS_HIT: f32 = 3.0;
 
-/// Which frame edges a resize handle moves: -1 the left/top edge, 1 the
+/// Which bounds edges a resize handle moves: -1 the left/top edge, 1 the
 /// right/bottom edge, 0 neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Handle {
@@ -58,17 +69,17 @@ impl Handle {
         }
     }
 
-    /// Returns `frame` with the handle's edges moved by a delta in mm.
-    pub fn resize(self, frame: &Frame, dx: f64, dy: f64) -> Frame {
-        let mut f = *frame;
+    /// Returns `bounds` with the handle's edges moved by a delta in mm.
+    pub fn resize(self, bounds: &Bounds, dx: f64, dy: f64) -> Bounds {
+        let mut f = *bounds;
         match self.hx {
-            -1 => f = set_left(&f, frame.x + dx),
-            1 => f.w = round_mm((frame.w + dx).max(MIN_FRAME_MM)),
+            -1 => f = set_left(&f, bounds.x + dx),
+            1 => f.w = round_mm((bounds.w + dx).max(MIN_BOUNDS_MM)),
             _ => {}
         }
         match self.hy {
-            -1 => f = set_top(&f, frame.y + dy),
-            1 => f.h = round_mm((frame.h + dy).max(MIN_FRAME_MM)),
+            -1 => f = set_top(&f, bounds.y + dy),
+            1 => f.h = round_mm((bounds.h + dy).max(MIN_BOUNDS_MM)),
             _ => {}
         }
         f
@@ -76,9 +87,9 @@ impl Handle {
 }
 
 /// Moves the left edge to `x`, keeping the right edge.
-fn set_left(f: &Frame, x: f64) -> Frame {
-    let x = round_mm(x.min(f.right() - MIN_FRAME_MM));
-    Frame {
+fn set_left(f: &Bounds, x: f64) -> Bounds {
+    let x = round_mm(x.min(f.right() - MIN_BOUNDS_MM));
+    Bounds {
         w: round_mm(f.right() - x),
         x,
         ..*f
@@ -86,9 +97,9 @@ fn set_left(f: &Frame, x: f64) -> Frame {
 }
 
 /// Moves the top edge to `y`, keeping the bottom edge.
-fn set_top(f: &Frame, y: f64) -> Frame {
-    let y = round_mm(y.min(f.bottom() - MIN_FRAME_MM));
-    Frame {
+fn set_top(f: &Bounds, y: f64) -> Bounds {
+    let y = round_mm(y.min(f.bottom() - MIN_BOUNDS_MM));
+    Bounds {
         h: round_mm(f.bottom() - y),
         y,
         ..*f
@@ -100,13 +111,16 @@ pub enum DragKind {
     Move,
     Resize(Handle),
     Pan,
-    /// Draws the frame of a new element.
+    /// Draws the bounds of a new element.
     Create(Tool),
     /// Rubber-band selection.
     Marquee,
+    /// Press on an element an auto-layout parent places; it does not
+    /// move. `Drag::original` holds the element.
+    Blocked,
 }
 
-/// Pointer drag in progress. Frames change in the model only on release,
+/// Pointer drag in progress. Bounds change in the model only on release,
 /// as one undo step.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Drag {
@@ -115,16 +129,19 @@ pub struct Drag {
     pub pointer: Pos2,
     /// Start point in mm, snapped (creation drags).
     pub start_mm: (f64, f64),
-    /// Frames at drag start.
-    pub original: Vec<(String, Frame)>,
-    /// Frames the drag would produce now.
-    pub current: Vec<(String, Frame)>,
-    /// Frame and line direction a creation drag would produce now.
-    pub create: Option<(Frame, LineDirection)>,
+    /// Bounds at drag start.
+    pub original: Vec<(String, Bounds)>,
+    /// Bounds the drag would produce now.
+    pub current: Vec<(String, Bounds)>,
+    /// Bounds and line direction a creation drag would produce now.
+    pub create: Option<(Bounds, LineDirection)>,
     /// Snap guides of the current pointer position, mm.
     pub guides: Guides,
     /// Selection before a rubber-band drag; Shift adds to it.
     pub base_selection: Vec<String>,
+    /// Size rules a resize sets: an axis the handle resizes becomes
+    /// fixed at the new size.
+    pub fix: Vec<(String, Sizing)>,
 }
 
 impl Drag {
@@ -139,6 +156,7 @@ impl Drag {
             create: None,
             guides: Guides::default(),
             base_selection: Vec::new(),
+            fix: Vec::new(),
         }
     }
 
@@ -148,15 +166,45 @@ impl Drag {
     }
 }
 
-/// Returns the topmost element under `pos`.
+/// Returns the topmost element under `pos`, nested elements included, at
+/// the bounds the preview shows.
 pub fn element_at(mapping: &Mapping, editor: &Editor, pos: Pos2) -> Option<String> {
-    editor
-        .template()
-        .elements
-        .iter()
+    let nodes: Vec<_> = editor.template().walk().collect();
+    nodes
+        .into_iter()
         .rev()
-        .find(|e| mapping.frame_rect(&e.frame).expand(FRAME_HIT).contains(pos))
-        .map(|e| e.id.clone())
+        .find(|n| {
+            mapping
+                .bounds_rect(&editor.node_bounds(n))
+                .expand(BOUNDS_HIT)
+                .contains(pos)
+        })
+        .map(|n| n.element.id.clone())
+}
+
+/// Returns the element a press on `id` drags: `id` when selected, else
+/// the nearest selected frame around it, else `id`. Dragging inside a
+/// selected frame moves the frame.
+fn drag_target(editor: &Editor, id: &str) -> String {
+    if editor.is_selected(id) {
+        return id.to_owned();
+    }
+    let t = editor.template();
+    let mut current = id.to_owned();
+    while let Some(parent) = t.location(&current).ok().and_then(|l| l.parent) {
+        if editor.is_selected(&parent) {
+            return parent;
+        }
+        current = parent;
+    }
+    id.to_owned()
+}
+
+/// Returns the selected element under `pos` that a drag would not move
+/// because an auto-layout parent places it.
+pub fn blocked_at(mapping: &Mapping, editor: &Editor, pos: Pos2) -> Option<String> {
+    let id = drag_target(editor, &element_at(mapping, editor, pos)?);
+    (editor.is_selected(&id) && is_placed_by_layout(editor.template(), &id)).then_some(id)
 }
 
 /// Returns the resize handle under `pos`; handles exist with exactly one
@@ -165,8 +213,8 @@ fn handle_at(mapping: &Mapping, editor: &Editor, pos: Pos2) -> Option<(String, H
     let [id] = editor.selection.as_slice() else {
         return None;
     };
-    let e = editor.template().element(id)?;
-    let r = mapping.frame_rect(&e.frame);
+    let bounds = editor.bounds(id)?;
+    let r = mapping.bounds_rect(&bounds);
     Handle::ALL
         .into_iter()
         .find(|h| h.pos(r).distance(pos) <= HANDLE_HIT)
@@ -179,25 +227,29 @@ fn tenth(v: f64) -> f64 {
 }
 
 /// Returns the printable height as reported to the user, rounded down to
-/// 0.01 mm: frames snapped to it and rounded to 0.01 mm stay inside the
+/// 0.01 mm: bounds snapped to it and rounded to 0.01 mm stay inside the
 /// pins.
 fn printable_height(mapping: &Mapping) -> f64 {
     floor_mm(f64::from(mapping.layout.pins) / mapping.layout.px_per_mm)
 }
 
 fn snap_targets(mapping: &Mapping, editor: &Editor, exclude: &[String]) -> Targets {
-    snap::targets(editor.template(), printable_height(mapping), exclude)
+    snap::targets(editor.template(), printable_height(mapping), exclude, |n| {
+        editor.node_bounds(n)
+    })
 }
 
 /// Handles pointer input on the canvas response.
 pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &mut Editor) {
-    let (shift, alt, space, escape, press_origin) = ui.input(|i| {
+    let (shift, alt, deep, space, escape, press_origin, any_down) = ui.input(|i| {
         (
             i.modifiers.shift,
             i.modifiers.alt,
+            i.modifiers.command,
             i.key_down(Key::Space),
             i.key_pressed(Key::Escape),
             i.pointer.press_origin(),
+            i.pointer.any_down(),
         )
     });
     let space = space && !ui.ctx().egui_wants_keyboard_input();
@@ -210,7 +262,7 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
         let origin = press_origin
             .or_else(|| response.interact_pointer_pos())
             .unwrap_or_default();
-        editor.canvas.drag = Some(start_drag(mapping, editor, origin, shift, alt));
+        editor.canvas.drag = Some(start_drag(mapping, editor, origin, shift, alt, deep));
     }
 
     if let Some(mut drag) = editor.canvas.drag.take() {
@@ -240,8 +292,23 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
         && let Some(pos) = response.interact_pointer_pos()
     {
         if editor.tool == Tool::Select {
+            let pass = ui.ctx().cumulative_pass_nr();
+            let base = editor.canvas.click_base.take();
             match element_at(mapping, editor, pos) {
-                Some(id) => editor.select(&id, shift),
+                Some(hit) if response.double_clicked() && !shift && !deep => {
+                    // The double-click's first click changed the selection
+                    // in an earlier pass; its base is the selection before.
+                    let base = match base {
+                        Some((p, b)) if p < pass => b,
+                        _ => editor.selection.clone(),
+                    };
+                    let target = double_click_target(editor.template(), &base, &hit);
+                    editor.select(&target, false);
+                }
+                Some(hit) => {
+                    editor.canvas.click_base = Some((pass, editor.selection.clone()));
+                    editor.click_select(&hit, shift, deep);
+                }
                 None if !shift => editor.selection.clear(),
                 None => {}
             }
@@ -255,8 +322,9 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
     {
         editor.tool = Tool::Select;
         match element_at(mapping, editor, pos) {
-            Some(id) if !editor.is_selected(&id) => editor.select(&id, false),
-            Some(_) => {}
+            // The menu acts on the selection when the pointer is on it.
+            Some(hit) if on_selection(editor, &hit) => {}
+            Some(hit) => editor.click_select(&hit, false, deep),
             None => editor.selection.clear(),
         }
     }
@@ -266,7 +334,29 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
         actions::perform(ui.ctx(), editor, action);
     }
 
+    editor.canvas.hover_target = response
+        .hover_pos()
+        .filter(|_| {
+            editor.tool == Tool::Select && editor.canvas.drag.is_none() && !any_down && !space
+        })
+        .and_then(|pos| element_at(mapping, editor, pos))
+        .map(|hit| {
+            if deep {
+                hit
+            } else {
+                click_target(editor.template(), &editor.selection, &hit)
+            }
+        })
+        .filter(|id| !editor.is_selected(id));
+
     cursor_feedback(ui, response, mapping, editor, space);
+}
+
+/// Returns whether `hit` or one of its frames is selected.
+fn on_selection(editor: &Editor, hit: &str) -> bool {
+    path_to(editor.template(), hit)
+        .iter()
+        .any(|id| editor.is_selected(id))
 }
 
 fn cursor_feedback(
@@ -284,14 +374,20 @@ fn cursor_feedback(
         Some(DragKind::Resize(h)) => Some(h.cursor()),
         Some(DragKind::Move) => Some(CursorIcon::Move),
         Some(DragKind::Create(_) | DragKind::Marquee) => Some(CursorIcon::Crosshair),
+        Some(DragKind::Blocked) => Some(CursorIcon::NotAllowed),
         None if space => Some(CursorIcon::Grab),
         None if editor.tool != Tool::Select => Some(CursorIcon::Crosshair),
         None => handle_at(mapping, editor, pos)
             .map(|(_, h)| h.cursor())
             .or_else(|| {
-                element_at(mapping, editor, pos)
-                    .filter(|id| editor.is_selected(id))
-                    .map(|_| CursorIcon::Move)
+                let id = drag_target(editor, &element_at(mapping, editor, pos)?);
+                editor.is_selected(&id).then(|| {
+                    if is_placed_by_layout(editor.template(), &id) {
+                        CursorIcon::NotAllowed
+                    } else {
+                        CursorIcon::Move
+                    }
+                })
             }),
     };
     if let Some(icon) = icon {
@@ -299,11 +395,79 @@ fn cursor_feedback(
     }
 }
 
-fn frames_of(editor: &Editor, ids: &[String]) -> Vec<(String, Frame)> {
+/// Returns the bounds in label coordinates of the elements of `ids` a move
+/// drags: not those whose frame is among them, since they move with it,
+/// nor those an auto-layout parent places.
+fn bounds_of(editor: &Editor, ids: &[String]) -> Vec<(String, Bounds)> {
     let t = editor.template();
-    ids.iter()
-        .filter_map(|id| t.element(id).map(|e| (id.clone(), e.frame)))
+    outermost(t, ids)
+        .into_iter()
+        .filter(|id| !is_placed_by_layout(t, id))
+        .filter_map(|id| editor.bounds(&id).map(|f| (id, f)))
         .collect()
+}
+
+/// Returns the size rules of element `id` after a resize by `handle`:
+/// each axis the handle resizes becomes fixed. `None` when nothing
+/// changes.
+fn resized_sizing(editor: &Editor, id: &str, handle: Handle) -> Option<Sizing> {
+    let e = editor.template().element(id)?;
+    let mut s = e.sizing;
+    if handle.hx != 0 {
+        s.width.mode = SizeMode::Fixed;
+    }
+    if handle.hy != 0 {
+        s.height.mode = SizeMode::Fixed;
+    }
+    (s != e.sizing).then_some(s)
+}
+
+/// Returns the commands that apply a move or resize drag as it stands:
+/// the drag's size rules, then the stored bounds. Live rendering and the
+/// release apply the same commands.
+fn drag_commands(editor: &Editor, drag: &Drag) -> Vec<Command> {
+    let t = editor.template();
+    let (resize_w, resize_h) = match drag.kind {
+        DragKind::Resize(h) => (h.hx != 0, h.hy != 0),
+        _ => (false, false),
+    };
+    let mut out = Vec::new();
+    for ((id, now), (_, before)) in drag.current.iter().zip(&drag.original) {
+        let Some(e) = t.element(id) else {
+            continue;
+        };
+        if now == before {
+            continue;
+        }
+        if let Some((_, sizing)) = drag.fix.iter().find(|(f, _)| f == id) {
+            out.push(Command::SetSizing {
+                id: id.clone(),
+                sizing: *sizing,
+            });
+        }
+        let mut bounds = editor.stored_bounds(id, *now);
+        // Auto layout places the element; its stored x and y stay hints.
+        if is_placed_by_layout(t, id) {
+            bounds.x = e.bounds.x;
+            bounds.y = e.bounds.y;
+        }
+        // Drag bounds carry the resolved size, which on hug and fill axes
+        // differs from the stored one; axes the drag does not resize keep
+        // the stored size.
+        if !resize_w {
+            bounds.w = e.bounds.w;
+        }
+        if !resize_h {
+            bounds.h = e.bounds.h;
+        }
+        if bounds != e.bounds {
+            out.push(Command::SetBounds {
+                id: id.clone(),
+                bounds,
+            });
+        }
+    }
+    out
 }
 
 fn start_drag(
@@ -312,6 +476,7 @@ fn start_drag(
     origin: Pos2,
     shift: bool,
     alt: bool,
+    deep: bool,
 ) -> Drag {
     if editor.tool != Tool::Select {
         let mut drag = Drag::new(DragKind::Create(editor.tool), origin);
@@ -329,17 +494,35 @@ fn start_drag(
     }
     if let Some((id, handle)) = handle_at(mapping, editor, origin) {
         let mut drag = Drag::new(DragKind::Resize(handle), origin);
-        drag.original = frames_of(editor, &[id]);
+        drag.fix = resized_sizing(editor, &id, handle)
+            .map(|s| (id.clone(), s))
+            .into_iter()
+            .collect();
+        drag.original = editor.bounds(&id).map(|f| (id, f)).into_iter().collect();
         drag.current = drag.original.clone();
         return drag;
     }
     match element_at(mapping, editor, origin) {
-        Some(id) => {
+        Some(hit) => {
+            // A press on selected content drags the selected element
+            // around it; elsewhere it drags what a click would select.
+            let id = if deep {
+                hit
+            } else if on_selection(editor, &hit) {
+                drag_target(editor, &hit)
+            } else {
+                click_target(editor.template(), &editor.selection, &hit)
+            };
             if !editor.is_selected(&id) {
                 editor.select(&id, shift);
             }
+            if is_placed_by_layout(editor.template(), &id) {
+                let mut drag = Drag::new(DragKind::Blocked, origin);
+                drag.original = editor.bounds(&id).map(|f| (id, f)).into_iter().collect();
+                return drag;
+            }
             let mut drag = Drag::new(DragKind::Move, origin);
-            drag.original = frames_of(editor, &editor.selection.clone());
+            drag.original = bounds_of(editor, &editor.selection.clone());
             drag.current = drag.original.clone();
             drag
         }
@@ -371,7 +554,7 @@ fn update_drag(
     match drag.kind {
         DragKind::Move => {
             let (mut mx, mut my) = (dx, dy);
-            if !alt && let Some(b) = snap::bounds(drag.original.iter().map(|(_, f)| f)) {
+            if !alt && let Some(b) = snap::enclosing(drag.original.iter().map(|(_, f)| f)) {
                 let targets = snap_targets(mapping, editor, &exclude);
                 let ((sx, sy), guides) = snap::snap_move(b, (dx, dy), &targets, threshold);
                 (mx, my) = (sx, sy);
@@ -381,7 +564,7 @@ fn update_drag(
                 .original
                 .iter()
                 .map(|(id, f)| {
-                    let nf = Frame {
+                    let nf = Bounds {
                         x: round_mm(f.x + mx),
                         y: round_mm(f.y + my),
                         ..*f
@@ -413,8 +596,8 @@ fn update_drag(
                             nf = if h.hx < 0 {
                                 set_left(&nf, x)
                             } else {
-                                Frame {
-                                    w: round_mm((x - nf.x).max(MIN_FRAME_MM)),
+                                Bounds {
+                                    w: round_mm((x - nf.x).max(MIN_BOUNDS_MM)),
                                     ..nf
                                 }
                             };
@@ -423,8 +606,8 @@ fn update_drag(
                             nf = if h.hy < 0 {
                                 set_top(&nf, y)
                             } else {
-                                Frame {
-                                    h: round_mm((y - nf.y).max(MIN_FRAME_MM)),
+                                Bounds {
+                                    h: round_mm((y - nf.y).max(MIN_BOUNDS_MM)),
                                     ..nf
                                 }
                             };
@@ -444,7 +627,7 @@ fn update_drag(
                 (x, y) = (sx.unwrap_or(x), sy.unwrap_or(y));
                 drag.guides = guides;
             }
-            drag.create = tools::drag_frame(tool, drag.start_mm, (x, y));
+            drag.create = tools::drag_bounds(tool, drag.start_mm, (x, y));
         }
         DragKind::Marquee => {
             let r = drag.marquee_rect();
@@ -454,16 +637,20 @@ fn update_drag(
                 Vec::new()
             };
             for e in &editor.template().elements {
-                if mapping.frame_rect(&e.frame).intersects(r) && !selection.contains(&e.id) {
+                let touched = editor
+                    .bounds(&e.id)
+                    .is_some_and(|f| mapping.bounds_rect(&f).intersects(r));
+                if touched && !selection.contains(&e.id) {
                     selection.push(e.id.clone());
                 }
             }
             editor.selection = selection;
         }
-        DragKind::Pan => {}
+        DragKind::Pan | DragKind::Blocked => {}
     }
     if matches!(drag.kind, DragKind::Move | DragKind::Resize(_)) {
-        live::update(ctx, editor, &drag.current);
+        let commands = drag_commands(editor, drag);
+        live::update(ctx, editor, &commands);
     }
 }
 
@@ -471,30 +658,21 @@ fn finish_drag(drag: Drag, mapping: &Mapping, editor: &mut Editor) {
     editor.live.discard();
     match drag.kind {
         DragKind::Move | DragKind::Resize(_) => {
-            let commands = drag
-                .current
-                .iter()
-                .zip(&drag.original)
-                .filter(|((_, now), (_, before))| now != before)
-                .map(|((id, frame), _)| Command::SetFrame {
-                    id: id.clone(),
-                    frame: *frame,
-                })
-                .collect();
+            let commands = drag_commands(editor, &drag);
             editor.apply(commands);
         }
         DragKind::Create(tool) => match drag.create {
-            Some((frame, dir)) => tools::create(editor, tool, frame, dir),
+            Some((bounds, dir)) => tools::create(editor, tool, bounds, dir),
             None => {
                 let ph = editor
                     .printable_height_mm()
                     .unwrap_or_else(|| printable_height(mapping));
                 let (x, y) = drag.start_mm;
-                let frame = tools::default_frame(tool, x, y, ph);
-                tools::create(editor, tool, frame, LineDirection::Horizontal);
+                let bounds = tools::default_bounds(tool, x, y, ph);
+                tools::create(editor, tool, bounds, LineDirection::Horizontal);
             }
         },
-        DragKind::Pan | DragKind::Marquee => {}
+        DragKind::Pan | DragKind::Marquee | DragKind::Blocked => {}
     }
 }
 
@@ -511,9 +689,38 @@ fn create_at(mapping: &Mapping, editor: &mut Editor, pos: Pos2, alt: bool) {
     let ph = editor
         .printable_height_mm()
         .unwrap_or_else(|| printable_height(mapping));
-    let frame = tools::default_frame(editor.tool, x, y, ph);
+    let bounds = tools::default_bounds(editor.tool, x, y, ph);
     let tool = editor.tool;
-    tools::create(editor, tool, frame, LineDirection::Horizontal);
+    tools::create(editor, tool, bounds, LineDirection::Horizontal);
+}
+
+/// Adds a text bound to `field` with its top-left corner at `pos`, snapped
+/// like a placement (Alt: free), when `pos` lies on the label. A label of
+/// automatic length also takes drops right of its end, on the tape's
+/// band: it grows to the new text. Other drops do nothing.
+pub fn drop_field(ui: &Ui, mapping: &Mapping, editor: &mut Editor, pos: Pos2, field: &str) {
+    let img = mapping.image_rect();
+    let grows = matches!(editor.template().length, LabelLength::Auto { .. });
+    let on_tape = (img.top()..=img.bottom()).contains(&pos.y)
+        && pos.x >= img.left()
+        && (pos.x <= img.right() || grows);
+    if !on_tape {
+        return;
+    }
+    let alt = ui.input(|i| i.modifiers.alt);
+    let (x, y) = mapping.to_mm(pos);
+    let (mut x, mut y) = (tenth(x), tenth(y));
+    if !alt {
+        let targets = snap_targets(mapping, editor, &[]);
+        let threshold = mapping.to_mm_len(snap::SNAP_POINTS);
+        let ((sx, sy), _) = snap::snap_point(Some(x), Some(y), &targets, threshold);
+        (x, y) = (sx.unwrap_or(x), sy.unwrap_or(y));
+    }
+    let ph = editor
+        .printable_height_mm()
+        .unwrap_or_else(|| printable_height(mapping));
+    editor.tool = Tool::Select;
+    field_drag::add_text(editor, field, x, y, ph);
 }
 
 /// Handles the canvas keyboard shortcuts: nudge, delete, rotate, z-order,
@@ -603,13 +810,13 @@ mod tests {
 
     #[test]
     fn resize_keeps_opposite_edge() {
-        let f = Frame::new(10.0, 2.0, 20.0, 5.0);
+        let f = Bounds::new(10.0, 2.0, 20.0, 5.0);
         let left = Handle { hx: -1, hy: 0 }.resize(&f, 4.0, 1.0);
         assert_eq!((left.x, left.w, left.y, left.h), (14.0, 16.0, 2.0, 5.0));
         let br = Handle { hx: 1, hy: 1 }.resize(&f, -30.0, 1.0);
-        assert_eq!((br.w, br.h), (MIN_FRAME_MM, 6.0));
+        assert_eq!((br.w, br.h), (MIN_BOUNDS_MM, 6.0));
         let top = Handle { hx: 0, hy: -1 }.resize(&f, 0.0, 10.0);
         assert_eq!(top.bottom(), f.bottom());
-        assert_eq!(top.h, MIN_FRAME_MM);
+        assert_eq!(top.h, MIN_BOUNDS_MM);
     }
 }

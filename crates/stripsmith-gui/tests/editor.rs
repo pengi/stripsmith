@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use eframe::egui::{self, Modifiers, ThemePreference, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
-use stripsmith_model::Frame;
+use stripsmith_model::Bounds;
 
 #[test]
 fn sample_opens_and_renders() {
@@ -60,14 +60,14 @@ fn click_selects_topmost_and_empty_deselects() {
 #[test]
 fn drag_moves_and_one_undo_restores() {
     let mut h = harness(ThemePreference::Light);
-    let before = frame_of(&h, "text-1");
+    let before = bounds_of(&h, "text-1");
     let start = center_of(&h, "text-1");
     let mapping = h.state().editor.canvas.mapping.unwrap();
     let by = vec2(-60.0, 12.0);
-    // Alt turns snapping off; the frame follows the pointer exactly.
+    // Alt turns snapping off; the bounds follow the pointer exactly.
     drag_with(&mut h, start, by, Modifiers::ALT);
 
-    let after = frame_of(&h, "text-1");
+    let after = bounds_of(&h, "text-1");
     assert_eq!(h.state().editor.selection, ["text-1"]);
     let expect_dx = mapping.to_mm_len(by.x);
     let expect_dy = mapping.to_mm_len(by.y);
@@ -76,11 +76,11 @@ fn drag_moves_and_one_undo_restores() {
     assert_eq!((after.w, after.h), (before.w, before.h));
     assert!(h.state().editor.is_dirty());
     // The other elements stay.
-    assert_eq!(frame_of(&h, "qr-1"), Frame::new(0.5, 0.4, 9.0, 9.0));
+    assert_eq!(bounds_of(&h, "qr-1"), Bounds::new(0.5, 0.4, 9.0, 9.0));
 
     h.get_by_label("Undo (Ctrl+Z)").click();
     h.run();
-    assert_eq!(frame_of(&h, "text-1"), before);
+    assert_eq!(bounds_of(&h, "text-1"), before);
     assert!(!h.state().editor.info().can_undo, "drag is one undo step");
     assert!(!h.state().editor.is_dirty());
 }
@@ -90,11 +90,11 @@ fn handle_drag_resizes() {
     let mut h = harness(ThemePreference::Light);
     let pos = center_of(&h, "text-1");
     click(&mut h, pos, Modifiers::NONE);
-    let before = frame_of(&h, "text-1");
+    let before = bounds_of(&h, "text-1");
     let mapping = h.state().editor.canvas.mapping.unwrap();
-    let right_mid = mapping.frame_rect(&before).right_center();
+    let right_mid = mapping.bounds_rect(&before).right_center();
     drag_with(&mut h, right_mid, vec2(-50.0, 30.0), Modifiers::ALT);
-    let after = frame_of(&h, "text-1");
+    let after = bounds_of(&h, "text-1");
     assert_eq!((after.x, after.y, after.h), (before.x, before.y, before.h));
     assert!((after.w - (before.w + mapping.to_mm_len(-50.0))).abs() < 0.11);
 }
@@ -104,20 +104,20 @@ fn keys_nudge_undo_and_delete() {
     let mut h = harness(ThemePreference::Light);
     let pos = center_of(&h, "qr-1");
     click(&mut h, pos, Modifiers::NONE);
-    let before = frame_of(&h, "qr-1");
+    let before = bounds_of(&h, "qr-1");
     h.key_press(egui::Key::ArrowRight);
     h.key_press_modifiers(Modifiers::SHIFT, egui::Key::ArrowDown);
     h.run();
-    let f = frame_of(&h, "qr-1");
+    let f = bounds_of(&h, "qr-1");
     assert!((f.x - (before.x + 0.1)).abs() < 1e-9 && (f.y - (before.y + 1.0)).abs() < 1e-9);
 
     h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
     h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
     h.run();
-    assert_eq!(frame_of(&h, "qr-1"), before);
+    assert_eq!(bounds_of(&h, "qr-1"), before);
     h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, egui::Key::Z);
     h.run();
-    assert!((frame_of(&h, "qr-1").x - (before.x + 0.1)).abs() < 1e-9);
+    assert!((bounds_of(&h, "qr-1").x - (before.x + 0.1)).abs() < 1e-9);
 
     h.key_press(egui::Key::Delete);
     h.run();
@@ -130,15 +130,14 @@ fn inspector_drag_is_one_undo_step() {
     let mut h = harness(ThemePreference::Light);
     let pos = center_of(&h, "text-1");
     click(&mut h, pos, Modifiers::NONE);
-    let before = frame_of(&h, "text-1");
-    // The width field: first widget labelled "Size" that is a drag value.
+    let before = bounds_of(&h, "text-1");
     let rect = h
-        .get_all_by_label("Size")
+        .get_all_by_label("Width")
         .find(|n| n.accesskit_node().role() == egui::accesskit::Role::SpinButton)
         .expect("width field")
         .rect();
     drag(&mut h, rect.center(), vec2(40.0, 0.0));
-    let after = frame_of(&h, "text-1");
+    let after = bounds_of(&h, "text-1");
     assert!(after.w > before.w, "{after:?}");
     assert_eq!(
         h.state()
@@ -154,7 +153,7 @@ fn inspector_drag_is_one_undo_step() {
 
     h.get_by_label("Undo (Ctrl+Z)").click();
     h.run();
-    assert_eq!(frame_of(&h, "text-1"), before);
+    assert_eq!(bounds_of(&h, "text-1"), before);
 }
 
 fn snapshot(theme: ThemePreference, name: &str) {

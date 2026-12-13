@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, json};
 use stripsmith_app::{AppError, ApplyOptions, DocId, PreviewRequest, Workspace, WorkspaceOptions};
 use stripsmith_model::{
-    Color, Command, ElementKind, FontRef, Frame, LabelLength, Margins, RectProps, TapeSpec,
+    Bounds, Color, Command, ElementKind, FontRef, FrameProps, LabelLength, Margins, TapeSpec,
     TextProps,
 };
 use tempfile::TempDir;
@@ -32,20 +32,22 @@ fn text(content: &str, family: &str) -> Command {
             },
             ..TextProps::default()
         }),
-        frame: Frame::new(0.0, 0.0, 30.0, 5.0),
+        bounds: Bounds::new(0.0, 0.0, 30.0, 5.0),
         name: None,
         id: None,
         index: None,
+        parent: None,
     }
 }
 
 fn rect() -> Command {
     Command::AddElement {
-        kind: ElementKind::Rect(RectProps::default()),
-        frame: Frame::new(32.0, 0.0, 6.0, 6.0),
+        kind: ElementKind::Frame(FrameProps::rectangle()),
+        bounds: Bounds::new(32.0, 0.0, 6.0, 6.0),
         name: None,
         id: None,
         index: None,
+        parent: None,
     }
 }
 
@@ -60,7 +62,7 @@ fn edit_undo_preview_save_open() {
     let out = ws
         .apply(&id, vec![text("Hello", "DejaVu Sans"), rect()])
         .unwrap();
-    assert_eq!(out.new_element_ids, ["text-1", "rect-1"]);
+    assert_eq!(out.new_element_ids, ["text-1", "frame-1"]);
     assert!(out.issues.is_empty(), "{:?}", out.issues);
     let info = &ws.list()[0];
     assert!(info.dirty && info.can_undo);
@@ -195,13 +197,13 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
     let revision = ws.list()[0].revision;
 
     let mut edited = before.clone();
-    edited.elements[0].frame.x = 10.0;
+    edited.elements[0].bounds.x = 10.0;
     let mut data = Map::new();
     data.insert("name".into(), json!("Ada"));
     let label = ws.render_template(&id, &edited, &data).unwrap();
     assert!(label.issues.is_empty(), "{:?}", label.issues);
     let own = ws.render_labels(&id, &[data.clone()]).unwrap().remove(0);
-    assert_ne!(label.bitmap, own.bitmap, "edited frame renders elsewhere");
+    assert_ne!(label.bitmap, own.bitmap, "edited bounds render elsewhere");
     let preview = ws
         .preview_template(&id, &edited, &data, PreviewRequest::default())
         .unwrap();
@@ -282,10 +284,11 @@ fn validate_reports_tape_mismatch_and_rows() {
         &id,
         vec![Command::AddElement {
             kind: ElementKind::Image(Default::default()),
-            frame: Frame::new(40.0, 0.0, 5.0, 5.0),
+            bounds: Bounds::new(40.0, 0.0, 5.0, 5.0),
             name: None,
             id: None,
             index: None,
+            parent: None,
         }],
     )
     .unwrap();
@@ -409,17 +412,17 @@ fn editor_alias_selection_and_unknown_ids() {
         "[workspace error]: Unknown document `doc-9`, editor shows `doc-2`"
     );
 
-    ws.set_editor_selection(vec!["rect-1".into()]);
+    ws.set_editor_selection(vec!["frame-1".into()]);
     let list = ws.list();
     assert_eq!(list[0].selection, None);
     assert_eq!(
         list[1].selection.as_deref(),
-        Some(&["rect-1".to_owned()][..])
+        Some(&["frame-1".to_owned()][..])
     );
     let json = serde_json::to_value(&list).unwrap();
     assert!(json[0].get("selection").is_none());
     assert!(json[0].get("pinned").is_none());
-    assert_eq!(json[1]["selection"], json!(["rect-1"]));
+    assert_eq!(json[1]["selection"], json!(["frame-1"]));
     assert_eq!(json[1]["pinned"], true);
     // A new editor document starts without selection.
     ws.set_editor(Some(a.clone())).unwrap();
@@ -639,4 +642,127 @@ fn tape_check_matches_print_refusals() {
     assert!(!check.refused(false));
     assert!(!check.needs_override());
     assert_eq!(check.warnings.len(), 1);
+}
+
+/// New ids report the roots of new subtrees, nested additions included.
+#[test]
+fn new_element_ids_name_subtree_roots() {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, 180, "Tree");
+    ws.apply(&id, vec![rect(), text("a", "DejaVu Sans")])
+        .unwrap();
+    let out = ws
+        .apply(
+            &id,
+            vec![Command::GroupElements {
+                ids: vec!["frame-1".into(), "text-1".into()],
+                id: None,
+                name: None,
+                layout: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out.new_element_ids, ["frame-2"]);
+    let out = ws
+        .apply(
+            &id,
+            vec![Command::DuplicateElement {
+                id: "frame-2".into(),
+                new_id: None,
+                dx_mm: 0.0,
+                dy_mm: 0.0,
+            }],
+        )
+        .unwrap();
+    assert_eq!(out.new_element_ids, ["frame-3"]);
+    let mut add = rect();
+    if let Command::AddElement { parent, .. } = &mut add {
+        *parent = Some("frame-2".into());
+    }
+    let out = ws.apply(&id, vec![add]).unwrap();
+    assert_eq!(out.new_element_ids, ["frame-5"]);
+}
+
+#[test]
+fn measure_labels_follow_hugged_text_per_row() {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, 180, "t");
+    let mut hug = text("{{ name }}", "DejaVu Sans");
+    if let Command::AddElement {
+        kind: ElementKind::Text(t),
+        ..
+    } = &mut hug
+    {
+        t.size = stripsmith_model::FontSize::Points { pt: 12.0 };
+    }
+    ws.apply(
+        &id,
+        vec![
+            Command::AddField {
+                field: stripsmith_model::Field::new("name"),
+                index: None,
+            },
+            hug,
+            Command::SetSizing {
+                id: "text-1".into(),
+                sizing: stripsmith_model::Sizing::hug(),
+            },
+            Command::SetLength {
+                length: LabelLength::Auto { min_mm: 0.0 },
+            },
+        ],
+    )
+    .unwrap();
+    let rows: Vec<_> = ["Ada", "Grace Hopper"]
+        .iter()
+        .map(|n| json!({ "name": n }).as_object().unwrap().clone())
+        .collect();
+    let measured = ws.measure_labels(&id, &rows).unwrap();
+    let rendered = ws.render_labels(&id, &rows).unwrap();
+    assert_eq!(measured.len(), 2);
+    for (m, r) in measured.iter().zip(&rendered) {
+        let m = m.as_ref().unwrap();
+        assert_eq!(m.length_mm, r.length_mm);
+        assert_eq!(m.bounds[0].element_id, "text-1");
+        // Hugged text replaces the stored 30 mm width.
+        assert_eq!(m.length_mm, 4.0 + m.bounds[0].w);
+    }
+    let lengths: Vec<f64> = measured
+        .iter()
+        .map(|m| m.as_ref().unwrap().length_mm)
+        .collect();
+    assert!(lengths[0] < lengths[1] && lengths[1] < 34.0, "{lengths:?}");
+    // No rows: one row of field defaults, which fails without a default.
+    let empty = ws.measure_labels(&id, &[]).unwrap();
+    assert!(matches!(empty.as_slice(), [Err(AppError::Render(_))]));
+}
+
+fn example_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .join(name)
+}
+
+#[test]
+fn dynamic_layout_examples_measure_per_row() {
+    for (name, expected_rows) in [("room-label", 3), ("asset-tag", 3)] {
+        let mut ws = workspace();
+        let id = ws.open(&example_path(&format!("{name}.strip"))).unwrap();
+        let rows = stripsmith_app::read_rows(&example_path(&format!("{name}.csv"))).unwrap();
+        assert_eq!(rows.len(), expected_rows);
+        let measured = ws.measure_labels(&id, &rows).unwrap();
+        let rendered = ws.render_labels(&id, &rows).unwrap();
+        let lengths: Vec<f64> = measured
+            .iter()
+            .map(|m| m.as_ref().unwrap().length_mm)
+            .collect();
+        for (l, r) in lengths.iter().zip(&rendered) {
+            assert_eq!(*l, r.length_mm);
+        }
+        for (i, a) in lengths.iter().enumerate() {
+            for b in &lengths[i + 1..] {
+                assert!((a - b).abs() > 1.0, "{name}: {lengths:?}");
+            }
+        }
+    }
 }

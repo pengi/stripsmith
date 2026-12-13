@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use stripsmith_model::{Command, Element};
 
 use crate::actions::COPY_OFFSET_MM;
-use crate::state::{Editor, round_mm};
+use crate::state::{Editor, outermost, round_mm};
 
 /// Value of the `format` key that marks stripsmith clipboard JSON.
 pub const FORMAT: &str = "stripsmith/elements";
@@ -19,14 +19,19 @@ pub struct Clipboard {
     pastes: u32,
 }
 
-/// Serializes the selected elements in z-order and remembers the text.
-/// Returns `None` without a selection.
+/// Serializes the selected elements with their children in draw order and
+/// remembers the text. The copied elements get their bounds in label
+/// coordinates as the preview shows them, since they paste at the top
+/// level, outside any auto layout. Returns `None` without a selection.
 pub fn copy(editor: &mut Editor) -> Option<String> {
-    let elements: Vec<&Element> = editor
-        .template()
-        .elements
+    let t = editor.template();
+    let elements: Vec<Element> = outermost(t, &editor.selection)
         .iter()
-        .filter(|e| editor.is_selected(&e.id))
+        .filter_map(|id| {
+            let mut e = t.element(id)?.clone();
+            e.bounds = editor.bounds(id)?;
+            Some(e)
+        })
         .collect();
     if elements.is_empty() {
         return None;
@@ -49,11 +54,11 @@ pub fn parse(text: &str) -> Option<Vec<Element>> {
     serde_json::from_value(value.get("elements")?.clone()).ok()
 }
 
-/// Adds the elements of clipboard JSON on top with fresh ids, offset from
-/// the originals, as one undo step, and selects them. Returns whether the
-/// text held elements.
+/// Adds the elements of clipboard JSON with their children on top, with
+/// fresh ids, offset from the originals, as one undo step, and selects
+/// them. Returns whether the text held elements.
 pub fn paste(editor: &mut Editor, text: &str) -> bool {
-    let Some(elements) = parse(text) else {
+    let Some(mut elements) = parse(text) else {
         return false;
     };
     if elements.is_empty() {
@@ -61,18 +66,16 @@ pub fn paste(editor: &mut Editor, text: &str) -> bool {
     }
     editor.clipboard.pastes += 1;
     let offset = COPY_OFFSET_MM * f64::from(editor.clipboard.pastes);
+    editor.template().assign_fresh_ids(&mut elements);
     let commands = elements
         .into_iter()
-        .map(|e| {
-            let mut frame = e.frame;
-            frame.x = round_mm(frame.x + offset);
-            frame.y = round_mm(frame.y + offset);
-            Command::AddElement {
-                kind: e.kind,
-                frame,
-                name: e.name,
-                id: None,
+        .map(|mut element| {
+            element.bounds.x = round_mm(element.bounds.x + offset);
+            element.bounds.y = round_mm(element.bounds.y + offset);
+            Command::InsertElement {
+                parent: None,
                 index: None,
+                element,
             }
         })
         .collect();

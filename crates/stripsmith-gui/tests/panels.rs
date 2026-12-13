@@ -163,25 +163,25 @@ fn product_pick_sets_tape_and_scales_with_layout() {
     let mut h = harness(ThemePreference::Light);
     h.state_mut().editor.products = products();
     h.run();
-    let frame = frame_of(&h, "text-1");
+    let bounds = bounds_of(&h, "text-1");
 
     // "Scale layout" is on by default: the layout follows the 9 mm tape.
     pick_product(&mut h, "TEST-9");
     let tape = h.state().editor.template().tape.clone();
     assert_eq!(tape.width_mm, 9.0);
     assert_eq!(tape.tape_color, Color::Yellow);
-    assert!(frame_of(&h, "text-1").h < frame.h, "scaled");
+    assert!(bounds_of(&h, "text-1").h < bounds.h, "scaled");
     assert_eq!(undo_len(&h), 1);
     h.get_by_label("Undo (Ctrl+Z)").click();
     h.run();
     assert_eq!(h.state().editor.template().tape.width_mm, 12.0);
-    assert_eq!(frame_of(&h, "text-1"), frame);
+    assert_eq!(bounds_of(&h, "text-1"), bounds);
 
     h.get_by_label("Scale layout").click();
     h.run();
     pick_product(&mut h, "TEST-9");
     assert_eq!(h.state().editor.template().tape.width_mm, 9.0);
-    assert_eq!(frame_of(&h, "text-1"), frame, "set tape only");
+    assert_eq!(bounds_of(&h, "text-1"), bounds, "set tape only");
 
     // The P750W prints no 36 mm tape: shown, but not selectable.
     let steps = undo_len(&h);

@@ -1,6 +1,6 @@
 //! UI preferences kept across sessions through eframe persistence: theme,
-//! zoom mode, recently used files, the selected printer and the MCP
-//! endpoint settings.
+//! zoom mode, recently used files, the selected printer, the MCP
+//! endpoint settings and the outline panel.
 
 use std::path::{Path, PathBuf};
 
@@ -102,6 +102,20 @@ impl McpPrefs {
     }
 }
 
+/// View settings of the outline panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutlinePrefs {
+    /// Shows the panel; preferences of older versions load with it shown.
+    pub visible: bool,
+}
+
+impl Default for OutlinePrefs {
+    fn default() -> Self {
+        Self { visible: true }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -112,6 +126,7 @@ pub struct Prefs {
     /// Printer selected last; the configured default when absent.
     pub printer: Option<String>,
     pub mcp: McpPrefs,
+    pub outline: OutlinePrefs,
 }
 
 /// Moves `path` to the front of `recent`, dropping the oldest entries
@@ -163,6 +178,12 @@ mod tests {
     }
 
     #[test]
+    fn outline_shows_without_stored_setting() {
+        let p: Prefs = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(p.outline.visible);
+    }
+
+    #[test]
     fn round_trip() {
         let p = Prefs {
             theme: ThemeChoice::Dark,
@@ -176,6 +197,7 @@ mod tests {
                 restrict_root: true,
                 root: Some(PathBuf::from("/labels")),
             },
+            outline: OutlinePrefs { visible: false },
         };
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Prefs>(&s).unwrap(), p);

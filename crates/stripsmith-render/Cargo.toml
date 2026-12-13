@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 stripsmith-model = { path = "../stripsmith-model" }
+stripsmith-layout = { path = "../stripsmith-layout" }
 cosmic-text = "0.19.0"
 tiny-skia = "0.12.0"
 resvg = { version = "0.50.0", default-features = false, features = ["svgz"] }

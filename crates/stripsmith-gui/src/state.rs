@@ -6,15 +6,16 @@
 //! editor locks it per operation and never across a frame; it keeps a copy
 //! of the document's template and summary, refreshed by
 //! [`Editor::refresh`] after its own changes and at the start of each
-//! frame, which picks up changes made by other clients, including a
+//! bounds, which picks up changes made by other clients, including a
 //! switch of the editor document ([`Workspace::show_in_editor`]).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{MutexGuard, PoisonError};
 
 use stripsmith_app::{DocId, DocumentInfo, Workspace};
 use stripsmith_mcp::SharedWorkspace;
-use stripsmith_model::{Command, DeviceProfile, Template};
+use stripsmith_model::{Bounds, Command, DeviceProfile, Node, Template};
 
 use crate::canvas::{CanvasState, PreviewCache};
 use crate::clipboard::Clipboard;
@@ -24,6 +25,7 @@ use crate::inspector::InspectorState;
 use crate::live::LiveRender;
 use crate::prefs::ZoomMode;
 use crate::products::ProductsState;
+use crate::resolved;
 use crate::toasts::{Level, Toasts};
 use crate::tools::{self, Tool};
 
@@ -41,6 +43,91 @@ pub const MAX_ZOOM: f32 = 48.0;
 /// nudges and drags free of floating-point tails like `11.100000000000001`.
 pub fn round_mm(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// Returns the ids of `ids` that exist and lie in no frame also in `ids`,
+/// in draw order: moving, copying or removing a frame covers its children.
+pub fn outermost(t: &Template, ids: &[String]) -> Vec<String> {
+    let mut covered: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for n in t.walk() {
+        let inside = n.parent.is_some_and(|p| covered.contains(&p));
+        if inside || ids.contains(&n.element.id) {
+            covered.push(&n.element.id);
+            if !inside {
+                out.push(n.element.id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Returns the ids from the top-level ancestor of element `id` down to
+/// `id` itself; empty for an unknown id.
+pub fn path_to(t: &Template, id: &str) -> Vec<String> {
+    let mut path = Vec::new();
+    let mut current = Some(id.to_owned());
+    while let Some(c) = current {
+        let Ok(location) = t.location(&c) else {
+            return Vec::new();
+        };
+        path.push(c);
+        current = location.parent;
+    }
+    path.reverse();
+    path
+}
+
+/// Returns the element a canvas click on `hit` (the deepest element under
+/// the pointer) selects, given `selection`: the outermost element on the
+/// path to `hit` that is neither selected nor an ancestor of a selected
+/// element, else `hit`.
+///
+/// The first click on nested content selects its top-level frame; a click
+/// inside a selected frame selects the frame's child on the path; with a
+/// child selected, clicks on its siblings' content select those siblings.
+pub fn click_target(t: &Template, selection: &[String], hit: &str) -> String {
+    let context: HashSet<String> = selection.iter().flat_map(|s| path_to(t, s)).collect();
+    path_to(t, hit)
+        .into_iter()
+        .find(|id| !context.contains(id))
+        .unwrap_or_else(|| hit.to_owned())
+}
+
+/// Returns the element a canvas double-click on `hit` selects, given the
+/// selection `base` before its first click: one level below the frame a
+/// click selects. A click that already went down from a selected frame is
+/// that level; a click that selected a frame from outside enters it.
+pub fn double_click_target(t: &Template, base: &[String], hit: &str) -> String {
+    let path = path_to(t, hit);
+    let target = click_target(t, base, hit);
+    let Some(i) = path.iter().position(|id| *id == target) else {
+        return target;
+    };
+    let from_selected = i > 0 && base.contains(&path[i - 1]);
+    match path.get(i + 1) {
+        Some(child) if !from_selected => child.clone(),
+        _ => target,
+    }
+}
+
+/// Returns the frames that contain a selected element without being
+/// selected themselves, in draw order: the canvas outlines them as the
+/// selection's context.
+pub fn context_groups(t: &Template, selection: &[String]) -> Vec<String> {
+    let ancestors: HashSet<String> = selection
+        .iter()
+        .flat_map(|s| {
+            let mut p = path_to(t, s);
+            p.pop();
+            p
+        })
+        .collect();
+    t.walk()
+        .map(|n| &n.element.id)
+        .filter(|id| ancestors.contains(*id) && !selection.contains(id))
+        .cloned()
+        .collect()
 }
 
 /// Zoom and pan of the canvas.
@@ -395,6 +482,53 @@ impl Editor {
         }
     }
 
+    /// Returns the bounds of element `id` in label coordinates as the
+    /// preview shows it: resolved for the shown data row, else from the
+    /// stored tree.
+    pub fn bounds(&self, id: &str) -> Option<Bounds> {
+        self.preview
+            .resolved
+            .as_ref()
+            .and_then(|r| r.bounds(id))
+            .or_else(|| self.template().absolute_bounds(id))
+    }
+
+    /// Returns the bounds of `node` as the preview shows it, like
+    /// [`Editor::bounds`].
+    pub fn node_bounds(&self, node: &Node<'_>) -> Bounds {
+        self.preview
+            .resolved
+            .as_ref()
+            .and_then(|r| r.bounds(&node.element.id))
+            .unwrap_or(node.absolute)
+    }
+
+    /// Returns the label length of the shown data row, mm: hug and auto
+    /// layout make it depend on the row's values.
+    pub fn label_length_mm(&self) -> f64 {
+        self.preview
+            .resolved
+            .as_ref()
+            .map_or_else(|| self.template().label_length_mm(), |r| r.length_mm)
+    }
+
+    /// Returns `absolute`, bounds in label coordinates, as the stored
+    /// bounds of element `id`: relative to its parent frame's bounds as the
+    /// preview shows it, rounded like drags. Top-level bounds are absolute
+    /// and come back unchanged.
+    pub fn stored_bounds(&self, id: &str, absolute: Bounds) -> Bounds {
+        let t = self.template();
+        let parent = t.location(id).ok().and_then(|l| l.parent);
+        match parent.and_then(|p| self.bounds(&p)) {
+            None => absolute,
+            Some(origin) => Bounds {
+                x: round_mm(absolute.x - origin.x),
+                y: round_mm(absolute.y - origin.y),
+                ..absolute
+            },
+        }
+    }
+
     /// Returns the printable height of the document's tape, mm.
     pub fn printable_height_mm(&self) -> Option<f64> {
         self.ws()
@@ -429,6 +563,32 @@ impl Editor {
         }
     }
 
+    /// Applies a canvas click on `hit`, the deepest element under the
+    /// pointer. `deep` (Ctrl/Cmd) selects `hit` itself; otherwise the click
+    /// selects [`click_target`]. `add` (Shift) toggles instead: a click on
+    /// selected content deselects the deepest selected element on its path.
+    pub fn click_select(&mut self, hit: &str, add: bool, deep: bool) {
+        let t = self.template();
+        if deep {
+            self.select(hit, add);
+            return;
+        }
+        let path = path_to(t, hit);
+        if add && let Some(selected) = path.iter().rev().find(|id| self.is_selected(id)) {
+            let selected = selected.clone();
+            self.select(&selected, true);
+            return;
+        }
+        let target = click_target(t, &self.selection, hit);
+        self.select(&target, add);
+    }
+
+    /// Returns the frames around the selection that are not selected, as
+    /// [`context_groups`].
+    pub fn context_groups(&self) -> Vec<String> {
+        context_groups(self.template(), &self.selection)
+    }
+
     pub fn is_selected(&self, id: &str) -> bool {
         self.selection.iter().any(|s| s == id)
     }
@@ -436,17 +596,18 @@ impl Editor {
     /// Moves the selected elements by a delta, as one undo step.
     pub fn nudge(&mut self, dx_mm: f64, dy_mm: f64) {
         let t = self.template();
-        let commands = self
-            .selection
+        // Auto layout places its children; their stored x and y are hints.
+        let commands = outermost(t, &self.selection)
             .iter()
+            .filter(|id| !resolved::is_placed_by_layout(t, id))
             .filter_map(|id| t.element(id))
             .map(|e| {
-                let mut frame = e.frame;
-                frame.x = round_mm(frame.x + dx_mm);
-                frame.y = round_mm(frame.y + dy_mm);
-                Command::SetFrame {
+                let mut bounds = e.bounds;
+                bounds.x = round_mm(bounds.x + dx_mm);
+                bounds.y = round_mm(bounds.y + dy_mm);
+                Command::SetBounds {
                     id: e.id.clone(),
-                    frame,
+                    bounds,
                 }
             })
             .collect();
@@ -455,13 +616,76 @@ impl Editor {
 
     /// Removes the selected elements, as one undo step.
     pub fn delete_selection(&mut self) {
-        let commands = self
-            .selection
-            .iter()
-            .map(|id| Command::RemoveElement { id: id.clone() })
+        let commands = outermost(self.template(), &self.selection)
+            .into_iter()
+            .map(|id| Command::RemoveElement { id })
             .collect();
         if self.apply(commands) {
             self.selection.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stripsmith_model::{Element, ElementKind, FrameProps};
+
+    fn rect(id: &str) -> Element {
+        Element::new(
+            id,
+            Bounds::new(0.0, 0.0, 2.0, 2.0),
+            ElementKind::Frame(FrameProps::rectangle()),
+        )
+    }
+
+    fn group(id: &str, children: Vec<Element>) -> Element {
+        let mut g = Element::new(
+            id,
+            Bounds::new(0.0, 0.0, 10.0, 5.0),
+            ElementKind::Frame(FrameProps::default()),
+        );
+        g.children = children;
+        g
+    }
+
+    /// `g` holds `a` (holding `a1`, `a2`) and `b` (holding `b1`).
+    fn tree() -> Template {
+        let mut t = stripsmith_app::new_template("t", 12.0, 180);
+        t.elements = vec![group(
+            "g",
+            vec![
+                group("a", vec![rect("a1"), rect("a2")]),
+                group("b", vec![rect("b1")]),
+            ],
+        )];
+        t
+    }
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn clicks_select_one_level_below_the_selection_context() {
+        let t = tree();
+        assert_eq!(path_to(&t, "a2"), ids(&["g", "a", "a2"]));
+        assert_eq!(click_target(&t, &[], "a2"), "g");
+        assert_eq!(click_target(&t, &ids(&["g"]), "a2"), "a");
+        assert_eq!(click_target(&t, &ids(&["a"]), "a2"), "a2");
+        assert_eq!(click_target(&t, &ids(&["a"]), "b1"), "b");
+        assert_eq!(click_target(&t, &ids(&["a1"]), "a2"), "a2");
+        assert_eq!(click_target(&t, &ids(&["a2"]), "a2"), "a2");
+        assert_eq!(context_groups(&t, &ids(&["a1"])), ids(&["g", "a"]));
+        assert!(context_groups(&t, &ids(&["g"])).is_empty());
+    }
+
+    #[test]
+    fn double_click_enters_the_group_a_click_selects() {
+        let t = tree();
+        assert_eq!(double_click_target(&t, &[], "a2"), "a");
+        assert_eq!(double_click_target(&t, &ids(&["g"]), "a2"), "a");
+        assert_eq!(double_click_target(&t, &ids(&["a"]), "b1"), "b1");
+        assert_eq!(double_click_target(&t, &ids(&["a"]), "a2"), "a2");
     }
 }

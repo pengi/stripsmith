@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::element::{Element, ElementKind};
+use crate::element::{Bounds, Element, ElementKind};
 use crate::error::ModelError;
 use crate::profile::{DeviceProfile, device_profiles, reference_profile};
 use crate::tape::{Requirements, TapeSpec};
@@ -37,9 +37,107 @@ pub struct Template {
     /// Inputs the placeholders refer to.
     #[serde(default)]
     pub fields: Vec<Field>,
-    /// Elements in z-order: later elements draw on top.
+    /// Top-level elements of the element tree in draw order: later elements
+    /// draw on top. Their bounds are in label coordinates.
     #[serde(default)]
     pub elements: Vec<Element>,
+}
+
+/// Element of the tree as visited by [`Template::walk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Node<'a> {
+    pub element: &'a Element,
+    /// Nesting depth, 0 for top-level elements.
+    pub depth: usize,
+    /// Id of the parent frame, `None` at the top level.
+    pub parent: Option<&'a str>,
+    /// Bounds in label coordinates: the stored bounds offset by the origins
+    /// of all ancestors.
+    pub absolute: Bounds,
+}
+
+/// Open level of a [`Walk`]: remaining siblings, their parent and its
+/// absolute origin.
+type Level<'a> = (std::slice::Iter<'a, Element>, Option<&'a str>, (f64, f64));
+
+/// Depth-first iterator over the element tree in draw order.
+pub struct Walk<'a> {
+    stack: Vec<Level<'a>>,
+}
+
+impl<'a> Iterator for Walk<'a> {
+    type Item = Node<'a>;
+
+    fn next(&mut self) -> Option<Node<'a>> {
+        loop {
+            let depth = self.stack.len().checked_sub(1)?;
+            let (iter, parent, (ox, oy)) = self.stack.last_mut()?;
+            let (parent, ox, oy) = (*parent, *ox, *oy);
+            let Some(e) = iter.next() else {
+                self.stack.pop();
+                continue;
+            };
+            let absolute = Bounds {
+                x: ox + e.bounds.x,
+                y: oy + e.bounds.y,
+                ..e.bounds
+            };
+            self.stack
+                .push((e.children.iter(), Some(&e.id), (absolute.x, absolute.y)));
+            return Some(Node {
+                element: e,
+                depth,
+                parent,
+                absolute,
+            });
+        }
+    }
+}
+
+/// Position of an element in the tree: its parent frame and its index
+/// among the parent's children (or the top-level elements).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    /// Id of the parent frame, `None` at the top level.
+    pub parent: Option<String>,
+    pub index: usize,
+}
+
+fn find<'a>(list: &'a [Element], id: &str) -> Option<&'a Element> {
+    list.iter().find_map(|e| {
+        if e.id == id {
+            Some(e)
+        } else {
+            find(&e.children, id)
+        }
+    })
+}
+
+fn find_mut<'a>(list: &'a mut [Element], id: &str) -> Option<&'a mut Element> {
+    for e in list {
+        if e.id == id {
+            return Some(e);
+        }
+        if let Some(found) = find_mut(&mut e.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn locate(list: &[Element], parent: Option<&str>, id: &str) -> Option<Location> {
+    for (index, e) in list.iter().enumerate() {
+        if e.id == id {
+            return Some(Location {
+                parent: parent.map(str::to_owned),
+                index,
+            });
+        }
+        if let Some(loc) = locate(&e.children, Some(&e.id), id) {
+            return Some(loc);
+        }
+    }
+    None
 }
 
 /// Resolution of templates that state none: the 180 dpi families (PT-P750W
@@ -124,6 +222,41 @@ impl Field {
     }
 }
 
+/// Returns `<prefix>-<n>` with `n` one above the highest in `ids` for that
+/// prefix.
+fn next_id<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> String {
+    let max = ids
+        .filter_map(|id| {
+            id.strip_prefix(prefix)?
+                .strip_prefix('-')?
+                .parse::<u64>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
+    format!("{prefix}-{}", max + 1)
+}
+
+/// Generates ids like [`Template::next_element_id`], also above the ids it
+/// generated before.
+pub(crate) struct IdAllocator {
+    pub taken: Vec<String>,
+}
+
+impl IdAllocator {
+    pub fn new(t: &Template) -> Self {
+        Self {
+            taken: t.walk().map(|n| n.element.id.clone()).collect(),
+        }
+    }
+
+    pub fn next(&mut self, kind: &ElementKind) -> String {
+        let id = next_id(self.taken.iter().map(String::as_str), kind.type_name());
+        self.taken.push(id.clone());
+        id
+    }
+}
+
 /// Returns whether `name` is usable as a placeholder identifier.
 pub fn is_valid_field_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -157,22 +290,102 @@ impl Template {
             .or_else(|| device_profiles().into_iter().find(|p| p.dpi() == self.dpi))
     }
 
-    /// Returns the element with the given id.
+    /// Returns every element of the tree, depth-first in draw order, with
+    /// depth, parent and absolute bounds.
+    pub fn walk(&self) -> Walk<'_> {
+        Walk {
+            stack: vec![(self.elements.iter(), None, (0.0, 0.0))],
+        }
+    }
+
+    /// Calls `f` on every element of the tree, depth-first in draw order.
+    pub fn for_each_element_mut(&mut self, mut f: impl FnMut(&mut Element)) {
+        for e in &mut self.elements {
+            e.for_each_mut(&mut f);
+        }
+    }
+
+    /// Returns the element with the given id anywhere in the tree.
     pub fn element(&self, id: &str) -> Option<&Element> {
-        self.elements.iter().find(|e| e.id == id)
+        find(&self.elements, id)
     }
 
-    /// Returns the element with the given id, mutably.
+    /// Returns the element with the given id anywhere in the tree, mutably.
     pub fn element_mut(&mut self, id: &str) -> Option<&mut Element> {
-        self.elements.iter_mut().find(|e| e.id == id)
+        find_mut(&mut self.elements, id)
     }
 
-    /// Returns the z-index of the element with the given id.
+    /// Returns the parent frame and sibling index of the element with the
+    /// given id.
+    pub fn location(&self, id: &str) -> Result<Location, ModelError> {
+        locate(&self.elements, None, id).ok_or_else(|| ModelError::UnknownElement(id.to_owned()))
+    }
+
+    /// Returns the parent frame of the element with the given id, `None`
+    /// for a top-level element.
+    pub fn parent_of(&self, id: &str) -> Result<Option<&Element>, ModelError> {
+        Ok(match self.location(id)?.parent {
+            Some(p) => self.element(&p),
+            None => None,
+        })
+    }
+
+    /// Returns the index of the element with the given id among its
+    /// siblings: its z-index within the parent.
     pub fn element_index(&self, id: &str) -> Result<usize, ModelError> {
-        self.elements
-            .iter()
-            .position(|e| e.id == id)
-            .ok_or_else(|| ModelError::UnknownElement(id.to_owned()))
+        Ok(self.location(id)?.index)
+    }
+
+    /// Returns the children of frame `parent`, or the top-level elements
+    /// for `None`.
+    pub fn siblings(&self, parent: Option<&str>) -> Result<&Vec<Element>, ModelError> {
+        match parent {
+            None => Ok(&self.elements),
+            Some(p) => {
+                let e = self
+                    .element(p)
+                    .ok_or_else(|| ModelError::UnknownElement(p.to_owned()))?;
+                if !e.is_frame() {
+                    return Err(ModelError::NotAFrame(p.to_owned()));
+                }
+                Ok(&e.children)
+            }
+        }
+    }
+
+    /// Returns the children of frame `parent`, or the top-level elements
+    /// for `None`, mutably.
+    pub fn siblings_mut(&mut self, parent: Option<&str>) -> Result<&mut Vec<Element>, ModelError> {
+        match parent {
+            None => Ok(&mut self.elements),
+            Some(p) => {
+                let e = self
+                    .element_mut(p)
+                    .ok_or_else(|| ModelError::UnknownElement(p.to_owned()))?;
+                if !e.is_frame() {
+                    return Err(ModelError::NotAFrame(p.to_owned()));
+                }
+                Ok(&mut e.children)
+            }
+        }
+    }
+
+    /// Returns the bounds of the element with the given id in label
+    /// coordinates.
+    pub fn absolute_bounds(&self, id: &str) -> Option<Bounds> {
+        self.walk().find(|n| n.element.id == id).map(|n| n.absolute)
+    }
+
+    /// Returns the origin in label coordinates that bounds of the children
+    /// of `parent` are relative to: (0, 0) for the top level.
+    pub fn origin(&self, parent: Option<&str>) -> Result<(f64, f64), ModelError> {
+        match parent {
+            None => Ok((0.0, 0.0)),
+            Some(p) => self
+                .absolute_bounds(p)
+                .map(|f| (f.x, f.y))
+                .ok_or_else(|| ModelError::UnknownElement(p.to_owned())),
+        }
     }
 
     /// Returns the index of the field with the given name.
@@ -189,29 +402,27 @@ impl Template {
     }
 
     /// Returns an unused id `<kind>-<n>`, one above the highest `n` in use
-    /// for that kind.
+    /// for that kind anywhere in the tree.
     pub fn next_element_id(&self, kind: &ElementKind) -> String {
-        let prefix = kind.type_name();
-        let max = self
-            .elements
-            .iter()
-            .filter_map(|e| {
-                e.id.strip_prefix(prefix)?
-                    .strip_prefix('-')?
-                    .parse::<u64>()
-                    .ok()
-            })
-            .max()
-            .unwrap_or(0);
-        format!("{prefix}-{}", max + 1)
+        next_id(self.walk().map(|n| n.element.id.as_str()), kind.type_name())
     }
 
-    /// Returns the far edge of the rightmost element in mm, 0 without
-    /// elements.
+    /// Gives every element of `roots` and their descendants a new id like
+    /// [`Template::next_element_id`], unique in the template and among
+    /// each other, depth-first in order.
+    pub fn assign_fresh_ids(&self, roots: &mut [Element]) {
+        let mut ids = IdAllocator::new(self);
+        for root in roots {
+            root.for_each_mut(&mut |e| e.id = ids.next(&e.kind));
+        }
+    }
+
+    /// Returns the far edge of the rightmost top-level element in mm, 0
+    /// without elements. Children are expected inside their frames' bounds.
     pub fn content_extent_mm(&self) -> f64 {
         self.elements
             .iter()
-            .map(|e| e.frame.right())
+            .map(|e| e.bounds.right())
             .fold(0.0, f64::max)
     }
 
@@ -242,7 +453,7 @@ impl Template {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::{Frame, RectProps};
+    use crate::element::FrameProps;
 
     #[test]
     fn field_names() {
@@ -256,15 +467,14 @@ mod tests {
     #[test]
     fn ids_and_length() {
         let mut t = Template::new("t", TapeSpec::default());
-        let kind = ElementKind::Rect(RectProps::default());
-        assert_eq!(t.next_element_id(&kind), "rect-1");
-        t.elements.push(Element {
-            id: "rect-7".into(),
-            name: None,
-            frame: Frame::new(1.0, 0.0, 10.0, 5.0),
-            kind: kind.clone(),
-        });
-        assert_eq!(t.next_element_id(&kind), "rect-8");
+        let kind = ElementKind::Frame(FrameProps::default());
+        assert_eq!(t.next_element_id(&kind), "frame-1");
+        t.elements.push(Element::new(
+            "frame-7",
+            Bounds::new(1.0, 0.0, 10.0, 5.0),
+            kind.clone(),
+        ));
+        assert_eq!(t.next_element_id(&kind), "frame-8");
         assert_eq!(t.label_length_mm(), 15.0);
         t.length = LabelLength::Auto { min_mm: 30.0 };
         assert_eq!(t.label_length_mm(), 30.0);

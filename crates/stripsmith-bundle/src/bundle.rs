@@ -4,7 +4,7 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use stripsmith_model::{DEFAULT_DPI, ElementKind, Template, device_profile};
 
 use crate::error::{BundleError, Result};
@@ -18,7 +18,9 @@ pub const FORMAT_NAME: &str = "stripsmith-template";
 ///
 /// - 1: the template names a printer model (`device`, a profile id).
 /// - 2: the template states its resolution (`dpi`) instead.
-pub const FORMAT_VERSION: u32 = 2;
+/// - 3: element tree (`children`), `frame` kind in place of `rect`,
+///   `sizing`, element geometry `bounds`.
+pub const FORMAT_VERSION: u32 = 3;
 
 const MANIFEST: &str = "manifest.json";
 const TEMPLATE: &str = "template.json";
@@ -219,9 +221,8 @@ impl Bundle {
     /// Returns image asset references with a flag for placeholder syntax.
     fn referenced_assets(&self) -> Vec<(String, bool)> {
         self.template
-            .elements
-            .iter()
-            .filter_map(|e| match &e.kind {
+            .walk()
+            .filter_map(|n| match &n.element.kind {
                 ElementKind::Image(i) => Some((
                     i.asset.clone(),
                     i.asset.contains("{{") || i.asset.contains("{%"),
@@ -336,7 +337,41 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value> {
     if from < 2 {
         device_to_dpi(&mut value);
     }
+    // Version 2 → 3: a flat element list is a valid tree. The element
+    // renames below apply to every version, because files saved during the
+    // development of version 3 already carry version 3 with the old names.
+    for_each_element(&mut value, &mut |e| {
+        frame_to_bounds(e);
+        rect_and_group_to_frame(e);
+    });
     Ok(value)
+}
+
+/// Calls `f` on every element object of a template value, in `elements`
+/// and, recursively, in each element's `children`.
+fn for_each_element(template: &mut Value, f: &mut impl FnMut(&mut Map<String, Value>)) {
+    fn walk(list: Option<&mut Value>, f: &mut impl FnMut(&mut Map<String, Value>)) {
+        let Some(Value::Array(items)) = list else {
+            return;
+        };
+        for item in items {
+            if let Value::Object(e) = item {
+                f(e);
+                walk(e.get_mut("children"), f);
+            }
+        }
+    }
+    walk(template.get_mut("elements"), f);
+}
+
+/// Renames the element geometry key `frame` to `bounds`, unless `bounds`
+/// is already present.
+fn frame_to_bounds(e: &mut Map<String, Value>) {
+    if !e.contains_key("bounds")
+        && let Some(bounds) = e.remove("frame")
+    {
+        e.insert("bounds".to_owned(), bounds);
+    }
 }
 
 /// Version 1 → 2: replaces the printer model `device` with the normal-mode
@@ -353,6 +388,31 @@ fn device_to_dpi(value: &mut Value) {
         .and_then(device_profile)
         .map_or(DEFAULT_DPI, |p| p.dpi());
     obj.entry("dpi").or_insert_with(|| Value::from(dpi));
+}
+
+/// Merges the kinds `rect` and `group` into `frame`, keeping ids. A rect
+/// keeps its look: its default outline of 0.3 mm becomes explicit, since a
+/// frame's default is none, and its rotation, which never changed how a
+/// rect drew and which a frame does not allow, becomes `r0`.
+fn rect_and_group_to_frame(e: &mut Map<String, Value>) {
+    let Some(Value::Object(kind)) = e.get_mut("kind") else {
+        return;
+    };
+    let rect = match kind.get("type").and_then(Value::as_str) {
+        Some("group") => false,
+        Some("rect") => true,
+        _ => return,
+    };
+    kind.insert("type".to_owned(), Value::from("frame"));
+    if !rect {
+        return;
+    }
+    kind.entry("stroke_mm").or_insert_with(|| Value::from(0.3));
+    if let Some(Value::Object(bounds)) = e.get_mut("bounds")
+        && bounds.get("rotation").is_some_and(|r| r != "r0")
+    {
+        bounds.insert("rotation".to_owned(), Value::from("r0"));
+    }
 }
 
 /// Loads a bare `.json` template file without a bundle around it. A bare

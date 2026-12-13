@@ -4,6 +4,7 @@ use eframe::egui::{self, RichText, ThemePreference, Ui};
 use egui_phosphor::regular as icon;
 
 use crate::actions::{self, EditAction};
+use crate::auto_layout;
 use crate::files::{self, Action, FileState};
 use crate::issues;
 use crate::mcp_host::HostStatus;
@@ -124,6 +125,10 @@ pub fn top(
         {
             action = Some(EditAction::Delete);
         }
+        theme::toolbar_separator(ui);
+        if auto_layout_button(ui, editor) {
+            action = Some(EditAction::AutoLayout);
+        }
         if let Some(action) = action {
             actions::perform(&ctx, editor, action);
         }
@@ -155,6 +160,23 @@ pub fn top(
         });
     });
     out
+}
+
+/// Shows the auto layout button, disabled with the reason on hover when
+/// the selection cannot be laid out; hovering it previews the frames on
+/// the canvas. Returns whether it was clicked.
+fn auto_layout_button(ui: &mut Ui, editor: &Editor) -> bool {
+    let action = EditAction::AutoLayout;
+    let (_, glyph, _) = action.describe();
+    let tip = action.tooltip();
+    let refusal = action.refusal(editor);
+    let mut response = ui.add_enabled(refusal.is_none(), IconButton::new(glyph, &tip));
+    if let Some(reason) = refusal {
+        response = response.on_disabled_hover_text(reason);
+    } else if response.hovered() {
+        auto_layout::mark_hovered(ui.ctx());
+    }
+    response.clicked()
 }
 
 /// Returns the undo or redo button tooltip, also its accessibility label:
@@ -237,8 +259,18 @@ fn short_dir(dir: &std::path::Path) -> String {
     }
 }
 
-/// Shows the tool palette.
-pub fn palette(ui: &mut Ui, editor: &mut Editor) {
+/// Shows the tool palette and, at its foot, the outline panel toggle.
+pub fn palette(ui: &mut Ui, editor: &mut Editor, outline: &mut bool) {
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+        ui.add_space(6.0);
+        if ui
+            .add(IconButton::new(icon::TREE_VIEW, crate::outline::TOGGLE_LABEL).selected(*outline))
+            .clicked()
+        {
+            *outline = !*outline;
+        }
+    });
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add_space(6.0);
@@ -273,13 +305,23 @@ pub fn status(
         ui.label(
             RichText::new(format!("{}  {}{dirty}", icon::FILE, editor.display_name())).size(12.0),
         );
-        let template = editor.template();
-        ui.label(weak(format!("{}  {}", icon::SCROLL, template.tape)));
+        ui.label(weak(format!(
+            "{}  {}",
+            icon::SCROLL,
+            editor.template().tape
+        )));
         ui.label(weak(format!(
             "{}  {:.1} mm",
             icon::RULER,
-            template.label_length_mm()
-        )));
+            editor.label_length_mm()
+        )))
+        .on_hover_text("Label length with the shown data row");
+        if editor.data.rows.len() > 1
+            && let Some((min, max, n)) = editor.data.lengths.as_ref().and_then(|l| l.range())
+        {
+            ui.label(weak(length_range(min, max, n)))
+                .on_hover_text("Shortest and longest label over the data rows");
+        }
         issues::status_button(ui, editor);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             settings::indicator(ui, settings_state, mcp, mcp_status, &mut editor.toasts);
@@ -290,6 +332,15 @@ pub fn status(
             session_status(ui, printers);
         });
     });
+}
+
+/// Returns the label length range of the data rows for the status bar,
+/// e.g. `22.8–60.0 mm over 3 rows`; equal lengths show once.
+pub fn length_range(min: f64, max: f64, rows: usize) -> String {
+    let (a, b) = (format!("{min:.1}"), format!("{max:.1}"));
+    let span = if a == b { a } else { format!("{a}–{b}") };
+    let plural = if rows == 1 { "" } else { "s" };
+    format!("{span} mm over {rows} row{plural}")
 }
 
 /// Shows the session of the selected printer with "Finish" and "Finish

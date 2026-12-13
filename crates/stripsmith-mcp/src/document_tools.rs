@@ -11,8 +11,8 @@ use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stripsmith_app::{
-    AppError, ApplyOptions, DocId, DocumentInfo, ElementFacts, Issue, LayoutFacts, PreviewRequest,
-    Row, ValidateOutcome, default_dpi,
+    AppError, ApplyOptions, DocId, DocumentInfo, ElementBounds, ElementFacts, Issue, LayoutFacts,
+    PreviewRequest, Row, ValidateOutcome, default_dpi,
 };
 use stripsmith_model::{
     Command, LabelLength, TapeProduct, TapeSpec, Template, command_schema, resolutions,
@@ -165,6 +165,42 @@ pub struct ValidateParams {
     tape: Option<TapeSpec>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct MeasureParams {
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
+    doc: String,
+    /// Data rows, one label each, `[{field: value}]`. Without rows, one
+    /// row of field defaults.
+    rows: Option<Vec<Row>>,
+}
+
+/// Output of `measure_labels`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct MeasureOutcome {
+    /// One entry per data row, in order.
+    labels: Vec<MeasuredRow>,
+}
+
+/// Layout of one data row's label.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct MeasuredRow {
+    /// 1-based data row number.
+    row: usize,
+    /// Total label length along the tape in mm, margins included; absent
+    /// when the row cannot render.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length_mm: Option<f64>,
+    /// Resolved bounds of every element in mm, depth-first in draw order:
+    /// `x` along the tape from the end of the leading margin, `y` across
+    /// from the top of the printable area (the coordinates of top-level
+    /// bounds).
+    bounds: Vec<ElementBounds>,
+    /// Why the row cannot render, e.g. a missing field value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 /// Output of `open_template`.
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct Opened {
@@ -180,6 +216,7 @@ pub struct TemplateSummary {
     tape: TapeSpec,
     length: LabelLength,
     fields: Vec<FieldSummary>,
+    /// Every element of the tree, depth-first in draw order.
     elements: Vec<ElementSummary>,
 }
 
@@ -193,10 +230,13 @@ pub struct FieldSummary {
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct ElementSummary {
     id: String,
-    /// Element kind: text, barcode, qr, image, rect or line.
+    /// Element kind: text, barcode, qr, image, frame or line.
     #[serde(rename = "type")]
     kind: String,
     name: Option<String>,
+    /// Id of the frame holding the element; absent at the top level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
 }
 
 impl TemplateSummary {
@@ -215,12 +255,12 @@ impl TemplateSummary {
                 })
                 .collect(),
             elements: t
-                .elements
-                .iter()
-                .map(|e| ElementSummary {
-                    id: e.id.clone(),
-                    kind: e.kind.type_name().to_owned(),
-                    name: e.name.clone(),
+                .walk()
+                .map(|n| ElementSummary {
+                    id: n.element.id.clone(),
+                    kind: n.element.kind.type_name().to_owned(),
+                    name: n.element.name.clone(),
+                    parent: n.parent.map(str::to_owned),
                 })
                 .collect(),
         }
@@ -254,7 +294,8 @@ pub struct TemplateRead {
 /// Output of `apply_commands`.
 #[derive(Serialize, schemars::JsonSchema)]
 pub struct Applied {
-    /// Ids of the elements the commands added, in z-order.
+    /// Ids of the elements the commands added, in draw order; of a new
+    /// subtree (a frame with its children) only its root.
     new_element_ids: Vec<String>,
     /// Validation issues after the change.
     issues: Vec<Issue>,
@@ -512,14 +553,18 @@ impl StripsmithServer {
     #[tool(
         title = "Edit label template",
         description = "Applies commands to a document as one undo step; all or nothing. `label` names the step in the user's undo history (the server prefixes `AI: `); `expected_revision` refuses the change when the document is at another revision. Returns new_element_ids, validation issues and the new revision. Each command is an object with an `op`. Examples: \
-{\"op\":\"add_element\",\"kind\":{\"type\":\"text\",\"content\":\"Hello {{ name }}\",\"size\":{\"mode\":\"points\",\"pt\":14}},\"frame\":{\"x\":0,\"y\":0,\"w\":30,\"h\":8}} \
-adds a text element (kinds: text, barcode, qr, image, rect, line; `{{ field }}` placeholders need an add_field command); \
-{\"op\":\"set_frame\",\"id\":\"text-1\",\"frame\":{\"x\":2,\"y\":1,\"w\":40,\"h\":6,\"rotation\":\"r0\"}} \
+{\"op\":\"add_element\",\"kind\":{\"type\":\"text\",\"content\":\"Hello {{ name }}\",\"size\":{\"mode\":\"points\",\"pt\":14}},\"bounds\":{\"x\":0,\"y\":0,\"w\":30,\"h\":8}} \
+adds a text element (kinds: text, barcode, qr, image, frame, line; a rectangle is a frame with `stroke_mm` > 0 or `fill`; `{{ field }}` placeholders need an add_field command; `parent` adds it to a frame, whose children's bounds are relative to the frame's x/y); \
+{\"op\":\"set_bounds\",\"id\":\"text-1\",\"bounds\":{\"x\":2,\"y\":1,\"w\":40,\"h\":6,\"rotation\":\"r0\"}} \
 moves and resizes an element (mm; x along the tape, y across); \
 {\"op\":\"update_element\",\"id\":\"text-1\",\"properties\":{\"content\":\"New\",\"align_h\":\"center\"}} \
 merges a JSON merge patch into the element's properties (null resets a key); \
 {\"op\":\"set_dpi\",\"dpi\":360} \
-sets the resolution the label is designed for (180 or 360; the printable area follows it). Other ops: remove_element, move_element, add_field, set_tape, set_length, set_margins and more; see get_schema `command`.",
+sets the resolution the label is designed for (180 or 360; the printable area follows it); \
+{\"op\":\"auto_layout\",\"ids\":[\"text-1\",\"text-2\"]} \
+wraps sibling elements in auto-layout frames inferred from their positions (horizontal rows, stacked in a vertical frame); \
+{\"op\":\"set_sizing\",\"id\":\"text-1\",\"sizing\":{\"width\":{\"mode\":\"hug\",\"max_mm\":40},\"height\":{\"mode\":\"fill\"}}} \
+sets the size rule per axis (fixed, hug or fill; hug on a text needs a point size). Other ops: remove_element, move_element, group_elements (wraps elements in a frame without outline), ungroup (removes a frame, keeping its children), move_to_parent, add_field, set_tape, set_length, set_margins and more; see get_schema `command`.",
         output_schema = schema_for_output::<Applied>(),
         annotations(
             read_only_hint = false,
@@ -659,7 +704,7 @@ sets the resolution the label is designed for (180 or 360; the printable area fo
 
     #[tool(
         title = "Render label preview",
-        description = "Renders the label as a PNG image (image content) and returns its length_mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`) and the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm; barcode bar_dots, width_mm, min_frame_mm). `data` binds template fields. Look at the image after edits.",
+        description = "Renders the label as a PNG image (image content) and returns its length_mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`) and the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm; barcode bar_dots, width_mm, min_width_mm). `data` binds template fields. Look at the image after edits.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {
@@ -683,6 +728,38 @@ sets the resolution the label is designed for (180 or 360; the printable area fo
                 elements: out.facts,
             };
             Ok(vec![image, json_content(&info)?])
+        })())
+    }
+
+    #[tool(
+        title = "Measure label layout",
+        description = "Resolves the layout of each data row without drawing: hugged text and QR codes take their content size, fill and auto-layout frames place their children. Returns per row the label length (`length_mm`) and the resolved bounds of every element (`bounds`: element_id, x, y, w, h in mm, absolute: x from the end of the leading margin, y from the top of the printable area), or `error` when the row cannot render. Same values as render_preview and printing use.",
+        output_schema = schema_for_output::<MeasureOutcome>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    fn measure_labels(&self, Parameters(p): Parameters<MeasureParams>) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let rows = p.rows.unwrap_or_default();
+            let measured = self.lock().measure_labels(&Self::doc_id(&p.doc), &rows)?;
+            let labels = measured
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| match m {
+                    Ok(m) => MeasuredRow {
+                        row: i + 1,
+                        length_mm: Some(m.length_mm),
+                        bounds: m.bounds,
+                        error: None,
+                    },
+                    Err(e) => MeasuredRow {
+                        row: i + 1,
+                        length_mm: None,
+                        bounds: Vec::new(),
+                        error: Some(e.to_string()),
+                    },
+                })
+                .collect();
+            Ok(MeasureOutcome { labels })
         })())
     }
 

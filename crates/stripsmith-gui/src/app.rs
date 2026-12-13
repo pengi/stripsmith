@@ -11,10 +11,12 @@ use eframe::egui::{
 use stripsmith_app::{Workspace, WorkspaceOptions};
 use stripsmith_model::{DeviceProfile, TapeSpec, adapt_to_printer};
 
+use crate::actions::{self, EditAction};
 use crate::files::{self, Action, FileState, UNTITLED};
 use crate::from_printer::{self, Answer, PrinterView};
 use crate::mcp_host::McpHost;
-use crate::prefs::{self, McpPrefs, Prefs};
+use crate::outline::{self, OutlineState};
+use crate::prefs::{self, McpPrefs, OutlinePrefs, Prefs};
 use crate::print_dialog::PrintDialog;
 use crate::printer_dialogs::ConfirmTapeDialog;
 use crate::printer_panel::{PanelAction, PrinterPanel};
@@ -22,8 +24,8 @@ use crate::settings::SettingsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View};
 use crate::toasts::{Level, Link};
 use crate::{
-    canvas, data_panel, fields, inspector, print_dialog, printer_dialogs, products, settings,
-    theme, toolbar,
+    canvas, data_panel, field_drag, fields, inspector, print_dialog, printer_dialogs, products,
+    settings, theme, toolbar,
 };
 
 /// Start-up options.
@@ -57,6 +59,7 @@ pub struct StripsmithApp {
     pub mcp: McpHost,
     pub mcp_prefs: McpPrefs,
     pub settings: SettingsState,
+    pub outline: OutlineState,
 }
 
 impl StripsmithApp {
@@ -109,6 +112,7 @@ impl StripsmithApp {
             mcp: McpHost::default(),
             mcp_prefs: options.prefs.mcp,
             settings: SettingsState::default(),
+            outline: OutlineState::new(options.prefs.outline.visible),
         }
     }
 
@@ -212,6 +216,9 @@ impl StripsmithApp {
             recent: self.files.recent.clone(),
             printer: self.printers.selected.clone(),
             mcp: self.mcp_prefs.clone(),
+            outline: OutlinePrefs {
+                visible: self.outline.visible,
+            },
         }
     }
 
@@ -271,6 +278,22 @@ impl StripsmithApp {
         } else if undo {
             self.editor.undo();
         }
+        // Here rather than with the canvas keys, so they act on the
+        // selection wherever the pointer or focus is (outline or canvas).
+        let (ungroup, group) = ctx.input_mut(|i| {
+            (
+                i.consume_shortcut(&sc(cmd_shift, Key::G)),
+                i.consume_shortcut(&sc(Modifiers::COMMAND, Key::G)),
+            )
+        });
+        if ungroup {
+            actions::perform(ctx, &mut self.editor, EditAction::Ungroup);
+        } else if group {
+            actions::perform(ctx, &mut self.editor, EditAction::Group);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(Modifiers::SHIFT, Key::A))) {
+            actions::perform(ctx, &mut self.editor, EditAction::AutoLayout);
+        }
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
@@ -308,6 +331,7 @@ impl eframe::App for StripsmithApp {
         // The status bar and the inspector, drawn before the canvas, show
         // the issues and facts of this revision.
         canvas::refresh_preview(&ctx, &mut self.editor);
+        data_panel::refresh_lengths(&mut self.editor);
         if let Some(action) = self.printers.update(&ctx, &mut self.editor.toasts) {
             self.perform(action);
         }
@@ -379,7 +403,18 @@ impl eframe::App for StripsmithApp {
             .exact_size(theme::ICON_BUTTON + 18.0)
             .resizable(false)
             .frame(bar)
-            .show(ui, |ui| toolbar::palette(ui, &mut self.editor));
+            .show(ui, |ui| {
+                toolbar::palette(ui, &mut self.editor, &mut self.outline.visible)
+            });
+        if self.outline.visible {
+            Panel::left("outline")
+                .default_size(outline::DEFAULT_WIDTH)
+                .size_range(outline::WIDTH_RANGE)
+                .frame(bar.inner_margin(Margin::symmetric(6, theme::PANEL_MARGIN)))
+                .show(ui, |ui| {
+                    outline::show(ui, &mut self.outline, &mut self.editor)
+                });
+        }
         Panel::right("inspector")
             .default_size(inspector::WIDTH)
             .size_range(240.0..=440.0)
@@ -409,6 +444,7 @@ impl eframe::App for StripsmithApp {
         self.track_recent();
         self.editor.zoom_mode = self.editor.view.mode();
         self.update_title(&ctx);
+        field_drag::paint_ghost(&ctx);
         // Last, so toasts pushed anywhere in this frame show in it.
         self.editor.toasts.show(&ctx, canvas_rect);
     }

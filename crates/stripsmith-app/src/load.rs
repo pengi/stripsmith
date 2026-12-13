@@ -127,9 +127,8 @@ pub fn new_template(name: impl Into<String>, tape_width_mm: f64, dpi: u32) -> Te
 /// at render time and are skipped; empty paths mean no image.
 pub fn missing_assets(template: &Template, assets: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
     let mut missing: Vec<String> = template
-        .elements
-        .iter()
-        .filter_map(|e| match &e.kind {
+        .walk()
+        .filter_map(|n| match &n.element.kind {
             ElementKind::Image(i) => Some(i.asset.as_str()),
             _ => None,
         })

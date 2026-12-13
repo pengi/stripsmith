@@ -780,8 +780,8 @@ fn heat_shrink_auto_prints_full_cut() {
         r#"{"name":"tube","device":"brother-pt-p750w",
             "tape":{"width_mm":17.7,"media":"heat_shrink"},
             "length":{"mode":"fixed","mm":30},"half_cut":true,
-            "elements":[{"id":"r","kind":{"type":"rect"},
-                         "frame":{"x":0,"y":0,"w":10,"h":5}}]}"#,
+            "elements":[{"id":"r","kind":{"type":"frame","stroke_mm":0.3},
+                         "bounds":{"x":0,"y":0,"w":10,"h":5}}]}"#,
     )
     .unwrap();
     let probe = Some("state=idle,tape=17.7:heat_shrink:white:black");

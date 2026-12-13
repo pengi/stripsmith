@@ -95,8 +95,8 @@ fn text(r: &CallToolResult) -> String {
 }
 
 fn rect(x: f64) -> Value {
-    json!({"op": "add_element", "kind": {"type": "rect"},
-           "frame": {"x": x, "y": 0, "w": 5, "h": 5}})
+    json!({"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
+           "bounds": {"x": x, "y": 0, "w": 5, "h": 5}})
 }
 
 fn with_editor() -> ServerOptions {
@@ -159,12 +159,12 @@ async fn editor_alias_labels_and_conflicts() {
     // The host publishes the user's selection.
     h.ws.lock()
         .unwrap()
-        .set_editor_selection(vec!["rect-2".to_owned()]);
-    assert_eq!(h.editor_info().await["selection"], json!(["rect-2"]));
+        .set_editor_selection(vec!["frame-2".to_owned()]);
+    assert_eq!(h.editor_info().await["selection"], json!(["frame-2"]));
     let t = h.ok("get_template", json!({"doc": "editor"})).await;
     assert_eq!(t["doc"], h.doc.as_str());
     assert_eq!(t["revision"], 3);
-    assert_eq!(t["selection"], json!(["rect-2"]));
+    assert_eq!(t["selection"], json!(["frame-2"]));
     assert_eq!(t["template"]["elements"].as_array().unwrap().len(), 3);
     assert!(t["layout"]["printable_dots"].as_u64().unwrap() > 0);
 
@@ -277,6 +277,7 @@ async fn tools_have_titles_and_structured_output() {
             "list_documents",
             "list_fonts",
             "list_tape_products",
+            "measure_labels",
             "new_template",
             "open_template",
             "show_in_editor",
@@ -314,7 +315,7 @@ async fn tools_have_titles_and_structured_output() {
         json!({"doc": "editor", "commands": [rect(0.0)]}),
     )
     .await;
-    assert_eq!(applied["new_element_ids"], json!(["rect-1"]));
+    assert_eq!(applied["new_element_ids"], json!(["frame-1"]));
     for (name, args) in [
         ("list_documents", json!({})),
         ("list_fonts", json!({"search": "dejavu"})),
@@ -333,7 +334,7 @@ async fn tools_have_titles_and_structured_output() {
     h.ok("save_template", json!({"doc": "editor", "path": path}))
         .await;
     let opened = structured("open_template", json!({"path": path})).await;
-    assert_eq!(opened["summary"]["elements"][0]["type"], "rect");
+    assert_eq!(opened["summary"]["elements"][0]["type"], "frame");
     let created = structured("new_template", json!({"tape_width_mm": 9})).await;
     assert_eq!(created["layout"]["printable_height_mm"], 7.05);
     let shown = structured("show_in_editor", json!({"doc": created["doc"]})).await;

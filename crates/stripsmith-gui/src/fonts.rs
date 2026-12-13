@@ -511,8 +511,8 @@ const WEIGHTS: [(u16, &str); 9] = [
 /// order.
 fn used_families(t: &Template) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for e in &t.elements {
-        if let ElementKind::Text(text) = &e.kind
+    for n in t.walk() {
+        if let ElementKind::Text(text) = &n.element.kind
             && !out
                 .iter()
                 .any(|f| f.eq_ignore_ascii_case(&text.font.family))

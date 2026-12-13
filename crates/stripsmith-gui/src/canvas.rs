@@ -8,12 +8,16 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use stripsmith_app::{DocId, ElementFacts, Issue, Row};
-use stripsmith_model::{Severity, validate};
+use stripsmith_model::{Bounds, Node, Severity, validate};
 use stripsmith_render::PreviewOptions;
 
+use crate::auto_layout::{self, Preview};
 use crate::data_panel::row_hash;
+use crate::field_drag::FieldDrag;
 use crate::interact::{self, Drag, DragKind, Handle};
+use crate::layout_overlay;
 use crate::mapping::{LabelLayout, Mapping};
+use crate::resolved::{self, Resolved};
 use crate::state::{Editor, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 
@@ -41,6 +45,9 @@ pub struct PreviewCache {
     pub error: Option<String>,
     /// Time of the last render and preview conversion, ms.
     pub render_ms: Option<f32>,
+    /// Label length and element bounds of the render; `None` when it
+    /// failed.
+    pub resolved: Option<Resolved>,
 }
 
 impl PreviewCache {
@@ -71,12 +78,24 @@ pub struct CanvasState {
     pub mapping: Option<Mapping>,
     /// Canvas area of the last frame.
     pub rect: Option<Rect>,
+    /// Frames the auto layout action would create, while its button or
+    /// menu entry is hovered.
+    pub layout_preview: Option<Preview>,
+    /// Element a click at the pointer would select, while it hovers the
+    /// canvas with no button down and that element is not selected.
+    pub hover_target: Option<String>,
+    /// Selection before the last single click on the canvas, and the pass
+    /// it happened in: a double-click goes one level down from it.
+    pub(crate) click_base: Option<(u64, Vec<String>)>,
 }
 
 impl CanvasState {
-    /// Returns whether a drag other than panning is in progress.
+    /// Returns whether a drag that changes bounds, creates an element or
+    /// selects by rubber band is in progress.
     pub fn is_dragging(&self) -> bool {
-        self.drag.as_ref().is_some_and(|d| d.kind != DragKind::Pan)
+        self.drag
+            .as_ref()
+            .is_some_and(|d| !matches!(d.kind, DragKind::Pan | DragKind::Blocked))
     }
 
     /// Returns the snap guides of the drag in progress, mm.
@@ -100,11 +119,12 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
     editor.preview.error = None;
     editor.preview.data = data.clone();
     editor.preview.facts.clear();
+    let profile = editor.profile();
 
-    let mut issues: Vec<Issue> = editor
-        .profile()
+    let mut issues: Vec<Issue> = profile
+        .as_ref()
         .map(|p| {
-            validate(editor.template(), &p, None)
+            validate(editor.template(), p, None)
                 .into_iter()
                 .map(Issue::from_validation)
                 .collect()
@@ -118,7 +138,14 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
         }
         ws.render_labels(&editor.doc, &[data])
     };
+    let resolved = rendered
+        .as_ref()
+        .ok()
+        .and_then(|labels| labels.first())
+        .zip(profile.as_ref())
+        .map(|(label, p)| Resolved::from_render(editor.template(), label, p));
     let cache = &mut editor.preview;
+    cache.resolved = resolved;
     match rendered {
         Ok(labels) => {
             let Some(label) = labels.into_iter().next() else {
@@ -137,7 +164,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
                 scale: 1.0,
                 show_printable_area: false,
                 show_margins: false,
-                show_frames: false,
+                show_bounds: false,
             });
             cache.render_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
             let size = [img.width() as usize, img.height() as usize];
@@ -186,9 +213,10 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     editor.canvas.rect = Some(rect);
 
     let template = editor.template().clone();
+    let length_mm = editor.label_length_mm();
     let layout = editor
         .profile()
-        .and_then(|profile| LabelLayout::new(&template, &profile));
+        .and_then(|profile| LabelLayout::with_length(&template, &profile, length_mm));
     let Some(layout) = layout else {
         editor.canvas.mapping = None;
         painter.text(
@@ -216,35 +244,80 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
 
     interact::pointer(ui, &response, &mapping, editor);
     interact::keyboard(ui, editor);
+    if let Some(drag) = response.dnd_release_payload::<FieldDrag>()
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        interact::drop_field(ui, &mapping, editor, pos, &drag.field);
+    }
+    // After the toolbar, the outline and the context menu, which mark the
+    // auto layout hover.
+    auto_layout::update_preview(ui.ctx(), editor);
 
     paint_label(&painter, &mapping, editor, &p);
     paint_overlays(&painter, &mapping, editor, &p);
-    issue_tooltip(&response, &mapping, editor);
+    if !issue_tooltip(&response, &mapping, editor) {
+        layout_hint(&response, &mapping, editor);
+    }
 }
 
 /// Shows the issues of the topmost element with an error under the
-/// pointer as a tooltip.
-fn issue_tooltip(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
+/// pointer as a tooltip. Returns whether it shows.
+fn issue_tooltip(response: &egui::Response, mapping: &Mapping, editor: &Editor) -> bool {
     if editor.canvas.drag.is_some() {
-        return;
+        return false;
     }
     let Some(pos) = response.hover_pos() else {
-        return;
+        return false;
     };
-    let hit = editor
-        .template()
-        .elements
-        .iter()
+    let nodes: Vec<_> = editor.template().walk().collect();
+    let hit = nodes
+        .into_iter()
         .rev()
-        .filter(|e| editor.preview.has_error(&e.id))
-        .find(|e| mapping.frame_rect(&e.frame).contains(pos));
-    let Some(e) = hit else {
-        return;
+        .filter(|n| editor.preview.has_error(&n.element.id))
+        .find(|n| mapping.bounds_rect(&editor.node_bounds(n)).contains(pos));
+    let Some(n) = hit else {
+        return false;
     };
-    let issues: Vec<&Issue> = editor.preview.issues_of(&e.id).collect();
+    let issues: Vec<&Issue> = editor.preview.issues_of(&n.element.id).collect();
     response.clone().on_hover_ui_at_pointer(|ui| {
         crate::issues::list(ui, &issues, 360.0);
     });
+    true
+}
+
+/// Explains at the pointer why the element under it does not move: an
+/// auto-layout parent places it. Shows while hovering it selected and
+/// during a refused drag.
+fn layout_hint(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
+    let id = match editor.canvas.drag.as_ref() {
+        Some(d) if d.kind == DragKind::Blocked => d.original.first().map(|(id, _)| id.clone()),
+        Some(_) => None,
+        None => response
+            .hover_pos()
+            .and_then(|pos| interact::blocked_at(mapping, editor, pos)),
+    };
+    let Some(id) = id else {
+        return;
+    };
+    let t = editor.template();
+    let Some((_, parent)) = resolved::placement(t, &id).placed_by else {
+        return;
+    };
+    response.clone().on_hover_text_at_pointer(format!(
+        "Placed by auto layout in `{parent}`; drag the frame to move it"
+    ));
+}
+
+/// Returns the bounds of `node` as painted: during a drag with a live
+/// render, as the draft laid it out.
+fn painted_bounds(editor: &Editor, node: &Node<'_>) -> Bounds {
+    editor
+        .live
+        .resolved
+        .as_ref()
+        .filter(|_| editor.canvas.is_dragging())
+        .and_then(|r| r.bounds(&node.element.id))
+        .unwrap_or_else(|| editor.node_bounds(node))
 }
 
 fn zoom_and_scroll(
@@ -338,7 +411,7 @@ fn paint_label(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &
     }
 }
 
-fn frame_stroke(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
+fn bounds_stroke(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
     painter.rect_stroke(rect, CornerRadius::ZERO, stroke, StrokeKind::Middle);
 }
 
@@ -361,22 +434,28 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
         .canvas
         .drag
         .as_ref()
-        .filter(|d| d.kind != DragKind::Pan);
+        .filter(|d| !matches!(d.kind, DragKind::Pan | DragKind::Blocked));
     let moving: Vec<&str> = drag
         .map(|d| d.original.iter().map(|(id, _)| id.as_str()).collect())
         .unwrap_or_default();
-    let thin = Stroke::new(1.0, p.frame_outline);
+    let thin = Stroke::new(1.0, p.bounds_outline);
     let error = Stroke::new(1.5, p.error_outline);
-    for e in &template.elements {
-        if moving.contains(&e.id.as_str()) {
+    // Children of a moving frame move with it.
+    let mut moved: Vec<&str> = Vec::new();
+    // Frames around the selection get a dashed outline instead.
+    let context = editor.context_groups();
+    for n in template.walk() {
+        let e = n.element;
+        if moving.contains(&e.id.as_str()) || n.parent.is_some_and(|p| moved.contains(&p)) {
+            moved.push(&e.id);
             continue;
         }
-        let r = mapping.frame_rect(&e.frame);
+        let r = mapping.bounds_rect(&painted_bounds(editor, &n));
         if editor.preview.has_error(&e.id) {
-            // Outside the frame, so a selection outline stays visible.
-            frame_stroke(painter, r.expand(2.0), error);
-        } else if !editor.is_selected(&e.id) {
-            frame_stroke(painter, r, thin);
+            // Outside the bounds, so a selection outline stays visible.
+            bounds_stroke(painter, r.expand(2.0), error);
+        } else if !editor.is_selected(&e.id) && !context.contains(&e.id) {
+            bounds_stroke(painter, r, thin);
         }
     }
 
@@ -389,23 +468,35 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
             paint_selection(painter, mapping, editor, accent, false);
             let r = d.marquee_rect();
             painter.rect_filled(r, CornerRadius::ZERO, p.accent_weak);
-            frame_stroke(painter, r, Stroke::new(1.0, p.accent));
+            bounds_stroke(painter, r, Stroke::new(1.0, p.accent));
         }
         Some(d) => {
-            if let Some((frame, _)) = &d.create {
-                let r = mapping.frame_rect(frame);
+            if let Some((bounds, _)) = &d.create {
+                let r = mapping.bounds_rect(bounds);
                 painter.rect_filled(r, CornerRadius::ZERO, p.accent_weak);
                 painter.extend(dashed_rect(r, accent, 4.0));
             }
         }
-        None => paint_selection(painter, mapping, editor, accent, true),
+        None => {
+            if let Some(f) = editor
+                .canvas
+                .hover_target
+                .as_ref()
+                .and_then(|id| editor.bounds(id))
+            {
+                bounds_stroke(painter, mapping.bounds_rect(&f), Stroke::new(1.0, p.accent));
+            }
+            paint_selection(painter, mapping, editor, accent, true);
+            layout_overlay::paint(painter, mapping, editor, p);
+            auto_layout::paint(painter, mapping, editor, p);
+        }
     }
     if let Some(d) = drag {
         paint_guides(painter, mapping, d, p);
     }
 }
 
-/// Paints dragged frames; without a live render their content follows
+/// Paints dragged bounds; without a live render their content follows
 /// the pointer, cut from the current preview texture.
 fn paint_moving(
     painter: &egui::Painter,
@@ -420,14 +511,18 @@ fn paint_moving(
         for ((_, now), (_, before)) in drag.current.iter().zip(&drag.original) {
             painter.image(
                 tex.id(),
-                mapping.frame_rect(now),
-                mapping.frame_uv(before),
+                mapping.bounds_rect(now),
+                mapping.bounds_uv(before),
                 Color32::from_white_alpha(170),
             );
         }
     }
-    for (_, frame) in &drag.current {
-        frame_stroke(painter, mapping.frame_rect(frame), accent);
+    // The live draft places auto-layout children where the layout puts
+    // them, which need not follow the pointer.
+    let live = editor.live.resolved.as_ref();
+    for (id, bounds) in &drag.current {
+        let f = live.and_then(|r| r.bounds(id)).unwrap_or(*bounds);
+        bounds_stroke(painter, mapping.bounds_rect(&f), accent);
     }
 }
 
@@ -438,19 +533,26 @@ fn paint_selection(
     accent: Stroke,
     handles: bool,
 ) {
-    let template = editor.template();
+    // Frames around the selection, dashed and fainter than the selection:
+    // they show which frame the next clicks stay in.
+    let context = Stroke::new(1.0, accent.color.gamma_multiply(0.7));
+    for id in editor.context_groups() {
+        if let Some(f) = editor.bounds(&id) {
+            painter.extend(dashed_rect(mapping.bounds_rect(&f), context, 3.0));
+        }
+    }
     for id in &editor.selection {
-        if let Some(e) = template.element(id) {
-            frame_stroke(painter, mapping.frame_rect(&e.frame), accent);
+        if let Some(f) = editor.bounds(id) {
+            bounds_stroke(painter, mapping.bounds_rect(&f), accent);
         }
     }
     if !handles {
         return;
     }
     if let [id] = editor.selection.as_slice()
-        && let Some(e) = template.element(id)
+        && let Some(f) = editor.bounds(id)
     {
-        let r = mapping.frame_rect(&e.frame);
+        let r = mapping.bounds_rect(&f);
         for h in Handle::ALL {
             let hr = Rect::from_center_size(h.pos(r), Vec2::splat(HANDLE_SIZE));
             // White in both themes: handles sit on the tape, not on the panel.

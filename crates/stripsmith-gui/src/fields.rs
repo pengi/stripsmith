@@ -23,10 +23,9 @@ pub struct RenamePrompt {
 /// Returns ids of elements whose template strings reference `name`.
 /// Elements with invalid placeholder syntax count as not using it.
 pub fn elements_using(t: &Template, name: &str) -> Vec<String> {
-    t.elements
-        .iter()
-        .filter(|e| element_placeholders(e).is_ok_and(|names| names.contains(name)))
-        .map(|e| e.id.clone())
+    t.walk()
+        .filter(|n| element_placeholders(n.element).is_ok_and(|names| names.contains(name)))
+        .map(|n| n.element.id.clone())
         .collect()
 }
 
@@ -67,7 +66,7 @@ pub fn rename_commands(t: &Template, old: &str, new: &str, placeholders: bool) -
     if !placeholders {
         return commands;
     }
-    for e in &t.elements {
+    for e in t.walk().map(|n| n.element) {
         let mut properties = Map::new();
         for (key, source) in e.kind.template_strings() {
             let renamed = rename_placeholder(source, old, new);

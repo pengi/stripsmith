@@ -55,7 +55,9 @@ pub use printing::{
     print, printer_tape, start, state_name, status, tape_check, tape_set, tape_show,
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
-pub use stripsmith_render::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
+pub use stripsmith_render::{
+    BarcodeFacts, ElementBounds, ElementFacts, FactsKind, MeasuredLabel, QrFacts, TextFacts,
+};
 pub use tapes::{list_tapes, parse_tapes, tape_products, tapes_path};
 pub use target::Target;
 pub use workspace::{

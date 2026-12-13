@@ -35,7 +35,7 @@
     {
       "id": "rect-1",
       "name": "Frame",
-      "frame": {
+      "bounds": {
         "x": 0.0,
         "y": 0.0,
         "w": 50.0,
@@ -43,7 +43,7 @@
         "rotation": "r0"
       },
       "kind": {
-        "type": "rect",
+        "type": "frame",
         "stroke_mm": 0.3,
         "fill": false,
         "corner_radius_mm": 1.0
@@ -51,7 +51,7 @@
     },
     {
       "id": "qr-1",
-      "frame": {
+      "bounds": {
         "x": 0.5,
         "y": 0.4,
         "w": 9.0,
@@ -67,7 +67,7 @@
     {
       "id": "text-1",
       "name": "Name",
-      "frame": {
+      "bounds": {
         "x": 11.0,
         "y": 0.9,
         "w": 37.0,

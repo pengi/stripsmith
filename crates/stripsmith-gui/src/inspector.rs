@@ -11,8 +11,8 @@ use std::ops::RangeInclusive;
 use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use stripsmith_model::{
-    Command, DeviceProfile, Element, ElementKind, Frame, LabelLength, Margins, Requirements,
-    Rotation, Template, device_profiles, resolutions,
+    Command, DeviceProfile, Element, ElementKind, LabelLength, Margins, Requirements, Template,
+    device_profiles, resolutions,
 };
 
 use stripsmith_app::DocId;
@@ -24,13 +24,16 @@ use crate::fields::{self, RenamePrompt};
 use crate::fonts::{self, FontsState};
 use crate::from_printer::PrinterView;
 use crate::issues;
+use crate::layout_form;
+use crate::outline;
 use crate::products::{self, ProductsState};
 use crate::properties;
+use crate::resolved;
 use crate::state::{Editor, round_mm};
 use crate::theme;
 
 /// Width of the inspector panel, points.
-pub const WIDTH: f32 = 284.0;
+pub const WIDTH: f32 = 304.0;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Buffered {
@@ -64,6 +67,8 @@ pub struct InspectorState {
     pub printer: PrinterView,
     /// The user clicked "Tape from printer"; the app takes the request.
     pub tape_from_printer: bool,
+    /// The auto layout section shows the padding per side.
+    pub padding_expanded: bool,
 }
 
 impl Default for InspectorState {
@@ -74,6 +79,7 @@ impl Default for InspectorState {
             scale_on_width_change: true,
             printer: PrinterView::default(),
             tape_from_printer: false,
+            padding_expanded: false,
         }
     }
 }
@@ -132,7 +138,7 @@ impl InspectorState {
 
 /// Collects commands during one inspector pass.
 pub(crate) struct Form<'a> {
-    state: &'a mut InspectorState,
+    pub state: &'a mut InspectorState,
     /// Commands of discrete edits (combo boxes, checkboxes), applied after
     /// the pass, each as its own undo step.
     pub immediate: Vec<Command>,
@@ -153,6 +159,8 @@ pub(crate) struct Form<'a> {
     pub preview: &'a PreviewCache,
     /// Printer resolution across the tape, dots per inch.
     pub dpi: Option<u32>,
+    /// Element to select instead of the current selection.
+    pub select: Option<String>,
 }
 
 impl Form<'_> {
@@ -195,6 +203,50 @@ impl Form<'_> {
         if r.changed() {
             let v = round_mm(v);
             self.state.store(id, Buffered::Num(v), make(v));
+        }
+        self.state.touch(id, r.dragged() || r.has_focus());
+        r
+    }
+
+    /// Shows a length field in mm for an optional value; 0 stands for no
+    /// value and shows as "none".
+    pub fn optional_number(
+        &mut self,
+        ui: &mut Ui,
+        key: impl Hash + std::fmt::Debug,
+        model: Option<f64>,
+        speed: f64,
+        make: impl FnOnce(Option<f64>) -> Command,
+    ) -> egui::Response {
+        let id = Self::key_id(key);
+        let mut v = match self.state.buffered(id) {
+            Some(Buffered::Num(v)) => *v,
+            _ => model.unwrap_or(0.0),
+        };
+        let r = ui.add(
+            DragValue::new(&mut v)
+                .range(0.0..=1000.0)
+                .speed(speed)
+                .custom_formatter(|v, _| {
+                    if v == 0.0 {
+                        "none".to_owned()
+                    } else {
+                        format!("{} mm", round_mm(v))
+                    }
+                })
+                .custom_parser(|s| {
+                    let s = s.trim().trim_end_matches("mm").trim();
+                    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+                        Some(0.0)
+                    } else {
+                        s.parse().ok()
+                    }
+                }),
+        );
+        if r.changed() {
+            let v = round_mm(v);
+            self.state
+                .store(id, Buffered::Num(v), make((v > 0.0).then_some(v)));
         }
         self.state.touch(id, r.dragged() || r.has_focus());
         r
@@ -268,13 +320,14 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         embed_fonts: false,
         preview,
         dpi: profile.as_ref().map(|p| p.dpi_y),
+        select: None,
     };
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| match selection.as_slice() {
             [] => template_section(ui, &mut form, &template, profile.as_ref(), &embedded),
             [id] => match template.element(id) {
-                Some(e) => element_section(ui, &mut form, e),
+                Some(e) => element_section(ui, &mut form, &template, e),
                 None => {
                     ui.label("No element selected");
                 }
@@ -291,6 +344,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         replace_image,
         action,
         embed_fonts,
+        select,
         ..
     } = form;
     let finished = editor.inspector.take_finished();
@@ -313,6 +367,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     if embed_fonts {
         fonts::embed(editor);
     }
+    if let Some(id) = select {
+        editor.select(&id, false);
+    }
 }
 
 /// Shows rotate, z-order, duplicate and delete for the selection.
@@ -330,24 +387,13 @@ fn arrange_section(ui: &mut Ui, form: &mut Form<'_>) {
     });
 }
 
-fn kind_icon(kind: &ElementKind) -> &'static str {
-    match kind {
-        ElementKind::Text(_) => icon::TEXT_T,
-        ElementKind::Barcode(_) => icon::BARCODE,
-        ElementKind::Qr(_) => icon::QR_CODE,
-        ElementKind::Image(_) => icon::IMAGE,
-        ElementKind::Rect(_) => icon::RECTANGLE,
-        ElementKind::Line(_) => icon::LINE_SEGMENT,
-    }
-}
-
 fn kind_name(kind: &ElementKind) -> &'static str {
     match kind {
         ElementKind::Text(_) => "Text",
         ElementKind::Barcode(_) => "Barcode",
         ElementKind::Qr(_) => "QR code",
         ElementKind::Image(_) => "Image",
-        ElementKind::Rect(_) => "Rectangle",
+        ElementKind::Frame(_) => "Frame",
         ElementKind::Line(_) => "Line",
     }
 }
@@ -366,12 +412,28 @@ pub(crate) fn grid(id: &str) -> Grid {
         .min_col_width(72.0)
 }
 
-fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
+fn element_section(ui: &mut Ui, form: &mut Form<'_>, t: &Template, e: &Element) {
     let p = theme::current(ui);
+    let parent = t.parent_of(&e.id).ok().flatten();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(kind_icon(&e.kind)).size(18.0).color(p.accent));
+        ui.label(
+            RichText::new(outline::element_icon(e))
+                .size(18.0)
+                .color(p.accent),
+        );
         ui.label(RichText::new(kind_name(&e.kind)).family(theme::semibold()));
         ui.label(RichText::new(&e.id).color(p.text_weak).small());
+        if let Some(parent) = parent {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let tip = format!("Select parent frame `{}`", resolved::display_name(parent));
+                if ui
+                    .add(theme::IconButton::new(icon::ARROW_ELBOW_LEFT_UP, &tip))
+                    .clicked()
+                {
+                    form.select = Some(parent.id.clone());
+                }
+            });
+        }
     });
     // Barcodes and QR codes show their issues under the data field.
     if !matches!(e.kind, ElementKind::Barcode(_) | ElementKind::Qr(_)) {
@@ -380,12 +442,6 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
     }
     ui.add_space(6.0);
     let id = e.id.clone();
-    let f = e.frame;
-    let set_frame = |frame: Frame| Command::SetFrame {
-        id: id.clone(),
-        frame,
-    };
-
     theme::section_heading(ui, "Element");
     grid("element-grid").show(ui, |ui| {
         let label = row_label(ui, "Name");
@@ -403,49 +459,8 @@ fn element_section(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
         ui.end_row();
     });
 
-    theme::section_heading(ui, "Frame");
-    grid("frame-grid").show(ui, |ui| {
-        let label = row_label(ui, "Position");
-        ui.horizontal(|ui| {
-            form.number(ui, ("x", &id), f.x, -1000.0..=1000.0, 0.1, " mm", |v| {
-                set_frame(Frame { x: v, ..f })
-            })
-            .labelled_by(label);
-            form.number(ui, ("y", &id), f.y, -100.0..=100.0, 0.1, " mm", |v| {
-                set_frame(Frame { y: v, ..f })
-            })
-            .labelled_by(label);
-        });
-        ui.end_row();
-        let label = row_label(ui, "Size");
-        ui.horizontal(|ui| {
-            form.number(ui, ("w", &id), f.w, 0.1..=1000.0, 0.1, " mm", |v| {
-                set_frame(Frame { w: v, ..f })
-            })
-            .labelled_by(label);
-            form.number(ui, ("h", &id), f.h, 0.1..=100.0, 0.1, " mm", |v| {
-                set_frame(Frame { h: v, ..f })
-            })
-            .labelled_by(label);
-        });
-        ui.end_row();
-        let label = row_label(ui, "Rotation");
-        let mut rot = f.rotation;
-        egui::ComboBox::from_id_salt(("rotation", &id))
-            .selected_text(rotation_text(rot))
-            .show_ui(ui, |ui| {
-                for r in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
-                    ui.selectable_value(&mut rot, r, rotation_text(r));
-                }
-            })
-            .response
-            .labelled_by(label);
-        if rot != f.rotation {
-            form.immediate.push(set_frame(Frame { rotation: rot, ..f }));
-        }
-        ui.end_row();
-    });
-
+    layout_form::position_size_section(ui, form, t, e);
+    layout_form::auto_layout_section(ui, form, e);
     properties::show(ui, form, e);
     ui.add_space(6.0);
     arrange_section(ui, form);
@@ -526,15 +541,6 @@ fn resolution_combo(ui: &mut Ui, current: u32, outline: Option<egui::Color32>) -
     (sel != current).then_some(sel)
 }
 
-fn rotation_text(r: Rotation) -> &'static str {
-    match r {
-        Rotation::R0 => "0°",
-        Rotation::R90 => "90°",
-        Rotation::R180 => "180°",
-        Rotation::R270 => "270°",
-    }
-}
-
 fn template_section(
     ui: &mut Ui,
     form: &mut Form<'_>,
@@ -586,7 +592,7 @@ fn template_section(
     }
     ui.add_space(4.0);
     ui.checkbox(&mut form.state.scale_on_width_change, "Scale layout")
-        .on_hover_text("Scales frames and font sizes with the printable height");
+        .on_hover_text("Scales bounds and font sizes with the printable height");
 
     theme::section_heading_icon(ui, "Resolution", warnings.resolution.as_ref());
     if let Some(dpi) = resolution_combo(ui, t.dpi, warnings.resolution_outline) {
@@ -600,6 +606,11 @@ fn template_section(
     }
 
     theme::section_heading(ui, "Length");
+    let length_mm = form
+        .preview
+        .resolved
+        .as_ref()
+        .map_or_else(|| t.label_length_mm(), |r| r.length_mm);
     grid("length-grid").show(ui, |ui| {
         row_label(ui, "Mode");
         let fixed = matches!(t.length, LabelLength::Fixed { .. });
@@ -611,7 +622,7 @@ fn template_section(
         if fixed_sel != fixed {
             let length = if fixed_sel {
                 LabelLength::Fixed {
-                    mm: round_mm(t.label_length_mm()),
+                    mm: round_mm(length_mm),
                 }
             } else {
                 LabelLength::Auto { min_mm: 0.0 }
@@ -637,6 +648,11 @@ fn template_section(
                     }
                 })
                 .labelled_by(label);
+                ui.end_row();
+                let label = row_label(ui, "Current");
+                ui.label(format!("{length_mm:.1} mm"))
+                    .on_hover_text("Length with the shown data row")
+                    .labelled_by(label);
             }
         }
         ui.end_row();

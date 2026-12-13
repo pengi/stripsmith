@@ -1,17 +1,19 @@
-//! Live re-render of the label while frames are dragged.
+//! Live re-render of the label while bounds are dragged.
 //!
-//! A drag renders an edited copy of the template, whose frames follow the
-//! pointer, with the document's assets and embedded fonts
+//! A drag renders an edited copy of the template, the drag's commands
+//! applied, with the document's assets and embedded fonts
 //! (`Workspace::render_template`); the document changes only when the drag
-//! ends.
+//! ends, by the same commands. The draft's resolved layout places the
+//! outlines while the drag runs.
 
 use std::time::Instant;
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use stripsmith_model::{Frame, Template};
+use stripsmith_model::{Command, Template};
 use stripsmith_render::PreviewOptions;
 
 use crate::mapping::LabelLayout;
+use crate::resolved::Resolved;
 use crate::state::Editor;
 
 /// Render time of the document below which drags re-render live, ms.
@@ -20,11 +22,13 @@ pub const LIVE_LIMIT_MS: f32 = 15.0;
 /// Draft render of a drag in progress.
 #[derive(Default)]
 pub struct LiveRender {
-    /// Frames of the last draft render.
-    frames: Vec<(String, Frame)>,
+    /// Commands of the last draft render.
+    commands: Vec<Command>,
     /// Preview of the draft with its layout, which differs from the
     /// document's when the drag changes an automatic label length.
     pub texture: Option<(TextureHandle, LabelLayout)>,
+    /// Length and element bounds of the draft render.
+    pub resolved: Option<Resolved>,
     /// Live rendering failed or ran too slow during this drag.
     off: bool,
 }
@@ -41,46 +45,54 @@ impl LiveRender {
     }
 }
 
-/// Returns the template with the drag's frames applied; `None` when an
-/// element no longer exists.
-fn draft(template: &Template, frames: &[(String, Frame)]) -> Option<Template> {
+/// Returns the template with `commands` applied; `None` when one fails,
+/// e.g. because an element no longer exists.
+fn draft(template: &Template, commands: &[Command]) -> Option<Template> {
     let mut t = template.clone();
-    for (id, frame) in frames {
-        t.elements.iter_mut().find(|e| e.id == *id)?.frame = *frame;
+    for c in commands {
+        c.apply(&mut t).ok()?;
     }
     Some(t)
 }
 
-/// Renders the drag's frames into the draft preview when the document
-/// renders fast enough. Returns whether a live preview is showing.
-pub fn update(ctx: &egui::Context, editor: &mut Editor, frames: &[(String, Frame)]) -> bool {
+/// Renders the document with the drag's `commands` applied into the draft
+/// preview when the document renders fast enough. Returns whether a live
+/// preview is showing.
+pub fn update(ctx: &egui::Context, editor: &mut Editor, commands: &[Command]) -> bool {
     let fast = editor
         .preview
         .render_ms
         .is_some_and(|ms| ms < LIVE_LIMIT_MS);
-    if editor.live.off || !fast || editor.live.frames == frames {
+    if editor.live.off || !fast || editor.live.commands == commands {
         return editor.live.is_showing();
     }
     let started = Instant::now();
-    let Some(template) = draft(editor.template(), frames) else {
+    let Some(template) = draft(editor.template(), commands) else {
         editor.live.off = true;
         return editor.live.is_showing();
     };
-    editor.live.frames = frames.to_vec();
+    editor.live.commands = commands.to_vec();
     let data = editor.data.selected_data();
-    let layout = editor
-        .profile()
-        .and_then(|profile| LabelLayout::new(&template, &profile));
+    let profile = editor.profile();
     let label = editor.ws().render_template(&editor.doc, &template, &data);
-    let (Ok(label), Some(layout)) = (label, layout) else {
+    let layout = label
+        .as_ref()
+        .ok()
+        .zip(profile.as_ref())
+        .and_then(|(l, p)| {
+            LabelLayout::with_length(&template, p, l.length_mm)
+                .map(|layout| (layout, Resolved::from_render(&template, l, p)))
+        });
+    let (Ok(label), Some((layout, resolved))) = (label, layout) else {
         editor.live.off = true;
         return editor.live.is_showing();
     };
+    editor.live.resolved = Some(resolved);
     let img = label.preview(&PreviewOptions {
         scale: 1.0,
         show_printable_area: false,
         show_margins: false,
-        show_frames: false,
+        show_bounds: false,
     });
     let size = [img.width() as usize, img.height() as usize];
     let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
@@ -105,21 +117,24 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, frames: &[(String, Frame
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stripsmith_model::{ElementKind, RectProps};
+    use stripsmith_model::{Bounds, ElementKind, FrameProps};
 
     #[test]
-    fn draft_moves_frames_and_rejects_unknown_ids() {
+    fn draft_applies_commands_and_rejects_unknown_ids() {
         let mut t = stripsmith_app::new_template("t", 12.0, 180);
-        t.elements.push(stripsmith_model::Element {
-            id: "rect-1".into(),
-            name: None,
-            frame: Frame::new(0.0, 0.0, 5.0, 5.0),
-            kind: ElementKind::Rect(RectProps::default()),
-        });
-        let moved = Frame::new(3.0, 1.0, 5.0, 5.0);
-        let d = draft(&t, &[("rect-1".into(), moved)]).unwrap();
-        assert_eq!(d.elements[0].frame, moved);
-        assert_eq!(t.elements[0].frame, Frame::new(0.0, 0.0, 5.0, 5.0));
-        assert!(draft(&t, &[("nope".into(), moved)]).is_none());
+        t.elements.push(stripsmith_model::Element::new(
+            "rect-1",
+            Bounds::new(0.0, 0.0, 5.0, 5.0),
+            ElementKind::Frame(FrameProps::rectangle()),
+        ));
+        let moved = Bounds::new(3.0, 1.0, 5.0, 5.0);
+        let set = |id: &str| Command::SetBounds {
+            id: id.into(),
+            bounds: moved,
+        };
+        let d = draft(&t, &[set("rect-1")]).unwrap();
+        assert_eq!(d.elements[0].bounds, moved);
+        assert_eq!(t.elements[0].bounds, Bounds::new(0.0, 0.0, 5.0, 5.0));
+        assert!(draft(&t, &[set("nope")]).is_none());
     }
 }

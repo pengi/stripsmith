@@ -24,7 +24,7 @@ pub enum RenderError {
 /// Stable identifier of a render issue; serialized in snake_case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RenderIssueCode {
-    /// Text does not fit its frame and is clipped.
+    /// Text does not fit its bounds and is clipped.
     TextOverflow,
     /// Requested font family is not installed or embedded.
     UnknownFontFamily,
@@ -38,7 +38,7 @@ pub enum RenderIssueCode {
     NoFonts,
     /// Barcode or QR data cannot be encoded.
     InvalidBarcodeData,
-    /// Barcode or QR code needs more dots than the frame has.
+    /// Barcode or QR code needs more dots than its bounds have.
     BarcodeTooSmall,
     /// QR code modules or barcode bars are one dot wide; such codes scan
     /// poorly.
@@ -47,10 +47,12 @@ pub enum RenderIssueCode {
     MissingAsset,
     /// Image asset cannot be decoded.
     InvalidImage,
-    /// Element frame is too large to rasterise.
+    /// Element bounds are too large to rasterise.
     ElementTooLarge,
     /// Label is shorter than the device produces.
     LabelTooShort,
+    /// Resolved bounds of an element leave the printable area.
+    OutsidePrintableArea,
 }
 
 impl RenderIssueCode {
@@ -70,6 +72,7 @@ impl RenderIssueCode {
             RenderIssueCode::InvalidImage => "invalid_image",
             RenderIssueCode::ElementTooLarge => "element_too_large",
             RenderIssueCode::LabelTooShort => "label_too_short",
+            RenderIssueCode::OutsidePrintableArea => "outside_printable_area",
         }
     }
 
@@ -81,6 +84,7 @@ impl RenderIssueCode {
             | RenderIssueCode::MissingAsset
             | RenderIssueCode::InvalidImage
             | RenderIssueCode::ElementTooLarge
+            | RenderIssueCode::OutsidePrintableArea
             | RenderIssueCode::NoFonts => Severity::Error,
             RenderIssueCode::TextOverflow
             | RenderIssueCode::UnknownFontFamily

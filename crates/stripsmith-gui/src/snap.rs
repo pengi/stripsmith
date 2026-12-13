@@ -1,13 +1,13 @@
-//! Snapping of moved, resized and created frames to the printable area and
+//! Snapping of moved, resized and created bounds to the printable area and
 //! to other elements. Works in mm; the caller converts the screen-pixel
 //! threshold.
 
-use stripsmith_model::{Frame, LabelLength, Template};
+use stripsmith_model::{Bounds, LabelLength, Node, Template};
 
 /// Pointer distance within which an edge or centre snaps, screen points.
 pub const SNAP_POINTS: f32 = 6.0;
 
-/// Positions frames snap to, mm.
+/// Positions bounds snap to, mm.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Targets {
     /// Vertical lines (x positions).
@@ -19,8 +19,14 @@ pub struct Targets {
 /// Returns the snap targets: the printable area's top, centre and bottom,
 /// the leading margin edge (x = 0), with a fixed length the trailing margin
 /// edge and the content centre, and the edges and centres of all elements
-/// not in `exclude`.
-pub fn targets(template: &Template, printable_h: f64, exclude: &[String]) -> Targets {
+/// at their `bounds` in label coordinates, except those in `exclude` and
+/// their descendants.
+pub fn targets(
+    template: &Template,
+    printable_h: f64,
+    exclude: &[String],
+    bounds: impl Fn(&Node<'_>) -> Bounds,
+) -> Targets {
     let mut t = Targets {
         xs: vec![0.0],
         ys: vec![0.0, printable_h / 2.0, printable_h],
@@ -30,11 +36,14 @@ pub fn targets(template: &Template, printable_h: f64, exclude: &[String]) -> Tar
     {
         t.xs.extend([len / 2.0, len]);
     }
-    for e in &template.elements {
-        if exclude.contains(&e.id) {
+    let mut excluded: Vec<&str> = Vec::new();
+    for n in template.walk() {
+        let id = n.element.id.as_str();
+        if exclude.iter().any(|x| x == id) || n.parent.is_some_and(|p| excluded.contains(&p)) {
+            excluded.push(id);
             continue;
         }
-        let f = &e.frame;
+        let f = bounds(&n);
         t.xs.extend([f.x, f.x + f.w / 2.0, f.right()]);
         t.ys.extend([f.y, f.y + f.h / 2.0, f.bottom()]);
     }
@@ -73,9 +82,9 @@ pub fn span_points(start: f64, len: f64) -> [f64; 3] {
     [start, start + len / 2.0, start + len]
 }
 
-/// Returns the bounding box of frames as `(x, y, w, h)`.
-pub fn bounds<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> Option<(f64, f64, f64, f64)> {
-    let mut it = frames.into_iter();
+/// Returns the box enclosing `bounds` as `(x, y, w, h)`.
+pub fn enclosing<'a>(bounds: impl IntoIterator<Item = &'a Bounds>) -> Option<(f64, f64, f64, f64)> {
+    let mut it = bounds.into_iter();
     let first = it.next()?;
     let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.right(), first.bottom());
     for f in it {

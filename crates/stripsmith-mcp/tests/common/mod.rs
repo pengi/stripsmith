@@ -89,8 +89,8 @@ pub fn text_and_rect() -> Value {
          "kind": {"type": "text", "content": "{{ x }}",
                   "font": {"family": "DejaVu Sans"},
                   "size": {"mode": "points", "pt": 12}},
-         "frame": {"x": 0, "y": 0, "w": 20, "h": 8}},
-        {"op": "add_element", "kind": {"type": "rect"},
-         "frame": {"x": 22, "y": 0, "w": 6, "h": 6}}
+         "bounds": {"x": 0, "y": 0, "w": 20, "h": 8}},
+        {"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
+         "bounds": {"x": 22, "y": 0, "w": 6, "h": 6}}
     ])
 }

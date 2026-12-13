@@ -40,7 +40,7 @@ async fn print_tools_need_allow_print() {
     assert_eq!(ann.destructive_hint, Some(true));
     assert_eq!(ann.open_world_hint, Some(true));
     let apply = tools.iter().find(|t| t.name == "apply_commands").unwrap();
-    assert!(apply.description.as_deref().unwrap().contains("set_frame"));
+    assert!(apply.description.as_deref().unwrap().contains("set_bounds"));
 }
 
 #[tokio::test]
@@ -60,7 +60,7 @@ async fn design_preview_save_open_roundtrip() {
             json!({"doc": doc, "commands": text_and_rect()}),
         )
         .await;
-    assert_eq!(applied["new_element_ids"], json!(["text-1", "rect-1"]));
+    assert_eq!(applied["new_element_ids"], json!(["text-1", "frame-1"]));
     assert_eq!(applied["revision"], 1);
 
     // The documented command examples must stay valid.
@@ -80,7 +80,7 @@ async fn design_preview_save_open_roundtrip() {
     h.ok(
         "apply_commands",
         json!({"doc": doc, "commands": [
-            {"op":"set_frame","id":"text-1","frame":{"x":2,"y":1,"w":40,"h":6,"rotation":"r0"}},
+            {"op":"set_bounds","id":"text-1","bounds":{"x":2,"y":1,"w":40,"h":6,"rotation":"r0"}},
             {"op":"update_element","id":"text-1","properties":{"content":"New","align_h":"center"}}
         ]}),
     )
@@ -185,8 +185,8 @@ async fn errors_are_tool_errors() {
         .err(
             "apply_commands",
             json!({"doc": doc, "commands": [
-                {"op": "add_element", "kind": {"type": "rect"},
-                 "frame": {"x": 0, "y": 0, "w": 5, "h": 5}},
+                {"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
+                 "bounds": {"x": 0, "y": 0, "w": 5, "h": 5}},
                 {"op": "remove_element", "id": "nope"}
             ]}),
         )
@@ -324,4 +324,80 @@ async fn resolution_parity() {
         .err("new_template", json!({"tape_width_mm": 12, "dpi": 200}))
         .await;
     assert_eq!(msg, "[mcp error]: Unsupported dpi 200, expected 180 or 360");
+}
+
+#[tokio::test]
+async fn measure_labels_resolves_layout_per_row() {
+    let h = start(ServerOptions::default()).await;
+    let doc = h
+        .ok("new_template", json!({"tape_width_mm": 12.0, "name": "t"}))
+        .await["doc"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let commands = json!([
+        {"op": "add_field", "field": {"name": "x", "required": true}},
+        {"op": "set_length", "length": {"mode": "auto", "min_mm": 0}},
+        {"op": "add_element",
+         "kind": {"type": "frame", "layout": {"direction": "horizontal", "gap_mm": 1.5}},
+         "bounds": {"x": 1, "y": 1, "w": 10, "h": 6}},
+        {"op": "add_element", "parent": "frame-1",
+         "kind": {"type": "text", "content": "{{ x }}",
+                  "font": {"family": "DejaVu Sans"},
+                  "size": {"mode": "points", "pt": 12}},
+         "bounds": {"x": 0, "y": 0, "w": 20, "h": 5}},
+        {"op": "add_element", "parent": "frame-1", "kind": {"type": "frame", "stroke_mm": 0.3},
+         "bounds": {"x": 0, "y": 0, "w": 3, "h": 3}},
+        {"op": "set_sizing", "id": "frame-1",
+         "sizing": {"width": {"mode": "hug"}, "height": {"mode": "hug"}}},
+        {"op": "set_sizing", "id": "text-1",
+         "sizing": {"width": {"mode": "hug"}, "height": {"mode": "hug"}}}
+    ]);
+    h.ok("apply_commands", json!({"doc": doc, "commands": commands}))
+        .await;
+
+    let out = h
+        .ok(
+            "measure_labels",
+            json!({"doc": doc, "rows": [{"x": "Hi"}, {"x": "Hello world"}, {}]}),
+        )
+        .await;
+    let labels = out["labels"].as_array().unwrap();
+    assert_eq!(labels.len(), 3);
+    let bounds = |row: &Value, id: &str| {
+        row["bounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["element_id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let f = |v: &Value| v.as_f64().unwrap();
+    for label in &labels[..2] {
+        let (group, text, rect) = (
+            bounds(label, "frame-1"),
+            bounds(label, "text-1"),
+            bounds(label, "frame-2"),
+        );
+        assert_eq!((f(&group["x"]), f(&text["x"])), (1.0, 1.0));
+        assert!((f(&rect["x"]) - (f(&text["x"]) + f(&text["w"]) + 1.5)).abs() < 1e-9);
+        // Default margins 2 mm each side.
+        assert!((f(&label["length_mm"]) - (4.0 + 1.0 + f(&group["w"]))).abs() < 1e-9);
+    }
+    assert!(f(&labels[1]["length_mm"]) > f(&labels[0]["length_mm"]));
+    assert_eq!(labels[2]["row"], 3);
+    assert!(labels[2].get("length_mm").is_none());
+    assert!(
+        labels[2]["error"].as_str().unwrap().starts_with('['),
+        "{}",
+        labels[2]["error"]
+    );
+
+    // The preview renders the same length.
+    let preview = h
+        .call("render_preview", json!({"doc": doc, "data": {"x": "Hi"}}))
+        .await;
+    let info: Value = serde_json::from_str(&text(&preview)).unwrap();
+    assert_eq!(info["length_mm"], labels[0]["length_mm"]);
 }

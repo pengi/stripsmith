@@ -29,7 +29,7 @@ use stripsmith_gui::products::Outlines;
 use stripsmith_gui::status_worker::StatusUpdate;
 use stripsmith_gui::theme::palette;
 use stripsmith_gui::toasts::Level;
-use stripsmith_model::{Color, Command, ElementKind, Field, FontRef, Frame, TapeSpec, TextProps};
+use stripsmith_model::{Bounds, Color, Command, ElementKind, Field, FontRef, TapeSpec, TextProps};
 use stripsmith_printer::{PrinterState, PrinterUri, ProbeResult, ProbeSource};
 
 const CHILD: &str = "STRIPSMITH_GUI_TEST_CHILD";
@@ -108,10 +108,11 @@ fn app_with_rows_themed(rows: usize, theme: ThemePreference) -> Harness<'static,
                 },
                 ..TextProps::default()
             }),
-            frame: Frame::new(0.0, 0.0, 20.0, 6.0),
+            bounds: Bounds::new(0.0, 0.0, 20.0, 6.0),
             name: None,
             id: None,
             index: None,
+            parent: None,
         },
     ]));
     let data: Vec<Row> = (1..=rows)

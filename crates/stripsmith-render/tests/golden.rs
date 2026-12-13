@@ -95,7 +95,7 @@ fn golden_sample_12mm() {
         scale: 4.0,
         show_printable_area: true,
         show_margins: true,
-        show_frames: false,
+        show_bounds: false,
     };
     assert_eq!(check("sample_12mm", &t, opts), []);
 }
@@ -125,7 +125,7 @@ fn golden_fit_text_9mm() {
         scale: 4.0,
         show_printable_area: true,
         show_margins: true,
-        show_frames: false,
+        show_bounds: false,
     };
     let codes = check("fit_text_9mm", &template("fit_text_9mm"), opts);
     assert_eq!(codes, [RenderIssueCode::TextOverflow]);
@@ -150,14 +150,14 @@ fn golden_issues_12mm() {
 }
 
 #[test]
-fn frame_overlay_outlines_empty_elements() {
+fn bounds_overlay_outlines_empty_elements() {
     // An image without an asset draws nothing.
     let t: Template = serde_json::from_value(serde_json::json!({
-        "name": "frames",
+        "name": "bounds",
         "tape": {"width_mm": 12.0, "media": "laminated",
                  "tape_color": "white", "text_color": "black"},
         "length": {"mode": "fixed", "mm": 30.0},
-        "elements": [{"id": "image-1", "frame": {"x": 5, "y": 2, "w": 6, "h": 4},
+        "elements": [{"id": "image-1", "bounds": {"x": 5, "y": 2, "w": 6, "h": 4},
                       "kind": {"type": "image", "asset": ""}}]
     }))
     .unwrap();
@@ -168,18 +168,18 @@ fn frame_overlay_outlines_empty_elements() {
     let label = renderer
         .render(&t, &Map::new(), &profile, &resources())
         .unwrap();
-    assert_eq!(label.frames.len(), 1);
+    assert_eq!(label.bounds.len(), 1);
 
     let plain = label.preview(&PreviewOptions::default());
-    let framed = label.preview(&PreviewOptions {
-        show_frames: true,
+    let outlined = label.preview(&PreviewOptions {
+        show_bounds: true,
         ..PreviewOptions::default()
     });
     let white = Rgba([255, 255, 255, 255]);
     assert!(plain.pixels().all(|p| *p == white), "empty label");
-    // Frame edges at x = (2 + 5) mm and (2 + 11) mm along the tape.
+    // Bounds edges at x = (2 + 5) mm and (2 + 11) mm along the tape.
     let px = |mm: f64| (mm * 180.0 / 25.4 * 4.0).round() as u32;
-    let changed: Vec<(u32, u32)> = framed
+    let changed: Vec<(u32, u32)> = outlined
         .enumerate_pixels()
         .filter(|(_, _, p)| **p != white)
         .map(|(x, y, _)| (x, y))
@@ -188,7 +188,7 @@ fn frame_overlay_outlines_empty_elements() {
     let xs = changed.iter().map(|c| c.0);
     assert_eq!(xs.clone().min(), Some(px(7.0)));
     assert_eq!(xs.max(), Some(px(13.0) - 1));
-    let pixel = framed.get_pixel(px(9.0), changed[0].1);
+    let pixel = outlined.get_pixel(px(9.0), changed[0].1);
     assert!(
         pixel[1] > pixel[0] && pixel[1] > pixel[2],
         "green: {pixel:?}"

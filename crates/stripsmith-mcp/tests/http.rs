@@ -43,8 +43,8 @@ async fn http_endpoint_shares_workspace() {
     assert!(!tools.iter().any(|t| t.name == "print_labels"));
 
     let args = json!({"doc": doc, "commands": [
-        {"op": "add_element", "kind": {"type": "rect"},
-         "frame": {"x": 0, "y": 0, "w": 5, "h": 5}}
+        {"op": "add_element", "kind": {"type": "frame", "stroke_mm": 0.3},
+         "bounds": {"x": 0, "y": 0, "w": 5, "h": 5}}
     ]});
     let r = client
         .call_tool(

@@ -5,12 +5,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::placeholders;
-use crate::element::{Element, ElementKind, FontSize, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE};
+use crate::element::{
+    Bounds, Element, ElementKind, FontSize, QR_MAX_MODULE_DOTS, QR_MAX_QUIET_ZONE, Rotation,
+    SizeMode,
+};
 use crate::profile::{DeviceProfile, ceil_mm, floor_mm};
 use crate::tape::{TapeFamily, TapeSpec};
 use crate::template::{LabelLength, Template, is_valid_field_name};
 
-/// Slack for float comparisons against the printable area, in mm. Frames
+/// Slack for float comparisons against the printable area, in mm. Bounds
 /// produced by `convert_to_tape` land on the boundary up to rounding error.
 const EPS_MM: f64 = 1e-6;
 
@@ -75,6 +78,11 @@ pub enum IssueCode {
     HalfCutUnsupported,
     LengthOutOfRange,
     MarginBelowMinimum,
+    /// Children on an element that is not a frame.
+    InvalidNesting,
+    /// Hug on a kind without natural size, or fill outside an auto-layout
+    /// parent: the axis acts as fixed.
+    IneffectiveSizing,
 }
 
 impl IssueCode {
@@ -97,6 +105,8 @@ impl IssueCode {
             IssueCode::HalfCutUnsupported => "half_cut_unsupported",
             IssueCode::LengthOutOfRange => "length_out_of_range",
             IssueCode::MarginBelowMinimum => "margin_below_minimum",
+            IssueCode::InvalidNesting => "invalid_nesting",
+            IssueCode::IneffectiveSizing => "ineffective_sizing",
         }
     }
 }
@@ -206,7 +216,14 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
     let content_len = t.fixed_content_length_mm();
     let field_names: BTreeSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
     let mut seen_ids = BTreeSet::new();
-    for e in &t.elements {
+    // `in_layout[d]`: an element at depth `d` has an auto-layout frame among
+    // its ancestors or is one itself.
+    let mut in_layout: Vec<bool> = Vec::new();
+    for n in t.walk() {
+        let e = n.element;
+        in_layout.truncate(n.depth);
+        let placed = n.depth > 0 && in_layout[n.depth - 1];
+        in_layout.push(placed || e.auto_layout().is_some());
         if !seen_ids.insert(e.id.as_str()) {
             c.error(
                 IssueCode::DuplicateElementId,
@@ -214,8 +231,18 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&TapeSpec>
                 format!("Duplicate element id `{}`", e.id),
             );
         }
-        check_geometry(&mut c, e, printable_h, content_len);
+        let auto_parent = n
+            .parent
+            .and_then(|p| t.element(p))
+            .is_some_and(|p| p.auto_layout().is_some());
+        let geometry = Geometry {
+            placed,
+            hint_w: size_is_hint(e, e.sizing.width.mode, auto_parent),
+            hint_h: size_is_hint(e, e.sizing.height.mode, auto_parent),
+        };
+        check_geometry(&mut c, e, &n.absolute, geometry, printable_h, content_len);
         check_properties(&mut c, e);
+        check_tree(&mut c, e, auto_parent);
         check_placeholders(&mut c, e, &field_names);
     }
 
@@ -346,16 +373,41 @@ fn check_length(c: &mut Collector, t: &Template, profile: &DeviceProfile) {
     }
 }
 
+/// Checks the bounds `f` of `e` in label coordinates.
+/// Which stored bounds of an element are layout hints, replaced at render
+/// time; render checks the resolved bounds.
+#[derive(Clone, Copy)]
+struct Geometry {
+    /// An auto-layout frame among the ancestors replaces x and y.
+    placed: bool,
+    /// Hug or fill replaces the stored width.
+    hint_w: bool,
+    /// Hug or fill replaces the stored height.
+    hint_h: bool,
+}
+
+/// Returns whether `mode` replaces the stored size on an axis. Hug on an
+/// element without natural size and fill outside an auto-layout parent act
+/// as fixed.
+fn size_is_hint(e: &Element, mode: SizeMode, auto_parent: bool) -> bool {
+    match mode {
+        SizeMode::Fixed => false,
+        SizeMode::Hug => e.has_natural_size(),
+        SizeMode::Fill => auto_parent,
+    }
+}
+
 fn check_geometry(
     c: &mut Collector,
     e: &Element,
+    f: &Bounds,
+    g: Geometry,
     printable_h: Option<f64>,
     content_len: Option<f64>,
 ) {
-    let f = &e.frame;
     let id = Some(e.id.as_str());
     let finite = [f.x, f.y, f.w, f.h].iter().all(|v| v.is_finite());
-    if !finite || f.w <= 0.0 || f.h <= 0.0 {
+    if !finite || (!g.hint_w && f.w <= 0.0) || (!g.hint_h && f.h <= 0.0) {
         c.error(
             IssueCode::InvalidSize,
             id,
@@ -368,6 +420,27 @@ fn check_geometry(
         );
         return;
     }
+    if g.placed {
+        return;
+    }
+    let printable_h = printable_h.filter(|_| !g.hint_h);
+    let content_len = content_len.filter(|_| !g.hint_w);
+    if let Some(message) = outside_printable_area(&e.id, f, printable_h, content_len) {
+        c.error(IssueCode::OutsidePrintableArea, id, message);
+    }
+}
+
+/// Returns the [`IssueCode::OutsidePrintableArea`] message for element `id`
+/// with bounds `f` in label coordinates, `None` if the bounds lie inside.
+/// The bottom edge is checked only against a `printable_h` and the right
+/// edge only against a `content_len`. Shared with the renderer, which
+/// checks resolved bounds.
+pub fn outside_printable_area(
+    id: &str,
+    f: &Bounds,
+    printable_h: Option<f64>,
+    content_len: Option<f64>,
+) -> Option<String> {
     let mut outside = Vec::new();
     if f.x < -EPS_MM {
         outside.push(format!("left edge at {} mm", past(f.x, 0.0)));
@@ -393,13 +466,7 @@ fn check_geometry(
             upper(len)
         ));
     }
-    if !outside.is_empty() {
-        c.error(
-            IssueCode::OutsidePrintableArea,
-            id,
-            format!("Outside printable area: `{}` {}", e.id, outside.join(", ")),
-        );
-    }
+    (!outside.is_empty()).then(|| format!("Outside printable area: `{id}` {}", outside.join(", ")))
 }
 
 fn check_properties(c: &mut Collector, e: &Element) {
@@ -428,14 +495,6 @@ fn check_properties(c: &mut Collector, e: &Element) {
                 bad("font weight", f64::from(t.font.weight), "1 to 1000");
             }
         }
-        ElementKind::Rect(r) => {
-            if !non_negative(r.stroke_mm) {
-                bad("stroke width", r.stroke_mm, "non-negative");
-            }
-            if !non_negative(r.corner_radius_mm) {
-                bad("corner radius", r.corner_radius_mm, "non-negative");
-            }
-        }
         ElementKind::Line(l) => {
             if !positive(l.stroke_mm) {
                 bad("stroke width", l.stroke_mm, "positive");
@@ -459,7 +518,97 @@ fn check_properties(c: &mut Collector, e: &Element) {
                 );
             }
         }
+        ElementKind::Frame(f) => {
+            if !non_negative(f.stroke_mm) {
+                bad("stroke width", f.stroke_mm, "non-negative");
+            }
+            if !non_negative(f.corner_radius_mm) {
+                bad("corner radius", f.corner_radius_mm, "non-negative");
+            }
+            if let Some(l) = &f.layout {
+                if !non_negative(l.gap_mm) {
+                    bad("layout gap", l.gap_mm, "non-negative");
+                }
+                let p = &l.padding;
+                for v in [p.left_mm, p.right_mm, p.top_mm, p.bottom_mm] {
+                    if !non_negative(v) {
+                        bad("layout padding", v, "non-negative");
+                    }
+                }
+            }
+        }
         ElementKind::Barcode(_) | ElementKind::Image(_) => {}
+    }
+    for (axis, rule) in [("width", &e.sizing.width), ("height", &e.sizing.height)] {
+        for v in [rule.min_mm, rule.max_mm].into_iter().flatten() {
+            if !non_negative(v) {
+                bad(&format!("{axis} limit"), v, "non-negative");
+            }
+        }
+        if let (Some(min), Some(max)) = (rule.min_mm, rule.max_mm)
+            && min > max
+        {
+            bad(
+                &format!("minimum {axis}"),
+                min,
+                &format!("at most maximum {max}"),
+            );
+        }
+    }
+}
+
+/// Checks the element's place in the tree: children only on frames, frames
+/// unrotated, and sizing that takes effect. `auto_parent` tells whether the
+/// parent has an auto layout.
+fn check_tree(c: &mut Collector, e: &Element, auto_parent: bool) {
+    let id = Some(e.id.as_str());
+    let frame = e.is_frame();
+    if !frame && !e.children.is_empty() {
+        c.error(
+            IssueCode::InvalidNesting,
+            id,
+            format!(
+                "Invalid children of {} `{}`, expected frame",
+                e.kind.type_name(),
+                e.id
+            ),
+        );
+    }
+    if frame && e.bounds.rotation != Rotation::R0 {
+        c.error(
+            IssueCode::InvalidProperty,
+            id,
+            format!("Invalid rotation of frame `{}`, expected r0", e.id),
+        );
+    }
+    for (axis, rule) in [("width", &e.sizing.width), ("height", &e.sizing.height)] {
+        match rule.mode {
+            SizeMode::Hug if !e.has_natural_size() => c.warning(
+                IssueCode::IneffectiveSizing,
+                id,
+                if e.is_frame() {
+                    format!(
+                        "Ineffective {axis} hug in `{}`: empty frame without content size, acts as fixed",
+                        e.id
+                    )
+                } else {
+                    format!(
+                        "Ineffective {axis} hug in `{}`: {} without natural size, acts as fixed",
+                        e.id,
+                        e.kind.type_name()
+                    )
+                },
+            ),
+            SizeMode::Fill if !auto_parent => c.warning(
+                IssueCode::IneffectiveSizing,
+                id,
+                format!(
+                    "Ineffective {axis} fill in `{}`: parent without auto layout, acts as fixed",
+                    e.id
+                ),
+            ),
+            _ => {}
+        }
     }
 }
 

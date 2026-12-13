@@ -1,6 +1,6 @@
 //! Rectangles, lines and the placeholder cross, drawn with tiny-skia.
 
-use stripsmith_model::{LineDirection, LineProps, RectProps};
+use stripsmith_model::{FrameProps, LineDirection, LineProps};
 use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::raster::Coverage;
@@ -42,8 +42,9 @@ fn pixmap_for(cov: &Coverage) -> Option<Pixmap> {
     Pixmap::new(cov.width() as u32, cov.height() as u32)
 }
 
-/// Draws a rectangle filling the content box; the outline lies inside.
-pub(crate) fn draw_rect(cov: &mut Coverage, props: &RectProps, dots_per_mm: f64) {
+/// Draws a frame's rectangle filling the content box; the outline lies
+/// inside.
+pub(crate) fn draw_rect(cov: &mut Coverage, props: &FrameProps, dots_per_mm: f64) {
     let Some(mut pm) = pixmap_for(cov) else {
         return;
     };
@@ -112,7 +113,7 @@ fn stroke_segments(pm: &mut Pixmap, segs: &[Segment], width: f32, cap: LineCap) 
     pm.stroke_path(&path, &ink(), &s, Transform::identity(), None);
 }
 
-/// Marks a frame whose content could not be drawn: outline and both
+/// Marks bounds whose content could not be drawn: outline and both
 /// diagonals, one dot wide, so the printed label shows the gap.
 pub(crate) fn draw_cross(cov: &mut Coverage) {
     let Some(mut pm) = pixmap_for(cov) else {
@@ -154,10 +155,9 @@ mod tests {
         let mut c = Coverage::new(30, 20);
         draw_rect(
             &mut c,
-            &RectProps {
-                stroke_mm: 0.0,
+            &FrameProps {
                 fill: true,
-                corner_radius_mm: 0.0,
+                ..FrameProps::default()
             },
             DPM,
         );
@@ -171,10 +171,9 @@ mod tests {
         let stroke_mm = 2.0 / DPM;
         draw_rect(
             &mut c,
-            &RectProps {
+            &FrameProps {
                 stroke_mm,
-                fill: false,
-                corner_radius_mm: 0.0,
+                ..FrameProps::default()
             },
             DPM,
         );

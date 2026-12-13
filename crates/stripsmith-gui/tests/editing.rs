@@ -11,7 +11,8 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::tools::Tool;
 use stripsmith_model::{
-    Command, ElementKind, Frame, LabelLength, LineDirection, RectProps, Rotation, Symbology,
+    Bounds, Command, Element, ElementKind, FrameProps, LabelLength, LineDirection, Rotation,
+    Symbology,
 };
 
 fn element_ids(h: &Harness<'_, StripsmithApp>) -> Vec<String> {
@@ -34,7 +35,7 @@ fn palette_creates_each_kind() {
         (Tool::Barcode, "Barcode tool", "barcode-1"),
         (Tool::Qr, "QR code tool", "qr-2"),
         (Tool::Image, "Image tool", "image-1"),
-        (Tool::Rect, "Rectangle tool", "rect-2"),
+        (Tool::Rect, "Rectangle tool", "frame-1"),
         (Tool::Line, "Line tool", "line-1"),
     ];
     for (tool, label, id) in cases {
@@ -52,15 +53,16 @@ fn palette_creates_each_kind() {
         assert_eq!(h.state().editor.selection, [id], "{label}");
         assert_eq!(undo_len(&h), steps + 1, "{label}: one undo step");
         assert!(
-            (e.frame.x - 13.3).abs() < 0.11 && (e.frame.right() - 27.7).abs() < 0.11,
+            (e.bounds.x - 13.3).abs() < 0.11 && (e.bounds.right() - 27.7).abs() < 0.11,
             "{label}: {:?}",
-            e.frame
+            e.bounds
         );
         match (&e.kind, tool) {
             (ElementKind::Text(_), Tool::Text)
             | (ElementKind::Barcode(_), Tool::Barcode)
-            | (ElementKind::Qr(_), Tool::Qr)
-            | (ElementKind::Rect(_), Tool::Rect) => {}
+            | (ElementKind::Qr(_), Tool::Qr) => {}
+            // The rectangle tool draws an empty frame with an outline.
+            (ElementKind::Frame(f), Tool::Rect) => assert_eq!(*f, FrameProps::rectangle()),
             (ElementKind::Image(i), Tool::Image) => {
                 assert_eq!(i.asset, "assets/sample_12mm.png");
                 let editor = &h.state().editor;
@@ -101,7 +103,7 @@ fn click_with_tool_creates_default_size() {
     h.run();
     let at = screen_of(&h, 30.33, 0.53);
     click(&mut h, at, Modifiers::NONE);
-    let f = frame_of(&h, "qr-2");
+    let f = bounds_of(&h, "qr-2");
     assert_eq!((f.x, f.y), (30.3, 0.0));
     // A square of the printable height of 12 mm tape, narrow quiet zone.
     assert_eq!((f.w, f.h), (9.87, 9.87));
@@ -159,7 +161,7 @@ fn snapping_aligns_left_edges_and_alt_disables() {
         let mapping = h.state().editor.canvas.mapping.unwrap();
         let dx = (9.62 - 11.0) * mapping.points_per_mm() as f32;
         drag_with(&mut h, start, vec2(dx, 0.0), modifiers);
-        let f = frame_of(&h, "text-1");
+        let f = bounds_of(&h, "text-1");
         assert!((f.x - expect).abs() < 1e-9, "{modifiers:?}: {f:?}");
         assert_eq!(f.w, 37.0);
     }
@@ -190,11 +192,12 @@ fn snap_guides_show_during_drag() {
 fn two_rects() -> Harness<'static, StripsmithApp> {
     let mut h = harness_with(None, ThemePreference::Light);
     let rect = |x: f64| Command::AddElement {
-        kind: ElementKind::Rect(RectProps::default()),
-        frame: Frame::new(x, 2.0, 8.0, 5.0),
+        kind: ElementKind::Frame(FrameProps::rectangle()),
+        bounds: Bounds::new(x, 2.0, 8.0, 5.0),
         name: None,
         id: None,
         index: None,
+        parent: None,
     };
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(vec![
@@ -216,12 +219,15 @@ fn rubber_band_selects_touched_elements() {
     let from = screen_of(&h, 2.0, -1.0);
     let to = screen_of(&h, 23.0, 4.0);
     drag(&mut h, from, to - from);
-    assert_eq!(h.state().editor.selection, ["rect-1", "rect-2"]);
+    assert_eq!(h.state().editor.selection, ["frame-1", "frame-2"]);
     // Shift adds to the selection.
     let from = screen_of(&h, 38.0, 8.0);
     let to = screen_of(&h, 41.0, 6.0);
     drag_with(&mut h, from, to - from, Modifiers::SHIFT);
-    assert_eq!(h.state().editor.selection, ["rect-1", "rect-2", "rect-3"]);
+    assert_eq!(
+        h.state().editor.selection,
+        ["frame-1", "frame-2", "frame-3"]
+    );
     assert_eq!(undo_len(&h), 1, "selection is no undo step");
 }
 
@@ -230,20 +236,20 @@ fn rotate_keys_and_toolbar() {
     let mut h = harness(ThemePreference::Light);
     let pos = center_of(&h, "text-1");
     click(&mut h, pos, Modifiers::NONE);
-    let before = frame_of(&h, "text-1");
+    let before = bounds_of(&h, "text-1");
     h.key_press(egui::Key::R);
     h.run();
-    let f = frame_of(&h, "text-1");
+    let f = bounds_of(&h, "text-1");
     assert_eq!((f.w, f.h, f.rotation), (before.h, before.w, Rotation::R90));
     h.key_press_modifiers(Modifiers::SHIFT, egui::Key::R);
     h.run();
-    assert_eq!(frame_of(&h, "text-1"), before);
+    assert_eq!(bounds_of(&h, "text-1"), before);
     h.get_all_by_label("Rotate left (Shift+R)")
         .next()
         .unwrap()
         .click();
     h.run();
-    assert_eq!(frame_of(&h, "text-1").rotation, Rotation::R270);
+    assert_eq!(bounds_of(&h, "text-1").rotation, Rotation::R270);
     assert_eq!(undo_len(&h), 3);
 }
 
@@ -280,7 +286,7 @@ fn duplicate_offsets_and_selects() {
     h.run();
     assert_eq!(element_ids(&h), ["rect-1", "qr-1", "qr-2", "text-1"]);
     assert_eq!(h.state().editor.selection, ["qr-2"]);
-    let f = frame_of(&h, "qr-2");
+    let f = bounds_of(&h, "qr-2");
     assert_eq!((f.x, f.y), (1.5, 1.4));
     assert_eq!(undo_len(&h), 1);
 }
@@ -308,11 +314,11 @@ fn copy_paste_and_select_all() {
     h.event(egui::Event::Paste(text.clone()));
     h.run();
     assert_eq!(h.state().editor.selection, ["text-2"]);
-    let (a, b) = (frame_of(&h, "text-1"), frame_of(&h, "text-2"));
+    let (a, b) = (bounds_of(&h, "text-1"), bounds_of(&h, "text-2"));
     assert!((b.x - a.x - 1.0).abs() < 1e-9 && (b.y - a.y - 1.0).abs() < 1e-9);
     h.event(egui::Event::Paste(text));
     h.run();
-    assert!((frame_of(&h, "text-3").x - (a.x + 2.0)).abs() < 1e-9);
+    assert!((bounds_of(&h, "text-3").x - (a.x + 2.0)).abs() < 1e-9);
     // Text that is not clipboard JSON adds nothing.
     h.event(egui::Event::Paste("hello".to_owned()));
     h.run();
@@ -321,6 +327,103 @@ fn copy_paste_and_select_all() {
     h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
     h.run();
     assert_eq!(h.state().editor.selection.len(), 5);
+}
+
+/// Returns a new 12 mm document with `group-1` at (10, 1) holding
+/// `rect-1` at (2, 1) relative, (12, 2) on the label.
+fn nested() -> Harness<'static, StripsmithApp> {
+    let mut h = harness_with(None, ThemePreference::Light);
+    let mut group = Element::new(
+        "group-1",
+        Bounds::new(10.0, 1.0, 20.0, 6.0),
+        ElementKind::Frame(FrameProps {
+            stroke_mm: 0.3,
+            ..FrameProps::default()
+        }),
+    );
+    group.children.push(Element::new(
+        "rect-1",
+        Bounds::new(2.0, 1.0, 5.0, 3.0),
+        ElementKind::Frame(FrameProps::rectangle()),
+    ));
+    let editor = &mut h.state_mut().editor;
+    assert!(editor.apply(vec![
+        Command::SetLength {
+            length: LabelLength::Fixed { mm: 60.0 },
+        },
+        Command::InsertElement {
+            parent: None,
+            index: None,
+            element: group,
+        },
+    ]));
+    editor.view.fit_pending = true;
+    h.run();
+    h
+}
+
+/// Nested elements are hit at their position on the label, and dragging
+/// one moves its stored, relative bounds by the drag's delta.
+#[test]
+fn nested_elements_select_and_drag() {
+    let mut h = nested();
+    let mapping = h.state().editor.canvas.mapping.unwrap();
+    let mm = mapping.points_per_mm() as f32;
+    let child = screen_of(&h, 14.5, 3.5);
+    // The first click selects the group, the second its child.
+    click(&mut h, child, Modifiers::NONE);
+    assert_eq!(h.state().editor.selection, ["group-1"]);
+    click(&mut h, child, Modifiers::NONE);
+    assert_eq!(h.state().editor.selection, ["rect-1"]);
+    drag_with(&mut h, child, vec2(5.0 * mm, 0.0), Modifiers::ALT);
+    assert_eq!(bounds_of(&h, "rect-1"), Bounds::new(7.0, 1.0, 5.0, 3.0));
+    assert_eq!(bounds_of(&h, "group-1"), Bounds::new(10.0, 1.0, 20.0, 6.0));
+
+    // The group's blank area hits the group; its children move with it.
+    let blank = screen_of(&h, 26.0, 5.5);
+    click(&mut h, blank, Modifiers::NONE);
+    assert_eq!(h.state().editor.selection, ["group-1"]);
+    drag_with(&mut h, blank, vec2(2.0 * mm, 0.0), Modifiers::ALT);
+    assert_eq!(bounds_of(&h, "group-1").x, 12.0);
+    assert_eq!(bounds_of(&h, "rect-1").x, 7.0);
+
+    // Arrow keys nudge a group with a selected child once.
+    h.state_mut().editor.selection = vec!["rect-1".to_owned(), "group-1".to_owned()];
+    h.key_press(egui::Key::ArrowRight);
+    h.run();
+    assert_eq!(bounds_of(&h, "group-1").x, 12.1);
+    assert_eq!(bounds_of(&h, "rect-1").x, 7.0);
+
+    // Frames do not rotate; the key leaves them unchanged.
+    h.state_mut().editor.selection = vec!["group-1".to_owned()];
+    h.key_press(egui::Key::R);
+    h.run();
+    assert_eq!(bounds_of(&h, "group-1").rotation, Rotation::R0);
+
+    // Copy and paste keeps the children, with fresh ids.
+    h.event(egui::Event::Copy);
+    h.run();
+    let text = h.state().editor.clipboard.text.clone().expect("copied");
+    h.event(egui::Event::Paste(text));
+    h.run();
+    assert_eq!(h.state().editor.selection, ["frame-1"]);
+    let pasted = h
+        .state()
+        .editor
+        .template()
+        .element("frame-1")
+        .cloned()
+        .unwrap();
+    assert_eq!(pasted.children[0].id, "frame-2");
+    assert_eq!(pasted.children[0].bounds, bounds_of(&h, "rect-1"));
+
+    // Deleting a frame together with its child is one step.
+    let steps = undo_len(&h);
+    h.state_mut().editor.selection = vec!["frame-2".to_owned(), "frame-1".to_owned()];
+    h.key_press(egui::Key::Delete);
+    h.run();
+    assert!(h.state().editor.template().element("frame-1").is_none());
+    assert_eq!(undo_len(&h), steps + 1);
 }
 
 #[test]

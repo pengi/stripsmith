@@ -49,7 +49,7 @@ pub struct UseTapeParams {
     doc: String,
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
-    /// Scale frames and font sizes with the printable height when the
+    /// Scale bounds and font sizes with the printable height when the
     /// tape width changes (as `convert_to_tape`); false sets the tape only
     /// (as `set_tape`). Default true, as the editor's "Scale layout".
     scale: Option<bool>,

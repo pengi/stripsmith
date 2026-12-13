@@ -49,8 +49,8 @@ pub struct Palette {
     pub ok: Color32,
     /// Background of warning notes.
     pub warn_fill: Color32,
-    /// Thin outlines of unselected element frames on the canvas.
-    pub frame_outline: Color32,
+    /// Thin outlines of unselected element bounds on the canvas.
+    pub bounds_outline: Color32,
     /// Outline of elements with an error issue on the canvas; drawn on
     /// the tape, so it stays saturated in both themes.
     pub error_outline: Color32,
@@ -81,7 +81,7 @@ pub fn palette(theme: Theme) -> Palette {
             warn: Color32::from_rgb(180, 110, 0),
             ok: Color32::from_rgb(22, 140, 70),
             warn_fill: Color32::from_rgb(254, 245, 225),
-            frame_outline: Color32::from_rgba_unmultiplied(70, 90, 130, 110),
+            bounds_outline: Color32::from_rgba_unmultiplied(70, 90, 130, 110),
             error_outline: Color32::from_rgb(220, 38, 38),
             guide: Color32::from_rgba_unmultiplied(37, 99, 235, 120),
             snap: Color32::from_rgb(219, 39, 119),
@@ -103,7 +103,7 @@ pub fn palette(theme: Theme) -> Palette {
             warn: Color32::from_rgb(240, 180, 70),
             ok: Color32::from_rgb(90, 210, 130),
             warn_fill: Color32::from_rgb(58, 44, 20),
-            frame_outline: Color32::from_rgba_unmultiplied(170, 185, 215, 110),
+            bounds_outline: Color32::from_rgba_unmultiplied(170, 185, 215, 110),
             error_outline: Color32::from_rgb(239, 68, 68),
             guide: Color32::from_rgba_unmultiplied(96, 145, 255, 140),
             snap: Color32::from_rgb(244, 114, 182),
@@ -373,6 +373,15 @@ pub fn section_heading(ui: &mut Ui, text: &str) -> egui::Id {
     section_heading_icon(ui, text, None)
 }
 
+/// Returns a section heading's text in its style, for headings that share
+/// their line with controls.
+pub fn section_heading_text(ui: &Ui, text: &str) -> egui::RichText {
+    egui::RichText::new(text.to_uppercase())
+        .size(11.0)
+        .family(semibold())
+        .color(current(ui).text_weak)
+}
+
 /// Icon after a section heading's text, e.g. a warning.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeadingIcon {
@@ -388,14 +397,8 @@ pub struct HeadingIcon {
 /// its text on the same line. The icon takes no layout room, so the
 /// section keeps its place when the icon comes and goes.
 pub fn section_heading_icon(ui: &mut Ui, text: &str, icon: Option<&HeadingIcon>) -> egui::Id {
-    let p = current(ui);
     ui.add_space(4.0);
-    let heading = ui.label(
-        egui::RichText::new(text.to_uppercase())
-            .size(11.0)
-            .family(semibold())
-            .color(p.text_weak),
-    );
+    let heading = ui.label(section_heading_text(ui, text));
     if let Some(icon) = icon {
         let galley = ui.painter().layout_no_wrap(
             icon.glyph.to_owned(),

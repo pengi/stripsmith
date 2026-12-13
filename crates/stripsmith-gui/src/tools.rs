@@ -1,11 +1,11 @@
-//! Palette tools and element creation: default content and frames per
-//! kind, frames from a creation drag, and image assets added from files.
+//! Palette tools and element creation: default content and bounds per
+//! kind, bounds from a creation drag, and image assets added from files.
 
 use std::path::Path;
 
 use stripsmith_model::{
-    BarcodeProps, Command, ElementKind, Frame, ImageProps, LineDirection, LineProps, QrProps,
-    RectProps, TextProps,
+    BarcodeProps, Bounds, Command, ElementKind, FrameProps, ImageProps, LineDirection, LineProps,
+    QrProps, TextProps,
 };
 
 use crate::state::{Editor, round_mm};
@@ -65,8 +65,8 @@ impl Tool {
 /// Smallest drag extent, mm, below which a creation drag counts as a
 /// click and produces a default-size element.
 const MIN_DRAG_MM: f64 = 1.0;
-/// Thickness of a line element's frame across the line, mm.
-const LINE_FRAME_MM: f64 = 1.0;
+/// Thickness of a line element's bounds across the line, mm.
+const LINE_BOUNDS_MM: f64 = 1.0;
 /// Quiet zone of QR codes the QR tool creates, modules.
 pub const NEW_QR_QUIET_ZONE: u8 = 2;
 /// Image file extensions the renderer decodes.
@@ -86,45 +86,45 @@ pub fn default_kind(tool: Tool) -> Option<ElementKind> {
             ..BarcodeProps::default()
         }),
         // Narrow quiet zone: the tape's unprinted edges add to it, and the
-        // modules get more of the frame.
+        // modules get more of the bounds.
         Tool::Qr => ElementKind::Qr(QrProps {
             data: "stripsmith".to_owned(),
             quiet_zone: NEW_QR_QUIET_ZONE,
             ..QrProps::default()
         }),
-        Tool::Rect => ElementKind::Rect(RectProps::default()),
+        Tool::Rect => ElementKind::Frame(FrameProps::rectangle()),
         Tool::Line => ElementKind::Line(LineProps::default()),
     })
 }
 
-/// Returns the default frame of a tool's element with its top-left corner
+/// Returns the default bounds of a tool's element with its top-left corner
 /// at `(x, y)`, kept inside the printable height `ph` and right of the
 /// leading margin. QR codes get a square of the printable height.
-pub fn default_frame(tool: Tool, x: f64, y: f64, ph: f64) -> Frame {
+pub fn default_bounds(tool: Tool, x: f64, y: f64, ph: f64) -> Bounds {
     let (w, h) = match tool {
         Tool::Text => (20.0, ph.min(6.0)),
         Tool::Barcode => (25.0, ph.min(8.0)),
         Tool::Qr => (ph, ph),
         Tool::Image => (ph.min(10.0), ph.min(10.0)),
         Tool::Rect => (12.0, ph.min(6.0)),
-        Tool::Line => (15.0, LINE_FRAME_MM),
+        Tool::Line => (15.0, LINE_BOUNDS_MM),
         Tool::Select => (10.0, ph.min(5.0)),
     };
     let tenth = |v: f64| (v * 10.0).round() / 10.0;
     let x = tenth(x.max(0.0));
     let y = tenth(y.clamp(0.0, (ph - h).max(0.0)));
-    Frame::new(round_mm(x), round_mm(y), round_mm(w), round_mm(h))
+    Bounds::new(round_mm(x), round_mm(y), round_mm(w), round_mm(h))
 }
 
-/// Returns the frame and, for lines, the direction of a creation drag from
+/// Returns the bounds and, for lines, the direction of a creation drag from
 /// `a` to `b` (mm), or `None` when the drag is too short to count.
-pub fn drag_frame(tool: Tool, a: (f64, f64), b: (f64, f64)) -> Option<(Frame, LineDirection)> {
+pub fn drag_bounds(tool: Tool, a: (f64, f64), b: (f64, f64)) -> Option<(Bounds, LineDirection)> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     if dx.abs() < MIN_DRAG_MM && dy.abs() < MIN_DRAG_MM {
         return None;
     }
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
-        Frame::new(
+        Bounds::new(
             round_mm(x0.min(x1)),
             round_mm(y0.min(y1)),
             round_mm((x1 - x0).abs().max(0.5)),
@@ -136,7 +136,7 @@ pub fn drag_frame(tool: Tool, a: (f64, f64), b: (f64, f64)) -> Option<(Frame, Li
     }
     // A drag within about 27° of an axis draws an axis-parallel line along
     // the start point; steeper drags span the box diagonally.
-    let half = LINE_FRAME_MM / 2.0;
+    let half = LINE_BOUNDS_MM / 2.0;
     Some(if dy.abs() * 2.0 < dx.abs() {
         (
             rect(a.0, a.1 - half, b.0, a.1 + half),
@@ -154,9 +154,9 @@ pub fn drag_frame(tool: Tool, a: (f64, f64), b: (f64, f64)) -> Option<(Frame, Li
     })
 }
 
-/// Creates the element of `tool` in `frame` as one undo step, selects it
+/// Creates the element of `tool` in `bounds` as one undo step, selects it
 /// and returns to the select tool. The image tool first asks for a file.
-pub fn create(editor: &mut Editor, tool: Tool, frame: Frame, direction: LineDirection) {
+pub fn create(editor: &mut Editor, tool: Tool, bounds: Bounds, direction: LineDirection) {
     editor.tool = Tool::Select;
     let kind = match tool {
         Tool::Image => {
@@ -185,10 +185,11 @@ pub fn create(editor: &mut Editor, tool: Tool, frame: Frame, direction: LineDire
     };
     let cmd = Command::AddElement {
         kind,
-        frame,
+        bounds,
         name: None,
         id: None,
         index: None,
+        parent: None,
     };
     if let Some(ids) = editor.apply_ids(vec![cmd]) {
         editor.selection = ids;
@@ -276,26 +277,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drag_frames() {
-        assert!(drag_frame(Tool::Rect, (1.0, 1.0), (1.5, 1.2)).is_none());
-        let (f, _) = drag_frame(Tool::Rect, (10.0, 5.0), (4.0, 1.0)).unwrap();
+    fn drag_bounds_from_points() {
+        assert!(drag_bounds(Tool::Rect, (1.0, 1.0), (1.5, 1.2)).is_none());
+        let (f, _) = drag_bounds(Tool::Rect, (10.0, 5.0), (4.0, 1.0)).unwrap();
         assert_eq!((f.x, f.y, f.w, f.h), (4.0, 1.0, 6.0, 4.0));
-        let (f, d) = drag_frame(Tool::Line, (2.0, 3.0), (12.0, 4.0)).unwrap();
+        let (f, d) = drag_bounds(Tool::Line, (2.0, 3.0), (12.0, 4.0)).unwrap();
         assert_eq!(d, LineDirection::Horizontal);
         assert_eq!((f.x, f.y, f.w, f.h), (2.0, 2.5, 10.0, 1.0));
-        let (_, d) = drag_frame(Tool::Line, (2.0, 3.0), (2.5, 8.0)).unwrap();
+        let (_, d) = drag_bounds(Tool::Line, (2.0, 3.0), (2.5, 8.0)).unwrap();
         assert_eq!(d, LineDirection::Vertical);
-        let (_, d) = drag_frame(Tool::Line, (0.0, 8.0), (6.0, 2.0)).unwrap();
+        let (_, d) = drag_bounds(Tool::Line, (0.0, 8.0), (6.0, 2.0)).unwrap();
         assert_eq!(d, LineDirection::DiagonalUp);
     }
 
     #[test]
-    fn default_frame_stays_printable() {
-        let f = default_frame(Tool::Qr, -3.0, 8.0, 9.9);
+    fn default_bounds_stays_printable() {
+        let f = default_bounds(Tool::Qr, -3.0, 8.0, 9.9);
         assert_eq!((f.x, f.y, f.w, f.h), (0.0, 0.0, 9.9, 9.9));
-        let f = default_frame(Tool::Image, 1.0, 8.0, 15.8);
+        let f = default_bounds(Tool::Image, 1.0, 8.0, 15.8);
         assert_eq!((f.x, f.y, f.w, f.h), (1.0, 5.8, 10.0, 10.0));
-        let f = default_frame(Tool::Text, 4.04, 2.0, 9.0);
+        let f = default_bounds(Tool::Text, 4.04, 2.0, 9.0);
         assert_eq!((f.x, f.y), (4.0, 2.0));
     }
 

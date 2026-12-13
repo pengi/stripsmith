@@ -16,7 +16,7 @@ use crate::issue::RenderIssueCode;
 use crate::raster::Coverage;
 use crate::text::{BoxPx, SizeRule, TextSpec, draw_text};
 
-/// Share of the frame height the human-readable text takes.
+/// Share of the bounds height the human-readable text takes.
 const TEXT_SHARE: f32 = 0.28;
 
 pub(crate) type Note = (RenderIssueCode, String);
@@ -206,14 +206,14 @@ pub(crate) fn draw_barcode(
         modules: total,
         bar_dots: module,
         width_mm: round2(mm(total * module)),
-        min_frame_mm: round2(mm(total)),
+        min_width_mm: round2(mm(total)),
     };
     let Some((module, offset)) = module_layout(total, cov.width()) else {
         return Err((
             (
                 RenderIssueCode::BarcodeTooSmall,
                 format!(
-                    "Cannot fit {name} `{id}` in {:.1} mm frame, needs {:.1} mm",
+                    "Cannot fit {name} `{id}` in {:.1} mm bounds, needs {:.1} mm",
                     mm(cov.width()),
                     mm(total)
                 ),
@@ -231,7 +231,7 @@ pub(crate) fn draw_barcode(
         notes.push((
             RenderIssueCode::BarcodeLowResolution,
             format!(
-                "{name} `{id}` has 1-dot bars: enlarge frame to {:.1} mm for 2-dot bars",
+                "{name} `{id}` has 1-dot bars: enlarge bounds to {:.1} mm for 2-dot bars",
                 mm(total * 2)
             ),
         ));
@@ -271,6 +271,26 @@ pub(crate) fn draw_barcode(
     Ok((notes, facts(module)))
 }
 
+/// Returns the quiet zone in modules. Validation reports out-of-range
+/// values; clamping keeps the render defined meanwhile.
+fn qr_quiet_zone(props: &QrProps) -> usize {
+    usize::from(props.quiet_zone.min(QR_MAX_QUIET_ZONE))
+}
+
+/// Returns a fixed module size in dots, clamped like the quiet zone.
+fn qr_module_dots(dots: u8) -> usize {
+    usize::from(dots.clamp(1, QR_MAX_MODULE_DOTS))
+}
+
+/// Returns the side in dots of a QR code with a fixed module size, quiet
+/// zone included, as [`draw_qr`] draws it; `None` without `module_dots`
+/// and for data that does not encode.
+pub(crate) fn qr_side_dots(props: &QrProps) -> Option<usize> {
+    let module = qr_module_dots(props.module_dots?);
+    let matrix = encode_qr(&props.data, props.ecc).ok()?;
+    Some((matrix.len() + 2 * qr_quiet_zone(props)) * module)
+}
+
 pub(crate) fn draw_qr(
     cov: &mut Coverage,
     props: &QrProps,
@@ -286,9 +306,7 @@ pub(crate) fn draw_qr(
             None,
         )
     })?;
-    // Validation reports out-of-range values; clamping keeps the render
-    // defined meanwhile.
-    let quiet = usize::from(props.quiet_zone.min(QR_MAX_QUIET_ZONE));
+    let quiet = qr_quiet_zone(props);
     let n = matrix.len() + 2 * quiet;
     let side = cov.width().min(cov.height());
     let mm = |dots: usize| dots as f64 / dots_per_mm;
@@ -301,13 +319,13 @@ pub(crate) fn draw_qr(
     let mut warning = None;
     let module = match props.module_dots {
         Some(dots) => {
-            let module = usize::from(dots.clamp(1, QR_MAX_MODULE_DOTS));
+            let module = qr_module_dots(dots);
             if n * module > side {
                 return Err((
                     (
                         RenderIssueCode::BarcodeTooSmall,
                         format!(
-                            "QR code `{id}` needs {:.1} mm at {module}-dot modules, frame is {:.1} mm",
+                            "QR code `{id}` needs {:.1} mm at {module}-dot modules, bounds are {:.1} mm",
                             mm(n * module),
                             mm(side)
                         ),
@@ -323,7 +341,7 @@ pub(crate) fn draw_qr(
                     (
                         RenderIssueCode::BarcodeTooSmall,
                         format!(
-                            "Cannot fit QR code `{id}` in {:.1} mm frame, needs {:.1} mm",
+                            "Cannot fit QR code `{id}` in {:.1} mm bounds, needs {:.1} mm",
                             mm(side),
                             mm(n)
                         ),
@@ -337,7 +355,7 @@ pub(crate) fn draw_qr(
                 warning = Some((
                     RenderIssueCode::BarcodeLowResolution,
                     format!(
-                        "QR code `{id}` has 1-dot modules, expected at least 2 dots: enlarge frame to {:.1} mm",
+                        "QR code `{id}` has 1-dot modules, expected at least 2 dots: enlarge bounds to {:.1} mm",
                         mm(n * 2)
                     ),
                 ));
@@ -439,7 +457,7 @@ mod tests {
         assert_eq!(err.0, RenderIssueCode::BarcodeTooSmall);
         assert_eq!(
             err.1,
-            "Cannot fit QR code `qr-1` in 2.8 mm frame, needs 4.1 mm"
+            "Cannot fit QR code `qr-1` in 2.8 mm bounds, needs 4.1 mm"
         );
         assert_eq!(facts.unwrap().module_dots, 0);
     }
@@ -466,7 +484,7 @@ mod tests {
 
     #[test]
     fn qr_quiet_zone_frees_room_for_modules() {
-        // 7 mm frame on 9 mm tape: 49 dots. 29 modules give 1-dot modules,
+        // 7 mm bounds on 9 mm tape: 49 dots. 29 modules give 1-dot modules,
         // 21 without quiet zone give 2-dot modules.
         let mut cov = Coverage::new(49, 49);
         let props = QrProps {
@@ -503,7 +521,7 @@ mod tests {
         assert_eq!(err.0, RenderIssueCode::BarcodeTooSmall);
         assert_eq!(
             err.1,
-            "QR code `q` needs 8.2 mm at 2-dot modules, frame is 4.9 mm"
+            "QR code `q` needs 8.2 mm at 2-dot modules, bounds are 4.9 mm"
         );
         assert_eq!(facts.unwrap().module_dots, 2);
 

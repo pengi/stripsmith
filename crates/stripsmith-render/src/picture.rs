@@ -115,7 +115,7 @@ fn svg_grey(data: &[u8], fit: ImageFit, cw: usize, ch: usize) -> Result<Option<G
     let Some((x0, y0, w, h)) = region(p, cw, ch) else {
         return Ok(None);
     };
-    let mut pm = Pixmap::new(cw as u32, ch as u32).ok_or("invalid frame size")?;
+    let mut pm = Pixmap::new(cw as u32, ch as u32).ok_or("invalid bounds size")?;
     // Vector content renders straight at device resolution: no raster
     // intermediate to scale.
     let ts = Transform::from_row(

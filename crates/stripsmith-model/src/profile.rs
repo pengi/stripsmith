@@ -26,7 +26,7 @@ pub fn dots_to_mm(dots: f64, dpi: u32) -> f64 {
 const STEP_EPS: f64 = 1e-9;
 
 /// Rounds `mm` down to 0.01 mm. Upper limits are reported this way, so a
-/// frame ending at the reported limit lies inside it.
+/// bounds ending at the reported limit lie inside it.
 pub fn floor_mm(mm: f64) -> f64 {
     (mm * 100.0 + STEP_EPS).floor() / 100.0
 }
@@ -361,7 +361,7 @@ impl DeviceProfile {
 
     /// Returns the printable height of a tape spec as reported to users and
     /// clients: [`DeviceProfile::printable_height_for`] rounded down to
-    /// 0.01 mm, so a frame ending at it passes validation. The nominal
+    /// 0.01 mm, so bounds ending at it pass validation. The nominal
     /// [`TapeWidth::printable_width_mm`] can lie above the pins (7.1 mm
     /// against 7.06 mm on 9 mm tape).
     pub fn reported_height_for(&self, tape: &TapeSpec) -> Option<f64> {

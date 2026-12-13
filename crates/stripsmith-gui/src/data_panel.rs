@@ -1,5 +1,7 @@
 //! Bottom data panel: rows of field values with one column per template
-//! field, CSV and JSON import, CSV export and a batch preview strip.
+//! field and the label length of each row, CSV and JSON import, CSV
+//! export and a batch preview strip. A column header dragged onto the
+//! label adds a text bound to its field ([`crate::field_drag`]).
 //!
 //! Rows are session data, not part of the template. An empty cell counts
 //! as no value, so the field's default applies; the canvas renders the
@@ -19,6 +21,7 @@ use stripsmith_app::{DocId, Row, read_rows, write_csv};
 use stripsmith_model::Template;
 use stripsmith_render::PreviewOptions;
 
+use crate::field_drag::FieldDrag;
 use crate::state::Editor;
 use crate::theme::{self, IconButton};
 
@@ -53,6 +56,34 @@ struct Thumb {
     error: Option<String>,
 }
 
+/// Label length of each data row, measured by layout only (no raster).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lengths {
+    /// Document, revision and hash of all rows the lengths belong to.
+    key: (DocId, u64, u64),
+    /// Lengths of this revision by row hash: editing one cell measures
+    /// one row again, not all of them.
+    by_row: HashMap<u64, Result<f64, String>>,
+    /// Length in mm per row, or the message of its failed measurement.
+    pub rows: Vec<Result<f64, String>>,
+}
+
+impl Lengths {
+    /// Returns the shortest and longest length and the number of rows
+    /// measured; `None` when no row measured.
+    pub fn range(&self) -> Option<(f64, f64, usize)> {
+        let ok: Vec<f64> = self
+            .rows
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .copied()
+            .collect();
+        let min = ok.iter().copied().reduce(f64::min)?;
+        let max = ok.iter().copied().reduce(f64::max)?;
+        Some((min, max, ok.len()))
+    }
+}
+
 /// Rows of field values and the panel's view state.
 pub struct DataState {
     /// Field values per row; never empty.
@@ -67,6 +98,8 @@ pub struct DataState {
     thumbs: HashMap<usize, Thumb>,
     /// Pass number and thumbnails left to render in it.
     budget: (u64, usize),
+    /// Label lengths of the rows; see [`refresh_lengths`].
+    pub lengths: Option<Lengths>,
 }
 
 impl Default for DataState {
@@ -79,6 +112,7 @@ impl Default for DataState {
             ignored: Vec::new(),
             thumbs: HashMap::new(),
             budget: (0, 0),
+            lengths: None,
         }
     }
 }
@@ -108,6 +142,63 @@ pub fn row_hash(row: &Row) -> u64 {
         v.to_string().hash(&mut h);
     }
     h.finish()
+}
+
+/// Returns a hash of the values all `rows` bind, in order.
+pub fn rows_hash(rows: &[Row]) -> u64 {
+    let mut h = DefaultHasher::new();
+    rows.len().hash(&mut h);
+    for row in rows {
+        row_hash(row).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Measures the label length of the rows when the document revision or
+/// the rows changed since the last measurement. Layout only, without
+/// rasterising: about 0.3 ms per row in release builds. Within one
+/// revision, only rows with new values are measured.
+pub fn refresh_lengths(editor: &mut Editor) {
+    let info = editor.info();
+    let key = (info.id, info.revision, rows_hash(&editor.data.rows));
+    let mut by_row = match editor.data.lengths.take() {
+        Some(l) if l.key == key => {
+            editor.data.lengths = Some(l);
+            return;
+        }
+        Some(l) if (&l.key.0, l.key.1) == (&key.0, key.1) => l.by_row,
+        _ => HashMap::new(),
+    };
+    let hashes: Vec<u64> = editor.data.rows.iter().map(row_hash).collect();
+    let mut todo: Vec<(u64, Row)> = Vec::new();
+    for (row, &h) in editor.data.rows.iter().zip(&hashes) {
+        if !by_row.contains_key(&h) && !todo.iter().any(|(t, _)| *t == h) {
+            todo.push((h, bound_data(row)));
+        }
+    }
+    if !todo.is_empty() {
+        let rows: Vec<Row> = todo.iter().map(|(_, r)| r.clone()).collect();
+        let measured = editor.ws().measure_labels(&editor.doc, &rows);
+        let results: Vec<Result<f64, String>> = match measured {
+            Ok(labels) => labels
+                .into_iter()
+                .map(|m| m.map(|m| m.length_mm).map_err(|e| e.to_string()))
+                .collect(),
+            Err(e) => vec![Err(e.to_string()); rows.len()],
+        };
+        by_row.extend(todo.into_iter().map(|(h, _)| h).zip(results));
+    }
+    by_row.retain(|h, _| hashes.contains(h));
+    let rows = hashes
+        .iter()
+        .map(|h| {
+            by_row
+                .get(h)
+                .cloned()
+                .unwrap_or_else(|| Err("[data error]: Missing length measurement".to_owned()))
+        })
+        .collect();
+    editor.data.lengths = Some(Lengths { key, by_row, rows });
 }
 
 /// Returns the required fields without default that `row` leaves empty;
@@ -430,8 +521,28 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                         } else if f.required {
                             hover.push_str("\nRequired, no default");
                         }
-                        ui.label(text).on_hover_text(hover);
+                        // Past the drag threshold a press becomes a drag of
+                        // the field onto the canvas.
+                        let header = ui
+                            .add(
+                                egui::Label::new(text)
+                                    .selectable(false)
+                                    .sense(Sense::click_and_drag()),
+                            )
+                            .on_hover_text(hover);
+                        header.dnd_set_drag_payload(FieldDrag {
+                            field: f.name.clone(),
+                        });
+                        if header.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
                     }
+                    ui.label(
+                        RichText::new("Length")
+                            .family(theme::semibold())
+                            .color(p.text_weak),
+                    )
+                    .on_hover_text("Label length with the row's values");
                     ui.end_row();
                     let data = &mut editor.data;
                     for i in 0..data.rows.len() {
@@ -492,10 +603,39 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                                 }
                             }
                         }
+                        let length = data.lengths.as_ref().and_then(|l| l.rows.get(i));
+                        length_cell(ui, length, &p);
                         ui.end_row();
                     }
                 });
         });
+}
+
+/// Width of the length column, points.
+const LENGTH_WIDTH: f32 = 64.0;
+
+/// Shows the label length of a row, or a warning icon with the error of
+/// its measurement on hover.
+fn length_cell(ui: &mut Ui, length: Option<&Result<f64, String>>, p: &theme::Palette) {
+    let size = [LENGTH_WIDTH, 24.0];
+    match length {
+        Some(Ok(mm)) => {
+            ui.add_sized(
+                size,
+                egui::Label::new(RichText::new(format!("{mm:.1} mm")).color(p.text_weak)),
+            );
+        }
+        Some(Err(e)) => {
+            ui.add_sized(
+                size,
+                egui::Label::new(RichText::new(icon::WARNING).color(p.warn)),
+            )
+            .on_hover_text(e);
+        }
+        None => {
+            ui.add_sized(size, egui::Label::new(""));
+        }
+    }
 }
 
 /// Shows small previews of all rows; only visible ones render, cached
@@ -568,7 +708,7 @@ fn ensure_thumb(ctx: &egui::Context, editor: &mut Editor, i: usize, key: (DocId,
                 scale: 1.0,
                 show_printable_area: false,
                 show_margins: false,
-                show_frames: false,
+                show_bounds: false,
             });
             let size = [img.width() as usize, img.height() as usize];
             let max_side = ctx.input(|i| i.max_texture_side);
@@ -708,6 +848,21 @@ mod tests {
         row.insert("dept".into(), Value::String("R&D".into()));
         assert!(missing_fields(&t, &row).is_empty());
         assert_ne!(row_hash(&row), row_hash(&Row::new()));
+
+        let lengths = Lengths {
+            key: (DocId::from("doc"), 0, 0),
+            by_row: HashMap::new(),
+            rows: vec![Ok(47.4), Err("[render error]: Failed".into()), Ok(22.8)],
+        };
+        assert_eq!(lengths.range(), Some((22.8, 47.4, 2)));
+        assert_eq!(
+            crate::toolbar::length_range(22.8, 60.0, 3),
+            "22.8–60.0 mm over 3 rows"
+        );
+        assert_eq!(
+            crate::toolbar::length_range(47.43, 47.4, 2),
+            "47.4 mm over 2 rows"
+        );
 
         let mut data = DataState::default();
         data.add_row();

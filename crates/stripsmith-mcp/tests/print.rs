@@ -330,7 +330,7 @@ fn use_loaded_tape_sets_tape_and_resolution() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let (h, doc) = server_with_doc(&dump).await;
         let before = h.ok("get_template", json!({"doc": doc})).await;
-        let rect_h = before["template"]["elements"][1]["frame"]["h"]
+        let rect_h = before["template"]["elements"][1]["bounds"]["h"]
             .as_f64()
             .unwrap();
         let out = h.ok("use_loaded_tape", json!({"doc": doc})).await;
@@ -354,7 +354,7 @@ fn use_loaded_tape_sets_tape_and_resolution() {
         let after = h.ok("get_template", json!({"doc": doc})).await;
         assert_eq!(after["template"]["dpi"], 360);
         // 12 mm is 150 pins and 24 mm 320 pins at 360 dpi.
-        let scaled = after["template"]["elements"][1]["frame"]["h"]
+        let scaled = after["template"]["elements"][1]["bounds"]["h"]
             .as_f64()
             .unwrap();
         assert!((scaled - rect_h * 320.0 / 150.0).abs() < 1e-6, "{scaled}");
@@ -376,7 +376,7 @@ fn use_loaded_tape_sets_tape_and_resolution() {
             .await;
         assert_eq!(out["scaled"], false);
         let kept = h.ok("get_template", json!({"doc": doc})).await;
-        assert_eq!(kept["template"]["elements"][1]["frame"]["h"], rect_h);
+        assert_eq!(kept["template"]["elements"][1]["bounds"]["h"], rect_h);
     });
     assert!(!dump.exists(), "nothing printed");
 }

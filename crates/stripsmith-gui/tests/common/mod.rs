@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Modifiers, PointerButton, Pos2, ThemePreference, Vec2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use stripsmith_app::WorkspaceOptions;
 use stripsmith_gui::products::ProductsState;
 use stripsmith_gui::{AppOptions, StripsmithApp};
-use stripsmith_model::{Frame, builtin_products};
+use stripsmith_model::{Bounds, builtin_products};
 
 pub fn crates_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -106,14 +107,14 @@ pub fn harness(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     )
 }
 
-pub fn frame_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Frame {
-    h.state().editor.template().element(id).unwrap().frame
+pub fn bounds_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Bounds {
+    h.state().editor.template().element(id).unwrap().bounds
 }
 
-/// Returns the screen centre of an element's frame.
+/// Returns the screen centre of an element's bounds.
 pub fn center_of(h: &Harness<'_, StripsmithApp>, id: &str) -> Pos2 {
     let mapping = h.state().editor.canvas.mapping.expect("canvas laid out");
-    mapping.frame_rect(&frame_of(h, id)).center()
+    mapping.bounds_rect(&bounds_of(h, id)).center()
 }
 
 /// Returns the screen position of a template point in mm.
@@ -187,4 +188,42 @@ pub fn wait_for(
     }
     // Lets layouts that depend on the new state settle.
     h.run_steps(3);
+}
+
+/// Returns the combo box labelled `label`.
+fn combo_box<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .unwrap_or_else(|| panic!("combo box {label}"))
+}
+
+/// Returns the option `option` of the open combo box list: a button,
+/// unlike the row labels and checkboxes of the same name.
+fn list_option<'a>(h: &'a Harness<'_, StripsmithApp>, option: &'a str) -> egui_kittest::Node<'a> {
+    let mut options = h
+        .get_all_by_label(option)
+        .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::Button);
+    let node = options.next().unwrap_or_else(|| panic!("option {option}"));
+    assert!(options.next().is_none(), "one option {option}");
+    node
+}
+
+/// Opens the combo box labelled `label` and clicks its option `option`.
+pub fn choose(h: &mut Harness<'_, StripsmithApp>, label: &str, option: &str) {
+    combo_box(h, label).click();
+    h.run();
+    list_option(h, option).click();
+    h.run();
+}
+
+/// Returns whether option `option` of the combo box labelled `label` is
+/// disabled; the list closes again.
+pub fn option_disabled(h: &mut Harness<'_, StripsmithApp>, label: &str, option: &str) -> bool {
+    combo_box(h, label).click();
+    h.run();
+    let disabled = list_option(h, option).accesskit_node().is_disabled();
+    // Escape would also clear the selection.
+    combo_box(h, label).click();
+    h.run();
+    disabled
 }

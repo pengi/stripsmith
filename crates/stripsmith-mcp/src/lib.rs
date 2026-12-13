@@ -66,8 +66,9 @@ height (`layout`). \
 Workflow: open_template or new_template returns a document id; change it \
 with apply_commands (one undo step per call; get_schema `command` lists \
 every command); call render_preview to look at the result and fix issues; \
-save_template writes it. Elements are text, barcode, qr, image, rect and \
-line; text can use `{{ field }}` placeholders filled from `data`. \
+save_template writes it. Elements are text, barcode, qr, image, frame and \
+line; a frame is a box with optional outline (`stroke_mm`, default 0) and \
+fill, drawn as a rectangle, and the only element that holds children; text can use `{{ field }}` placeholders filled from `data`. \
 Templates hold layout and fields only: data rows come with each call \
 (`data`, `rows`) or from CSV/JSON files the user keeps. This is by design; \
 do not suggest storing rows in a template. \
@@ -81,9 +82,13 @@ opened document into the window. Pass `expected_revision` from the last \
 read to apply_commands so the user's edits are not overwritten, and give \
 each change a short `label` for the user's undo history; the server adds \
 the `AI: ` prefix, so do not include it. \
-QR size: `quiet_zone` (blank modules inside the frame, 0-4) and \
+QR size: `quiet_zone` (blank modules inside the bounds, 0-4) and \
 `module_dots` (fixed dots per module) on qr elements; render_preview \
 `elements` reports the resulting modules, dots per module and size. \
+Frames arrange their children with an auto layout (`direction` \
+horizontal or vertical); elements size each axis (`sizing` `width`, \
+`height`) as fixed, hug or fill. These resolve per data row; \
+measure_labels returns each row's length and resolved bounds. \
 Printer tools exist only while printing is allowed (`stripsmith-mcp \
 --allow-print`, or \"Allow AI to print\" in the editor settings, which \
 the user can toggle at any time: the server then sends \

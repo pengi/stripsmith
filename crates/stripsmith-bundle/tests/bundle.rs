@@ -2,6 +2,7 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use stripsmith_bundle::{Bundle, BundleError, Limits, load_template_json};
+use stripsmith_model::{Bounds, ElementKind, FrameProps};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -187,13 +188,13 @@ fn missing_manifest_or_template() {
 #[test]
 fn unsupported_format_version() {
     let bytes = raw_zip(&[
-        ("manifest.json", manifest(3).as_bytes()),
+        ("manifest.json", manifest(4).as_bytes()),
         ("template.json", &template_json()),
     ]);
     let err = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap_err();
     assert!(matches!(
         err,
-        BundleError::UnsupportedVersion { found: 3, .. }
+        BundleError::UnsupportedVersion { found: 4, .. }
     ));
     assert!(err.to_string().starts_with("[format error]: "));
 }
@@ -294,14 +295,14 @@ fn version_1_migrates_device_to_dpi() {
     assert_eq!(b.template, load_template_json(model_sample()).unwrap());
     assert_eq!(b.template.dpi, 180);
 
-    // Saving writes version 2 without `device`.
+    // Saving writes the current version without `device`.
     let dir = tmp();
-    let path = dir.path().join("v2.strip");
+    let path = dir.path().join("v3.strip");
     b.save(&path).unwrap();
     let mut zip = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     let manifest: serde_json::Value =
         serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
-    assert_eq!(manifest["format_version"], 2);
+    assert_eq!(manifest["format_version"], 3);
     let template: serde_json::Value =
         serde_json::from_reader(zip.by_name("template.json").unwrap()).unwrap();
     assert_eq!(template["dpi"], 180);
@@ -364,15 +365,14 @@ fn empty_and_templated_asset_paths_are_not_missing() {
         .iter()
         .enumerate()
     {
-        t.elements.push(stripsmith_model::Element {
-            id: format!("image-{}", i + 10),
-            name: None,
-            frame: stripsmith_model::Frame::new(0.0, 0.0, 5.0, 5.0),
-            kind: stripsmith_model::ElementKind::Image(stripsmith_model::ImageProps {
+        t.elements.push(stripsmith_model::Element::new(
+            format!("image-{}", i + 10),
+            Bounds::new(0.0, 0.0, 5.0, 5.0),
+            stripsmith_model::ElementKind::Image(stripsmith_model::ImageProps {
                 asset: (*asset).to_owned(),
                 ..Default::default()
             }),
-        });
+        ));
     }
     let b = Bundle::new(t);
     assert!(b.missing_assets().contains(&"assets/gone.png".to_owned()));
@@ -381,4 +381,167 @@ fn empty_and_templated_asset_paths_are_not_missing() {
             .iter()
             .all(|p| !p.trim().is_empty() && !p.contains("{{"))
     );
+}
+
+/// Version 2 files hold a flat element list, which loads as a tree of
+/// top-level elements unchanged.
+#[test]
+fn version_2_loads_as_flat_tree() {
+    let bytes = raw_zip(&[
+        ("manifest.json", manifest(2).as_bytes()),
+        ("template.json", &template_json()),
+    ]);
+    let b = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap();
+    assert_eq!(b.template, load_template_json(model_sample()).unwrap());
+    assert!(b.template.elements.iter().all(|e| e.children.is_empty()));
+    assert_eq!(b.template.walk().count(), b.template.elements.len());
+}
+
+/// A frame with children, sizing and an auto layout survives a save and
+/// load, nested assets included.
+#[test]
+fn version_3_frame_round_trip() {
+    use stripsmith_model::{
+        AutoLayout, CrossAlign, Element, ImageProps, LayoutDirection, SizeMode, Sizing,
+    };
+    let mut t = load_template_json(model_sample()).unwrap();
+    let mut image = Element::new(
+        "image-1",
+        Bounds::new(1.0, 1.0, 4.0, 4.0),
+        ElementKind::Image(ImageProps {
+            asset: "assets/nested.png".to_owned(),
+            ..Default::default()
+        }),
+    );
+    image.sizing.width.mode = SizeMode::Fill;
+    let mut group = Element::new(
+        "frame-1",
+        Bounds::new(20.0, 0.0, 10.0, 6.0),
+        ElementKind::Frame(FrameProps {
+            layout: Some(AutoLayout {
+                direction: LayoutDirection::Vertical,
+                gap_mm: 1.5,
+                align: CrossAlign::Center,
+                ..Default::default()
+            }),
+            stroke_mm: 0.2,
+            ..Default::default()
+        }),
+    );
+    group.sizing = Sizing::hug();
+    group.children.push(image);
+    t.elements.push(group);
+    let b = Bundle::new(t);
+    assert_eq!(b.missing_assets(), ["assets/nested.png"]);
+
+    let dir = tmp();
+    let path = dir.path().join("group.strip");
+    b.save(&path).unwrap();
+    let mut zip = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(manifest["format_version"], 3);
+    let template: serde_json::Value =
+        serde_json::from_reader(zip.by_name("template.json").unwrap()).unwrap();
+    let group = &template["elements"][3];
+    assert_eq!(group["kind"]["type"], "frame");
+    assert_eq!(group["bounds"]["w"], 10.0);
+    assert_eq!(group["kind"]["layout"]["direction"], "vertical");
+    assert_eq!(group["sizing"]["width"]["mode"], "hug");
+    assert_eq!(group["children"][0]["sizing"]["width"]["mode"], "fill");
+    assert!(group["children"][0]["sizing"].get("height").is_none());
+    assert!(template["elements"][0].get("children").is_none());
+    assert!(template["elements"][0].get("sizing").is_none());
+    assert_eq!(Bundle::load(&path).unwrap().template, b.template);
+}
+
+/// Files saved during the development of version 3 name the element
+/// geometry `frame` and have `group` and `rect` kinds; loading renames the
+/// key to `bounds` and both kinds to `frame` at every depth, keeping ids,
+/// and saving writes the new names.
+#[test]
+fn version_3_frame_key_loads_as_bounds() {
+    let text = br#"{"name": "dev", "tape": {"width_mm": 12}, "dpi": 180,
+        "elements": [{"id": "group-1", "frame": {"x": 2, "y": 1, "w": 20, "h": 6},
+            "kind": {"type": "group", "layout": {"gap_mm": 1}},
+            "children": [{"id": "text-1", "frame": {"x": 1, "y": 1, "w": 8, "h": 4},
+                "kind": {"type": "text", "content": "A"}},
+              {"id": "rect-1", "frame": {"x": 10, "y": 1, "w": 4, "h": 4},
+                "kind": {"type": "rect", "fill": true}}]}]}"#;
+    let bytes = raw_zip(&[
+        ("manifest.json", manifest(3).as_bytes()),
+        ("template.json", text),
+    ]);
+    let b = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap();
+    let group = &b.template.elements[0];
+    assert_eq!(group.bounds, Bounds::new(2.0, 1.0, 20.0, 6.0));
+    assert_eq!(group.children[0].bounds, Bounds::new(1.0, 1.0, 8.0, 4.0));
+    let ElementKind::Frame(f) = &group.kind else {
+        panic!("expected frame, got {:?}", group.kind);
+    };
+    assert_eq!((f.stroke_mm, f.layout.as_ref().unwrap().gap_mm), (0.0, 1.0));
+    let rect = &group.children[1];
+    assert_eq!(rect.id, "rect-1");
+    assert_eq!(
+        rect.kind,
+        ElementKind::Frame(FrameProps {
+            stroke_mm: 0.3,
+            fill: true,
+            ..FrameProps::default()
+        })
+    );
+
+    let saved: serde_json::Value = serde_json::from_slice(&raw_template(&b)).unwrap();
+    let group = &saved["elements"][0];
+    assert!(group.get("frame").is_none());
+    assert_eq!(group["bounds"]["w"], 20.0);
+    assert_eq!(group["kind"]["type"], "frame");
+    assert_eq!(group["children"][0]["bounds"]["x"], 1.0);
+    assert_eq!(group["children"][1]["kind"]["type"], "frame");
+    assert_eq!(group["children"][1]["kind"]["stroke_mm"], 0.3);
+}
+
+/// Version 2 rects load as frames that look the same: the old default
+/// outline of 0.3 mm where none was given, an explicit one kept, and any
+/// rotation, which never showed on a rect, as `r0`.
+#[test]
+fn version_2_rects_load_as_frames() {
+    let text = br#"{"name": "old", "tape": {"width_mm": 12}, "dpi": 180,
+        "elements": [
+          {"id": "rect-1", "frame": {"x": 0, "y": 0, "w": 10, "h": 5, "rotation": "r90"},
+            "kind": {"type": "rect"}},
+          {"id": "rect-2", "frame": {"x": 12, "y": 0, "w": 10, "h": 5},
+            "kind": {"type": "rect", "stroke_mm": 0.5, "corner_radius_mm": 1}}]}"#;
+    let bytes = raw_zip(&[
+        ("manifest.json", manifest(2).as_bytes()),
+        ("template.json", text),
+    ]);
+    let t = Bundle::from_zip_reader(Cursor::new(bytes))
+        .unwrap()
+        .template;
+    assert_eq!(t.elements[0].bounds, Bounds::new(0.0, 0.0, 10.0, 5.0));
+    assert_eq!(
+        t.elements[0].kind,
+        ElementKind::Frame(FrameProps {
+            stroke_mm: 0.3,
+            ..FrameProps::default()
+        })
+    );
+    assert_eq!(
+        t.elements[1].kind,
+        ElementKind::Frame(FrameProps {
+            stroke_mm: 0.5,
+            corner_radius_mm: 1.0,
+            ..FrameProps::default()
+        })
+    );
+    assert_eq!(t.elements[1].id, "rect-2");
+}
+
+/// Returns the `template.json` a save of `b` writes.
+fn raw_template(b: &Bundle) -> Vec<u8> {
+    let mut zip = ZipArchive::new(Cursor::new(zip_bytes(b))).unwrap();
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut zip.by_name("template.json").unwrap(), &mut out).unwrap();
+    out
 }

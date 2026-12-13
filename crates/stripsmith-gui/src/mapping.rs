@@ -2,7 +2,7 @@
 //! screen points. Every conversion of the canvas goes through this module.
 
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
-use stripsmith_model::{DeviceProfile, Frame, Template};
+use stripsmith_model::{Bounds, DeviceProfile, Template};
 
 /// Screen points per inch egui assumes at a zoom factor of 1.
 const POINTS_PER_INCH: f64 = 96.0;
@@ -34,15 +34,26 @@ pub struct LabelLayout {
 }
 
 impl LabelLayout {
-    /// Returns the layout of `template`'s preview, or `None` when the
-    /// profile has no pin table entry for the tape's family and width.
+    /// Returns the layout of `template`'s preview at the length of its
+    /// stored bounds, or `None` when the profile has no pin table entry
+    /// for the tape's family and width.
     pub fn new(template: &Template, profile: &DeviceProfile) -> Option<Self> {
+        Self::with_length(template, profile, template.label_length_mm())
+    }
+
+    /// Returns the layout of a preview of `template` that is `length_mm`
+    /// long, margins included: the length a render resolved, which hug and
+    /// auto layout make depend on the data row.
+    pub fn with_length(
+        template: &Template,
+        profile: &DeviceProfile,
+        length_mm: f64,
+    ) -> Option<Self> {
         let tw = profile.tape_for(&template.tape)?;
         let pins = f64::from(tw.pin_count);
         let tape_dots = template.tape.width_mm * f64::from(profile.dpi_y) / MM_PER_INCH;
         let height = tape_dots.round().max(pins.ceil());
         let top = ((height - pins) / 2.0).round();
-        let length_mm = template.label_length_mm();
         let length_dots = profile.x_mm_to_dots(length_mm).round().max(1.0);
         let sx = f64::from(profile.dpi_y) / f64::from(profile.dpi_x);
         let width = (length_dots * sx).round().max(1.0);
@@ -125,11 +136,11 @@ impl Mapping {
         f64::from(points) / self.points_per_mm()
     }
 
-    /// Returns the screen rectangle of an element frame.
-    pub fn frame_rect(&self, frame: &Frame) -> Rect {
+    /// Returns the screen rectangle of element bounds.
+    pub fn bounds_rect(&self, bounds: &Bounds) -> Rect {
         Rect::from_two_pos(
-            self.to_screen(frame.x, frame.y),
-            self.to_screen(frame.right(), frame.bottom()),
+            self.to_screen(bounds.x, bounds.y),
+            self.to_screen(bounds.right(), bounds.bottom()),
         )
     }
 
@@ -157,10 +168,10 @@ impl Mapping {
         (lead, trail)
     }
 
-    /// Returns the image texture coordinates (0..1) of an element frame,
-    /// for drawing a frame's rendered content elsewhere.
-    pub fn frame_uv(&self, frame: &Frame) -> Rect {
-        let r = self.frame_rect(frame);
+    /// Returns the image texture coordinates (0..1) of element bounds,
+    /// for drawing the rendered content of bounds elsewhere.
+    pub fn bounds_uv(&self, bounds: &Bounds) -> Rect {
+        let r = self.bounds_rect(bounds);
         let img = self.image_rect();
         let size = img.size();
         Rect::from_min_max(

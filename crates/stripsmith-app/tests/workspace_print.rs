@@ -11,7 +11,7 @@ use serde_json::json;
 use stripsmith_app::{
     FinishAction, Note, PrintOptions, Workspace, WorkspaceOptions, finish, start,
 };
-use stripsmith_model::{Command, ElementKind, Frame, RectProps, pt_p750w};
+use stripsmith_model::{Bounds, Command, ElementKind, FrameProps, pt_p750w};
 use stripsmith_printer::brother::job::encode_finish;
 use stripsmith_printer::{JobOptions, PrinterUri};
 
@@ -65,19 +65,21 @@ fn print_open_document_to_file_printer() {
         &id,
         vec![
             Command::AddElement {
-                kind: ElementKind::Rect(RectProps::default()),
-                frame: Frame::new(0.0, 0.0, 10.0, 5.0),
+                kind: ElementKind::Frame(FrameProps::rectangle()),
+                bounds: Bounds::new(0.0, 0.0, 10.0, 5.0),
                 name: None,
                 id: None,
                 index: None,
+                parent: None,
             },
             // An image without asset path is no image and refuses nothing.
             Command::AddElement {
                 kind: ElementKind::Image(Default::default()),
-                frame: Frame::new(12.0, 0.0, 5.0, 5.0),
+                bounds: Bounds::new(12.0, 0.0, 5.0, 5.0),
                 name: None,
                 id: None,
                 index: None,
+                parent: None,
             },
         ],
     )
@@ -205,11 +207,12 @@ fn rect_document(ws: &mut Workspace, width: f64) -> stripsmith_app::DocId {
     ws.apply(
         &id,
         vec![Command::AddElement {
-            kind: ElementKind::Rect(RectProps::default()),
-            frame: Frame::new(0.0, 0.0, 10.0, 5.0),
+            kind: ElementKind::Frame(FrameProps::rectangle()),
+            bounds: Bounds::new(0.0, 0.0, 10.0, 5.0),
             name: None,
             id: None,
             index: None,
+            parent: None,
         }],
     )
     .unwrap();

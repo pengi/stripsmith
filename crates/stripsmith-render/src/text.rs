@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping, Style, Weight, Wrap};
 use stripsmith_model::{AlignH, AlignV, FontRef};
 
-use crate::fonts::FontStore;
+use crate::fonts::{FontStore, ResolvedFont};
 use crate::issue::RenderIssueCode;
 use crate::raster::Coverage;
 
@@ -92,7 +92,7 @@ impl Shaper {
             desc = desc.max(d);
         }
         // The first and last line take the font's full ascent and descent so
-        // accents and descenders stay inside the frame; lines in between
+        // accents and descenders stay inside the bounds; lines in between
         // advance by the pitch.
         let height = (self.lines.saturating_sub(1) as f32) * pitch + (asc + desc) * px;
         Measure {
@@ -108,25 +108,39 @@ fn fits(m: &Measure, b: &BoxPx) -> bool {
     m.width <= b.w + FIT_EPS_PX && m.height <= b.h + FIT_EPS_PX
 }
 
-/// Shapes and draws `spec` into `cov`, clipped to `area`.
-pub(crate) fn draw_text(
-    store: &mut FontStore,
-    cov: &mut Coverage,
-    area: BoxPx,
-    spec: &TextSpec<'_>,
-) -> TextOutcome {
-    let mut out = TextOutcome::default();
-    let Some(resolved) = store.resolve(spec.font, spec.element) else {
-        out.notes.push((
-            RenderIssueCode::NoFonts,
-            format!(
-                "Missing fonts for `{}`: none installed or embedded",
-                spec.element
-            ),
-        ));
-        return out;
-    };
-    out.notes.extend(resolved.notes.iter().cloned());
+/// Extent of a text block at a fixed size, laid out as [`draw_text`] lays
+/// it out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextExtent {
+    /// Advance width of the longest line in pixels.
+    pub width_px: f32,
+    /// From the first line's full ascent to the last line's full descent.
+    pub height_px: f32,
+    pub ascent_px: f32,
+}
+
+impl TextExtent {
+    /// Returns the row of the first baseline from the top of a box `area_h`
+    /// pixels high, rounded as [`draw_text`] rounds it.
+    pub fn first_baseline_px(&self, area_h: f32, align_v: AlignV) -> f32 {
+        (block_top(align_v, area_h, self.height_px) + self.ascent_px).round()
+    }
+}
+
+/// Returns the offset of the text block's top edge in a box `area_h`
+/// pixels high.
+fn block_top(align_v: AlignV, area_h: f32, height: f32) -> f32 {
+    match align_v {
+        AlignV::Top => 0.0,
+        AlignV::Center => (area_h - height) / 2.0,
+        AlignV::Bottom => area_h - height,
+    }
+}
+
+/// Resolves the font of `spec` and loads its content into a shaper; `None`
+/// when no font resolves.
+fn shaper(store: &mut FontStore, spec: &TextSpec<'_>) -> Option<(Shaper, ResolvedFont)> {
+    let resolved = store.resolve(spec.font, spec.element)?;
     let style = if spec.font.italic {
         Style::Italic
     } else {
@@ -146,13 +160,50 @@ pub(crate) fn draw_text(
     buffer.set_size(None, None);
     buffer.set_text(spec.content, &attrs, Shaping::Advanced, None);
     let lines = buffer.lines.len().max(1);
-    let mut shaper = Shaper {
+    let shaper = Shaper {
         buffer,
         spacing,
         px_per_pt: spec.px_per_pt as f32,
         lines,
         fallback_face: resolved.face,
     };
+    Some((shaper, resolved))
+}
+
+/// Measures `spec` at its fixed size without drawing; `None` for
+/// fit-to-frame sizes and when no font resolves.
+pub(crate) fn measure_text(store: &mut FontStore, spec: &TextSpec<'_>) -> Option<TextExtent> {
+    let SizeRule::Fixed(pt) = spec.size else {
+        return None;
+    };
+    let (mut shaper, _) = shaper(store, spec)?;
+    let m = shaper.measure(store, pt);
+    Some(TextExtent {
+        width_px: m.width,
+        height_px: m.height,
+        ascent_px: m.ascent_px,
+    })
+}
+
+/// Shapes and draws `spec` into `cov`, clipped to `area`.
+pub(crate) fn draw_text(
+    store: &mut FontStore,
+    cov: &mut Coverage,
+    area: BoxPx,
+    spec: &TextSpec<'_>,
+) -> TextOutcome {
+    let mut out = TextOutcome::default();
+    let Some((mut shaper, resolved)) = shaper(store, spec) else {
+        out.notes.push((
+            RenderIssueCode::NoFonts,
+            format!(
+                "Missing fonts for `{}`: none installed or embedded",
+                spec.element
+            ),
+        ));
+        return out;
+    };
+    out.notes.extend(resolved.notes.iter().cloned());
 
     let size_pt = match spec.size {
         SizeRule::Fixed(pt) => pt,
@@ -164,11 +215,7 @@ pub(crate) fn draw_text(
         out.overflow_px = (m.width - area.w, m.height - area.h);
     }
 
-    let top = match spec.align_v {
-        AlignV::Top => 0.0,
-        AlignV::Center => (area.h - m.height) / 2.0,
-        AlignV::Bottom => area.h - m.height,
-    };
+    let top = block_top(spec.align_v, area.h, m.height);
     let clip = (
         area.x.floor() as i64,
         area.y.floor() as i64,

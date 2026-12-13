@@ -12,7 +12,9 @@ use serde_json::json;
 use stripsmith_app::{ApplyOptions, FactsKind};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::state::lock_ws;
-use stripsmith_model::{BarcodeProps, Command, ElementKind, Frame, QrProps, Symbology, Template};
+use stripsmith_model::{
+    BarcodeProps, Bounds, Command, ElementKind, QrProps, SizeMode, Sizing, Symbology, Template,
+};
 
 /// Returns the accesskit node of the combo box labelled `label`.
 fn combo<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest::Node<'a> {
@@ -21,13 +23,14 @@ fn combo<'a>(h: &'a Harness<'_, StripsmithApp>, label: &'a str) -> egui_kittest:
         .unwrap_or_else(|| panic!("combo box {label}"))
 }
 
-fn add(h: &mut Harness<'_, StripsmithApp>, kind: ElementKind, frame: Frame, id: &str) {
+fn add(h: &mut Harness<'_, StripsmithApp>, kind: ElementKind, bounds: Bounds, id: &str) {
     let cmd = Command::AddElement {
         kind,
-        frame,
+        bounds,
         name: None,
         id: Some(id.to_owned()),
         index: None,
+        parent: None,
     };
     assert!(h.state_mut().editor.apply(vec![cmd]));
     h.run();
@@ -52,7 +55,7 @@ fn invalid_ean(h: &mut Harness<'_, StripsmithApp>) {
         symbology: Symbology::Ean13,
         ..BarcodeProps::default()
     });
-    add(h, kind, Frame::new(20.0, 1.0, 25.0, 8.0), "ean");
+    add(h, kind, Bounds::new(20.0, 1.0, 25.0, 8.0), "ean");
 }
 
 #[test]
@@ -207,24 +210,38 @@ fn qr_quiet_zone_and_module_size_are_one_step_each() {
     assert_eq!(qr_of(h.state().editor.template(), "qr-1").quiet_zone, 2);
     assert_eq!(undo_len(&h), steps + 1);
 
-    combo(&h, "Module size").click();
-    h.run();
-    h.get_by_label("1 dot (0.14 mm)");
-    h.get_by_label("8 dots (1.13 mm)");
-    h.get_by_label("2 dots (0.28 mm)").click();
-    h.run();
+    // The QR section has no module size; the Content row sets it.
+    assert!(h.query_by_label("Module size").is_none());
+    assert!(h.query_by_label_contains("Fit frame to code").is_none());
+    let fitted = qr_facts(&h).module_dots as u8;
+    h.get_by_label_contains(&format!("Fits at {fitted} dot"));
+    choose(&mut h, "Content mode", "Fixed");
     assert_eq!(
         qr_of(h.state().editor.template(), "qr-1").module_dots,
-        Some(2)
+        Some(fitted)
     );
     assert_eq!(undo_len(&h), steps + 2);
 
     combo(&h, "Module size").click();
     h.run();
-    h.get_by_label("Fit frame").click();
+    h.get_by_label("1 dot (0.14 mm)");
+    h.get_by_label("8 dots (1.13 mm)");
+    let (pick, text) = if fitted == 3 {
+        (2, "2 dots (0.28 mm)")
+    } else {
+        (3, "3 dots (0.42 mm)")
+    };
+    h.get_by_label(text).click();
     h.run();
-    assert_eq!(qr_of(h.state().editor.template(), "qr-1").module_dots, None);
+    assert_eq!(
+        qr_of(h.state().editor.template(), "qr-1").module_dots,
+        Some(pick)
+    );
     assert_eq!(undo_len(&h), steps + 3);
+
+    choose(&mut h, "Content mode", "Fit box");
+    assert_eq!(qr_of(h.state().editor.template(), "qr-1").module_dots, None);
+    assert_eq!(undo_len(&h), steps + 4);
 }
 
 #[test]
@@ -242,20 +259,8 @@ fn qr_other_quiet_zone_shows_module_count() {
     h.get_by_label("Narrow (2)");
 }
 
-#[test]
-fn fit_frame_to_code_sets_frame_in_one_step() {
-    let mut h = harness(ThemePreference::Light);
-    let cmd = Command::UpdateElement {
-        id: "qr-1".to_owned(),
-        properties: json!({"module_dots": 2, "quiet_zone": 2})
-            .as_object()
-            .unwrap()
-            .clone(),
-    };
-    h.state_mut().editor.apply(vec![cmd]);
-    select(&mut h, "qr-1");
-    let before = frame_of(&h, "qr-1");
-    let facts = |h: &Harness<'_, StripsmithApp>| match h
+fn qr_facts(h: &Harness<'_, StripsmithApp>) -> stripsmith_app::QrFacts {
+    match h
         .state()
         .editor
         .preview
@@ -264,31 +269,70 @@ fn fit_frame_to_code_sets_frame_in_one_step() {
     {
         Some(FactsKind::Qr(f)) => f,
         other => panic!("{other:?}"),
-    };
-    let code = facts(&h);
-    assert_eq!(code.module_dots, 2);
-    let steps = undo_len(&h);
-    h.get_by_label_contains("Fit frame to code").click();
-    h.run();
-    let after = frame_of(&h, "qr-1");
-    assert_eq!(undo_len(&h), steps + 1);
-    assert_eq!((after.x, after.y), (before.x, before.y));
-    assert_eq!(after.w, after.h);
-    // Half a dot of slack over the code's size.
+    }
+}
+
+/// Hug content on a fit-box QR code switches Content to Fixed at the
+/// fitted module size and hugs in one step; Fit box while hugging fixes
+/// the shown size in one step.
+#[test]
+fn hug_on_fit_box_qr_fixes_module_size_in_one_step() {
+    let mut h = harness(ThemePreference::Light);
+    select(&mut h, "qr-1");
+    let before = bounds_of(&h, "qr-1");
+    let code = qr_facts(&h);
+    assert!(code.module_dots > 0, "{code:?}");
     assert!(
-        after.w >= code.size_mm && after.w - code.size_mm < 0.1,
-        "{after:?} for {code:?}"
+        qr_of(h.state().editor.template(), "qr-1")
+            .module_dots
+            .is_none()
     );
-    // The code keeps its size, now filling the frame.
-    assert_eq!(facts(&h).size_mm, code.size_mm);
-    // "Fit frame" keeps the module size in the fitted frame.
-    let cmd = Command::UpdateElement {
-        id: "qr-1".to_owned(),
-        properties: json!({"module_dots": null}).as_object().unwrap().clone(),
-    };
-    h.state_mut().editor.apply(vec![cmd]);
+    let steps = undo_len(&h);
+
+    for axis in ["Width", "Height"] {
+        choose(&mut h, &format!("{axis} mode"), "Hug content");
+    }
+    let t = h.state().editor.template();
+    assert_eq!(qr_of(t, "qr-1").module_dots, Some(code.module_dots as u8));
+    let s = t.element("qr-1").unwrap().sizing;
+    assert_eq!(
+        (s.width.mode, s.height.mode),
+        (SizeMode::Hug, SizeMode::Hug)
+    );
+    assert_eq!(undo_len(&h), steps + 2);
+    // The code keeps its size and the box follows it.
+    assert_eq!(qr_facts(&h).size_mm, code.size_mm);
+    let hugged = h.state().editor.bounds("qr-1").unwrap();
+    assert!((hugged.w - code.size_mm).abs() < 0.2, "{hugged:?} {code:?}");
+
+    choose(&mut h, "Content mode", "Fit box");
+    let e = h.state().editor.template().element("qr-1").unwrap().clone();
+    assert_eq!(qr_of(h.state().editor.template(), "qr-1").module_dots, None);
+    assert_eq!(e.sizing, Sizing::default());
+    assert!(
+        (e.bounds.w - hugged.w).abs() < 1e-6,
+        "{:?} {hugged:?}",
+        e.bounds
+    );
+    assert!(
+        (e.bounds.h - hugged.h).abs() < 1e-6,
+        "{:?} {hugged:?}",
+        e.bounds
+    );
+    assert_eq!(undo_len(&h), steps + 3);
+
+    for _ in 0..3 {
+        h.state_mut().editor.undo();
+    }
     h.run();
-    assert_eq!(facts(&h).module_dots, 2);
+    assert_eq!(bounds_of(&h, "qr-1"), before);
+    assert!(
+        qr_of(h.state().editor.template(), "qr-1")
+            .module_dots
+            .is_none()
+    );
+    let s = h.state().editor.template().element("qr-1").unwrap().sizing;
+    assert_eq!(s, Sizing::default());
 }
 
 #[test]

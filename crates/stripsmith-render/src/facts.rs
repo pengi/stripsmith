@@ -33,9 +33,9 @@ pub struct TextFacts {
 pub struct QrFacts {
     /// Modules per side of the symbol, without quiet zone.
     pub modules: usize,
-    /// Blank modules per side inside the frame.
+    /// Blank modules per side inside the bounds.
     pub quiet_zone: usize,
-    /// Printer dots per module; 0 when the code does not fit the frame.
+    /// Printer dots per module; 0 when the code does not fit the bounds.
     pub module_dots: usize,
     /// Side of the code including its quiet zone, in mm.
     pub size_mm: f64,
@@ -47,12 +47,12 @@ pub struct BarcodeFacts {
     /// Modules including both quiet zones.
     pub modules: usize,
     /// Printer dots per module (narrowest bar); 0 when the bars do not fit
-    /// the frame.
+    /// the bounds.
     pub bar_dots: usize,
     /// Width of the bars including quiet zones, in mm.
     pub width_mm: f64,
-    /// Frame width the symbol needs at 1-dot bars, in mm.
-    pub min_frame_mm: f64,
+    /// Bounds width the symbol needs at 1-dot bars, in mm.
+    pub min_width_mm: f64,
 }
 
 /// Rounds to 0.01, the precision facts report lengths and sizes in.

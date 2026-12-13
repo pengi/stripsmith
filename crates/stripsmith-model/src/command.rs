@@ -2,21 +2,25 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::element::{Element, ElementKind, Frame};
+use crate::arrange;
+use crate::element::{AutoLayout, Bounds, Element, ElementKind, FrameProps, Rotation, Sizing};
 use crate::error::ModelError;
 use crate::profile::{DeviceProfile, reference_height_mm, resolutions};
 use crate::tape::{Requirements, TapeSpec, widths_match};
-use crate::template::{Field, LabelLength, Margins, Template, is_valid_field_name};
+use crate::template::{
+    Field, IdAllocator, LabelLength, Location, Margins, Template, is_valid_field_name,
+};
 
-/// Target z-position of an element. The last element draws on top.
+/// Target z-position of an element among its siblings. The last sibling
+/// draws on top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ZPosition {
-    /// On top of all other elements.
+    /// On top of all siblings.
     Front,
-    /// Below all other elements.
+    /// Below all siblings.
     Back,
-    /// At this index in `elements` (0 is the bottom).
+    /// At this index among the siblings (0 is the bottom).
     Index(usize),
 }
 
@@ -24,24 +28,43 @@ pub enum ZPosition {
 ///
 /// [`Command::apply`] returns the inverse command, which restores the exact
 /// prior state; undo stacks store those inverses.
+///
+/// Elements form a tree: `parent` names a `frame` element, `None` the top
+/// level, and `index` counts among that parent's children. Bounds are as
+/// stored: a child's bounds are relative to its parent's origin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    /// Adds an element. Without `id`, generates `<type>-<n>`; without
-    /// `index`, places it on top.
+    /// Adds an element to `parent` (a frame; absent: the top level).
+    /// Without `id`, generates `<type>-<n>`; without `index`, places it on
+    /// top of its siblings.
     AddElement {
         kind: ElementKind,
-        frame: Frame,
+        bounds: Bounds,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
         id: Option<String>,
         #[serde(default)]
         index: Option<usize>,
+        #[serde(default)]
+        parent: Option<String>,
     },
-    /// Removes an element.
+    /// Inserts an element with its whole subtree into `parent` (a frame;
+    /// absent: the top level); without `index`, on top of its siblings.
+    /// Every id in the subtree must be new.
+    InsertElement {
+        #[serde(default)]
+        parent: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+        element: Element,
+    },
+    /// Removes an element with its subtree.
     RemoveElement { id: String },
-    /// Copies an element directly above the original, offset by the deltas.
+    /// Copies an element with its subtree directly above the original,
+    /// offset by the deltas. The copy gets `new_id` (absent: generated), its
+    /// descendants generated ids.
     DuplicateElement {
         id: String,
         #[serde(default)]
@@ -51,19 +74,23 @@ pub enum Command {
         #[serde(default)]
         dy_mm: f64,
     },
-    /// Sets position, size and rotation of an element.
-    SetFrame { id: String, frame: Frame },
-    /// Moves an element by a delta in mm.
+    /// Sets the stored position, size and rotation of an element. A frame's
+    /// rotation must be `r0`.
+    SetBounds { id: String, bounds: Bounds },
+    /// Moves an element by a delta in mm; its children move with it.
     MoveElement { id: String, dx_mm: f64, dy_mm: f64 },
+    /// Sets the size rules of an element.
+    SetSizing { id: String, sizing: Sizing },
     /// Merges `properties` into the element's kind (JSON merge patch, RFC
     /// 7386): given keys change, `null` resets a key to its default. A
     /// different `type` (or `mode` of a nested object) starts from that
-    /// variant's defaults.
+    /// variant's defaults. A frame with children stays a frame.
     UpdateElement {
         id: String,
         properties: Map<String, Value>,
     },
-    /// Replaces the element's kind and all its properties.
+    /// Replaces the element's kind and all its properties. A frame with
+    /// children stays a frame.
     ReplaceElementKind { id: String, kind: ElementKind },
     /// Sets the display name of an element (not its id).
     RenameElement {
@@ -71,8 +98,47 @@ pub enum Command {
         #[serde(default)]
         name: Option<String>,
     },
-    /// Moves an element in the z-order.
+    /// Moves an element in the z-order among its siblings.
     ReorderElement { id: String, position: ZPosition },
+    /// Moves an element with its subtree into `parent` (a frame; absent:
+    /// the top level) at `index` among the parent's children after the
+    /// element left its old place (absent: on top). Re-bases the stored
+    /// bounds so the element keeps its position on the label; `bounds`, if
+    /// given, is stored as is instead.
+    MoveToParent {
+        id: String,
+        #[serde(default)]
+        parent: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default)]
+        bounds: Option<Bounds>,
+    },
+    /// Wraps sibling elements in a new frame without outline or fill in
+    /// their parent, at the place of the topmost of them. The frame's
+    /// bounds enclose their
+    /// bounds; they keep their order and their position on the label.
+    /// Without `id`, generates `frame-<n>`. The inverse is a `batch` of
+    /// removals and insertions that restores the elements exactly.
+    GroupElements {
+        ids: Vec<String>,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        layout: Option<AutoLayout>,
+    },
+    /// Replaces a frame with its children, which keep their position on the
+    /// label. The inverse is a `batch` that re-inserts the frame as it was.
+    Ungroup { id: String },
+    /// Wraps sibling elements in auto-layout frames inferred from their
+    /// positions: rows of elements side by side along the tape (`Row`)
+    /// and, for more than one line, a column of the lines (`Stack`) at the
+    /// selection's position. Texts with a size in points and the new
+    /// frames hug their content. A single element stays unchanged. The
+    /// inverse is a `batch` that restores the elements exactly.
+    AutoLayout { ids: Vec<String> },
     /// Adds an input field; without `index`, appends it.
     AddField {
         field: Field,
@@ -108,7 +174,7 @@ pub enum Command {
     /// Sets the template description.
     DescribeTemplate { description: String },
     /// Sets the target tape and scales the layout by the ratio of printable
-    /// heights: frames, stroke widths and font sizes scale uniformly about
+    /// heights: bounds, stroke widths and font sizes scale uniformly about
     /// the leading margin; margins stay; a fixed length scales its content
     /// part.
     ConvertToTape { tape: TapeSpec },
@@ -123,14 +189,20 @@ impl Command {
     pub fn op_name(&self) -> &'static str {
         match self {
             Command::AddElement { .. } => "add_element",
+            Command::InsertElement { .. } => "insert_element",
             Command::RemoveElement { .. } => "remove_element",
             Command::DuplicateElement { .. } => "duplicate_element",
-            Command::SetFrame { .. } => "set_frame",
+            Command::SetBounds { .. } => "set_bounds",
             Command::MoveElement { .. } => "move_element",
+            Command::SetSizing { .. } => "set_sizing",
             Command::UpdateElement { .. } => "update_element",
             Command::ReplaceElementKind { .. } => "replace_element_kind",
             Command::RenameElement { .. } => "rename_element",
             Command::ReorderElement { .. } => "reorder_element",
+            Command::MoveToParent { .. } => "move_to_parent",
+            Command::GroupElements { .. } => "group_elements",
+            Command::Ungroup { .. } => "ungroup",
+            Command::AutoLayout { .. } => "auto_layout",
             Command::AddField { .. } => "add_field",
             Command::UpdateField { .. } => "update_field",
             Command::ReplaceField { .. } => "replace_field",
@@ -155,35 +227,29 @@ impl Command {
         match self {
             Command::AddElement {
                 kind,
-                frame,
+                bounds,
                 name,
                 id,
                 index,
+                parent,
             } => {
-                check_frame(frame)?;
                 let id = id.clone().unwrap_or_else(|| t.next_element_id(kind));
-                check_new_id(t, &id)?;
-                let index = check_insert_index(*index, t.elements.len())?;
-                t.elements.insert(
-                    index,
-                    Element {
-                        id: id.clone(),
-                        name: name.clone(),
-                        frame: *frame,
-                        kind: kind.clone(),
-                    },
-                );
-                Ok(Command::RemoveElement { id })
+                let mut e = Element::new(id, *bounds, kind.clone());
+                e.name = name.clone();
+                insert(t, parent.as_deref(), *index, e)
             }
+            Command::InsertElement {
+                parent,
+                index,
+                element,
+            } => insert(t, parent.as_deref(), *index, element.clone()),
             Command::RemoveElement { id } => {
-                let index = t.element_index(id)?;
-                let e = t.elements.remove(index);
-                Ok(Command::AddElement {
-                    kind: e.kind,
-                    frame: e.frame,
-                    name: e.name,
-                    id: Some(e.id),
+                let Location { parent, index } = t.location(id)?;
+                let element = t.siblings_mut(parent.as_deref())?.remove(index);
+                Ok(Command::InsertElement {
+                    parent,
                     index: Some(index),
+                    element,
                 })
             }
             Command::DuplicateElement {
@@ -193,43 +259,60 @@ impl Command {
                 dy_mm,
             } => {
                 check_finite("offset", &[*dx_mm, *dy_mm])?;
-                let index = t.element_index(id)?;
-                let mut copy = t.elements[index].clone();
-                let new_id = new_id
-                    .clone()
-                    .unwrap_or_else(|| t.next_element_id(&copy.kind));
-                check_new_id(t, &new_id)?;
-                copy.id = new_id.clone();
-                copy.frame.x += dx_mm;
-                copy.frame.y += dy_mm;
-                t.elements.insert(index + 1, copy);
-                Ok(Command::RemoveElement { id: new_id })
+                let Location { parent, index } = t.location(id)?;
+                let mut copy = t.siblings(parent.as_deref())?[index].clone();
+                let mut ids = IdAllocator::new(t);
+                copy.id = match new_id {
+                    Some(new_id) => {
+                        check_new_id(t, new_id)?;
+                        ids.taken.push(new_id.clone());
+                        new_id.clone()
+                    }
+                    None => ids.next(&copy.kind),
+                };
+                for c in &mut copy.children {
+                    c.for_each_mut(&mut |e| e.id = ids.next(&e.kind));
+                }
+                copy.bounds.x += dx_mm;
+                copy.bounds.y += dy_mm;
+                insert(t, parent.as_deref(), Some(index + 1), copy)
             }
-            Command::SetFrame { id, frame } => {
-                check_frame(frame)?;
+            Command::SetBounds { id, bounds } => {
+                check_bounds(bounds)?;
                 let e = element_mut(t, id)?;
-                let old = std::mem::replace(&mut e.frame, *frame);
-                Ok(Command::SetFrame {
+                check_shape(&e.id, &e.kind, bounds, &e.children)?;
+                let old = std::mem::replace(&mut e.bounds, *bounds);
+                Ok(Command::SetBounds {
                     id: id.clone(),
-                    frame: old,
+                    bounds: old,
                 })
             }
             Command::MoveElement { id, dx_mm, dy_mm } => {
                 check_finite("offset", &[*dx_mm, *dy_mm])?;
                 let e = element_mut(t, id)?;
-                // Inverse is the old frame, not the negated delta: x + d - d
+                // Inverse holds the old bounds, not the negated delta: x + d - d
                 // does not always round-trip in floating point.
-                let old = e.frame;
-                e.frame.x += dx_mm;
-                e.frame.y += dy_mm;
-                Ok(Command::SetFrame {
+                let old = e.bounds;
+                e.bounds.x += dx_mm;
+                e.bounds.y += dy_mm;
+                Ok(Command::SetBounds {
                     id: id.clone(),
-                    frame: old,
+                    bounds: old,
+                })
+            }
+            Command::SetSizing { id, sizing } => {
+                check_sizing(sizing)?;
+                let e = element_mut(t, id)?;
+                let old = std::mem::replace(&mut e.sizing, *sizing);
+                Ok(Command::SetSizing {
+                    id: id.clone(),
+                    sizing: old,
                 })
             }
             Command::UpdateElement { id, properties } => {
                 let e = element_mut(t, id)?;
                 let kind = patch_kind(id, &e.kind, properties)?;
+                check_shape(&e.id, &kind, &e.bounds, &e.children)?;
                 let old = std::mem::replace(&mut e.kind, kind);
                 Ok(Command::ReplaceElementKind {
                     id: id.clone(),
@@ -238,6 +321,7 @@ impl Command {
             }
             Command::ReplaceElementKind { id, kind } => {
                 let e = element_mut(t, id)?;
+                check_shape(&e.id, kind, &e.bounds, &e.children)?;
                 let old = std::mem::replace(&mut e.kind, kind.clone());
                 Ok(Command::ReplaceElementKind {
                     id: id.clone(),
@@ -253,8 +337,12 @@ impl Command {
                 })
             }
             Command::ReorderElement { id, position } => {
-                let from = t.element_index(id)?;
-                let last = t.elements.len() - 1;
+                let Location {
+                    parent,
+                    index: from,
+                } = t.location(id)?;
+                let siblings = t.siblings_mut(parent.as_deref())?;
+                let last = siblings.len() - 1;
                 let to = match *position {
                     ZPosition::Front => last,
                     ZPosition::Back => 0,
@@ -266,12 +354,77 @@ impl Command {
                         });
                     }
                 };
-                let e = t.elements.remove(from);
-                t.elements.insert(to, e);
+                let e = siblings.remove(from);
+                siblings.insert(to, e);
                 Ok(Command::ReorderElement {
                     id: id.clone(),
                     position: ZPosition::Index(from),
                 })
+            }
+            Command::MoveToParent {
+                id,
+                parent,
+                index,
+                bounds,
+            } => move_to_parent(t, id, parent.as_deref(), *index, *bounds),
+            Command::GroupElements {
+                ids,
+                id,
+                name,
+                layout,
+            } => {
+                let (parent, mut indices) = sibling_indices(t, ids)?;
+                let id = id.clone().unwrap_or_else(|| {
+                    t.next_element_id(&ElementKind::Frame(FrameProps::default()))
+                });
+                check_new_id(t, &id)?;
+                let siblings = t.siblings(parent.as_deref())?;
+                indices.sort_unstable();
+                let mut children: Vec<Element> =
+                    indices.iter().map(|&i| siblings[i].clone()).collect();
+                let Some(b) = arrange::enclosing(children.iter().map(|c| c.bounds)) else {
+                    return Err(ModelError::EmptySelection);
+                };
+                for c in &mut children {
+                    c.bounds.x -= b.x;
+                    c.bounds.y -= b.y;
+                }
+                let mut frame = Element::new(
+                    id,
+                    b,
+                    ElementKind::Frame(FrameProps {
+                        layout: layout.clone(),
+                        ..FrameProps::default()
+                    }),
+                );
+                frame.name = name.clone();
+                frame.children = children;
+                replace_siblings(t, parent, &indices, vec![frame])
+            }
+            Command::Ungroup { id } => {
+                let e = t
+                    .element(id)
+                    .ok_or_else(|| ModelError::UnknownElement(id.clone()))?;
+                if !e.is_frame() {
+                    return Err(ModelError::NotAFrame(id.clone()));
+                }
+                let (gx, gy) = (e.bounds.x, e.bounds.y);
+                let mut children = e.children.clone();
+                for c in &mut children {
+                    c.bounds.x += gx;
+                    c.bounds.y += gy;
+                }
+                let Location { parent, index } = t.location(id)?;
+                replace_siblings(t, parent, &[index], children)
+            }
+            Command::AutoLayout { ids } => {
+                let proposal = arrange::propose_auto_layout(t, ids)?;
+                let Some(frame) = proposal.frame else {
+                    return Ok(Command::Batch {
+                        commands: Vec::new(),
+                    });
+                };
+                replace_siblings(t, proposal.parent, &proposal.indices, vec![frame])
             }
             Command::AddField { field, index } => {
                 check_field(t, field, None)?;
@@ -378,6 +531,177 @@ fn check_new_id(t: &Template, id: &str) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// Checks the rules a single element obeys whatever its place: only frames
+/// have children, and a frame's rotation is `r0`.
+fn check_shape(
+    id: &str,
+    kind: &ElementKind,
+    bounds: &Bounds,
+    children: &[Element],
+) -> Result<(), ModelError> {
+    let frame = matches!(kind, ElementKind::Frame(_));
+    if !frame && !children.is_empty() {
+        return Err(ModelError::FrameHasChildren(id.to_owned()));
+    }
+    if frame && bounds.rotation != Rotation::R0 {
+        return Err(ModelError::FrameRotation(id.to_owned()));
+    }
+    Ok(())
+}
+
+/// Checks a subtree for insertion into `t`: ids non-empty and new, bounds
+/// finite, children on frames only, frames unrotated.
+fn check_subtree(t: &Template, root: &Element) -> Result<(), ModelError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = Ok(());
+    root.for_each(&mut |e| {
+        if result.is_err() {
+            return;
+        }
+        result = (|| {
+            check_new_id(t, &e.id)?;
+            if !seen.insert(e.id.clone()) {
+                return Err(ModelError::DuplicateElement(e.id.clone()));
+            }
+            check_bounds(&e.bounds)?;
+            check_sizing(&e.sizing)?;
+            if !e.is_frame() && !e.children.is_empty() {
+                return Err(ModelError::ChildrenOutsideFrame(e.id.clone()));
+            }
+            check_shape(&e.id, &e.kind, &e.bounds, &e.children)
+        })();
+    });
+    result
+}
+
+fn check_sizing(s: &Sizing) -> Result<(), ModelError> {
+    let limits: Vec<f64> = [s.width, s.height]
+        .iter()
+        .flat_map(|r| [r.min_mm, r.max_mm])
+        .flatten()
+        .collect();
+    check_finite("sizing", &limits)
+}
+
+/// Inserts `e` into `parent` and returns the inverse.
+fn insert(
+    t: &mut Template,
+    parent: Option<&str>,
+    index: Option<usize>,
+    e: Element,
+) -> Result<Command, ModelError> {
+    check_subtree(t, &e)?;
+    let siblings = t.siblings_mut(parent)?;
+    let index = check_insert_index(index, siblings.len())?;
+    let id = e.id.clone();
+    siblings.insert(index, e);
+    Ok(Command::RemoveElement { id })
+}
+
+/// Returns the common parent of the elements `ids` and their indices in it,
+/// in the order of `ids`.
+pub(crate) fn sibling_indices(
+    t: &Template,
+    ids: &[String],
+) -> Result<(Option<String>, Vec<usize>), ModelError> {
+    let mut parent = None;
+    let mut indices = Vec::with_capacity(ids.len());
+    for (n, id) in ids.iter().enumerate() {
+        if ids[..n].contains(id) {
+            return Err(ModelError::DuplicateElement(id.clone()));
+        }
+        let loc = t.location(id)?;
+        match &parent {
+            None => parent = Some(loc.parent),
+            Some(p) if *p != loc.parent => return Err(ModelError::ExpectedSiblings),
+            Some(_) => {}
+        }
+        indices.push(loc.index);
+    }
+    let parent = parent.ok_or(ModelError::EmptySelection)?;
+    Ok((parent, indices))
+}
+
+/// Replaces the children of `parent` at the ascending `indices` with
+/// `replacement`, placed where the last of them was, as one batch of
+/// removals and insertions. Returns the batch's inverse, which restores the
+/// removed subtrees exactly.
+fn replace_siblings(
+    t: &mut Template,
+    parent: Option<String>,
+    indices: &[usize],
+    replacement: Vec<Element>,
+) -> Result<Command, ModelError> {
+    let siblings = t.siblings(parent.as_deref())?;
+    let Some(&last) = indices.last() else {
+        return Err(ModelError::EmptySelection);
+    };
+    // Removing from the top keeps the lower indices valid; the inverse then
+    // re-inserts from the bottom up.
+    let mut commands: Vec<Command> = indices
+        .iter()
+        .rev()
+        .map(|&i| Command::RemoveElement {
+            id: siblings[i].id.clone(),
+        })
+        .collect();
+    let at = last + 1 - indices.len();
+    commands.extend(replacement.into_iter().enumerate().map(|(k, element)| {
+        Command::InsertElement {
+            parent: parent.clone(),
+            index: Some(at + k),
+            element,
+        }
+    }));
+    Command::Batch { commands }.apply(t)
+}
+
+fn move_to_parent(
+    t: &mut Template,
+    id: &str,
+    parent: Option<&str>,
+    index: Option<usize>,
+    bounds: Option<Bounds>,
+) -> Result<Command, ModelError> {
+    let from = t.location(id)?;
+    if let Some(p) = parent {
+        let moved = t
+            .element(id)
+            .ok_or_else(|| ModelError::UnknownElement(id.to_owned()))?;
+        let mut cycle = false;
+        moved.for_each(&mut |e| cycle |= e.id == p);
+        if cycle {
+            return Err(ModelError::ParentCycle {
+                id: id.to_owned(),
+                parent: p.to_owned(),
+            });
+        }
+    }
+    let len = t.siblings(parent)?.len() - usize::from(from.parent.as_deref() == parent);
+    let index = check_insert_index(index, len)?;
+    let (ox, oy) = t.origin(from.parent.as_deref())?;
+    let (nx, ny) = t.origin(parent)?;
+    let e = element_mut(t, id)?;
+    // Adding the origin difference keeps the bounds bit-exact when the
+    // parent stays.
+    let new_bounds = bounds.unwrap_or(Bounds {
+        x: e.bounds.x + (ox - nx),
+        y: e.bounds.y + (oy - ny),
+        ..e.bounds
+    });
+    check_bounds(&new_bounds)?;
+    check_shape(id, &e.kind, &new_bounds, &e.children)?;
+    let old_bounds = std::mem::replace(&mut e.bounds, new_bounds);
+    let element = t.siblings_mut(from.parent.as_deref())?.remove(from.index);
+    t.siblings_mut(parent)?.insert(index, element);
+    Ok(Command::MoveToParent {
+        id: id.to_owned(),
+        parent: from.parent,
+        index: Some(from.index),
+        bounds: Some(old_bounds),
+    })
+}
+
 fn check_insert_index(index: Option<usize>, len: usize) -> Result<usize, ModelError> {
     match index {
         None => Ok(len),
@@ -409,8 +733,8 @@ fn check_dpi(dpi: u32) -> Result<(), ModelError> {
     })
 }
 
-fn check_frame(f: &Frame) -> Result<(), ModelError> {
-    check_finite("frame", &[f.x, f.y, f.w, f.h])
+fn check_bounds(f: &Bounds) -> Result<(), ModelError> {
+    check_finite("bounds", &[f.x, f.y, f.w, f.h])
 }
 
 /// Checks a field for insertion or replacement; `replacing` is the index of
@@ -559,14 +883,17 @@ pub fn convert_to_tape(t: &Template, tape: &TapeSpec) -> Result<Template, ModelE
     let s = height(tape)? / height(&t.tape)?;
     let mut out = t.clone();
     out.tape = tape.clone();
-    for e in &mut out.elements {
-        let f = &mut e.frame;
+    // Child bounds are relative to their parent's origin, so scaling all
+    // stored bounds about their own origin scales the absolute bounds too.
+    out.for_each_element_mut(|e| {
+        let f = &mut e.bounds;
         f.x *= s;
         f.y *= s;
         f.w *= s;
         f.h *= s;
         e.kind.scale(s);
-    }
+        e.sizing.scale(s);
+    });
     if let LabelLength::Fixed { mm } = &mut out.length {
         let margins = t.margins.leading_mm + t.margins.trailing_mm;
         *mm = (*mm - margins) * s + margins;

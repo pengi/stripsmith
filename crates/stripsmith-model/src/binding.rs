@@ -68,10 +68,10 @@ pub fn template_placeholders(
     template: &Template,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, ModelError> {
     let mut out = BTreeMap::new();
-    for e in &template.elements {
-        let names = element_placeholders(e)?;
+    for n in template.walk() {
+        let names = element_placeholders(n.element)?;
         if !names.is_empty() {
-            out.insert(e.id.clone(), names);
+            out.insert(n.element.id.clone(), names);
         }
     }
     Ok(out)
@@ -108,31 +108,45 @@ pub fn bind(template: &Template, data: &Map<String, Value>) -> Result<BoundTempl
     let env = environment();
     let ctx = minijinja::Value::from(Serde(&values));
     let mut bound = template.clone();
-    for e in &mut bound.elements {
-        let id = e.id.clone();
-        for source in e.kind.template_strings_mut() {
-            if !has_markup(source) {
-                continue;
-            }
-            let tmpl =
-                env.template_from_str(source)
-                    .map_err(|err| ModelError::PlaceholderSyntax {
-                        element: id.clone(),
-                        reason: err.to_string(),
-                    })?;
-            let rendered = tmpl
-                .render(&ctx)
-                .map_err(|err| ModelError::PlaceholderRender {
-                    element: id.clone(),
-                    reason: err.to_string(),
-                })?;
-            *source = rendered;
+    let mut result = Ok(());
+    bound.for_each_element_mut(|e| {
+        if result.is_ok() {
+            result = bind_element(&env, &ctx, e);
         }
-    }
+    });
+    result?;
     Ok(BoundTemplate {
         template: bound,
         values,
     })
+}
+
+/// Renders the placeholders of one element in place.
+fn bind_element(
+    env: &Environment<'_>,
+    ctx: &minijinja::Value,
+    e: &mut Element,
+) -> Result<(), ModelError> {
+    let id = e.id.clone();
+    for source in e.kind.template_strings_mut() {
+        if !has_markup(source) {
+            continue;
+        }
+        let tmpl = env
+            .template_from_str(source)
+            .map_err(|err| ModelError::PlaceholderSyntax {
+                element: id.clone(),
+                reason: err.to_string(),
+            })?;
+        let rendered = tmpl
+            .render(ctx)
+            .map_err(|err| ModelError::PlaceholderRender {
+                element: id.clone(),
+                reason: err.to_string(),
+            })?;
+        *source = rendered;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

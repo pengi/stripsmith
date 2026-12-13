@@ -5,24 +5,24 @@ use eframe::egui::{self, Id, RichText, Ui};
 use egui_phosphor::regular as icon;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use stripsmith_app::{FactsKind, QrFacts};
+use stripsmith_app::FactsKind;
 use stripsmith_model::{
-    AlignH, AlignV, BarcodeProps, Command, Dither, Element, ElementKind, FontRef, FontSize, Frame,
-    ImageFit, ImageProps, LineDirection, LineProps, QR_MAX_MODULE_DOTS, QR_STANDARD_QUIET_ZONE,
-    QrEcc, QrProps, RectProps, Symbology, TextProps, placeholders,
+    AlignH, AlignV, BarcodeProps, Command, Dither, Element, ElementKind, FontRef, FrameProps,
+    ImageProps, LineDirection, LineProps, QR_STANDARD_QUIET_ZONE, QrEcc, QrProps, Symbology,
+    TextProps, placeholders,
 };
 
 use crate::fonts;
 use crate::inspector::{Form, grid, row_label};
 use crate::issues;
-use crate::state::{Editor, round_mm};
+use crate::state::Editor;
 use crate::theme::{self, IconButton};
 use crate::tools;
 
 /// Width of combo boxes; with the label column it stays inside the
 /// inspector's default width, so the panel does not grow with the
 /// selection.
-const COMBO_WIDTH: f32 = 136.0;
+pub(crate) const COMBO_WIDTH: f32 = 136.0;
 /// Width of the font family button, points.
 const FAMILY_WIDTH: f32 = 168.0;
 
@@ -45,12 +45,6 @@ const ECC: [(QrEcc, &str); 4] = [
     (QrEcc::High, "High (30 %)"),
 ];
 
-const FITS: [(ImageFit, &str); 3] = [
-    (ImageFit::Contain, "Contain"),
-    (ImageFit::Cover, "Cover"),
-    (ImageFit::Stretch, "Stretch"),
-];
-
 const DITHERS: [(Dither, &str); 3] = [
     (Dither::Threshold, "Threshold"),
     (Dither::FloydSteinberg, "Floyd–Steinberg"),
@@ -65,7 +59,7 @@ const DIRECTIONS: [(LineDirection, &str); 4] = [
 ];
 
 /// Returns an update of one property of element `id`.
-fn update(id: &str, key: &str, value: impl Serialize) -> Command {
+pub(crate) fn update(id: &str, key: &str, value: impl Serialize) -> Command {
     let mut properties = Map::new();
     properties.insert(
         key.to_owned(),
@@ -139,11 +133,11 @@ fn icon_choice<T: Copy + PartialEq>(
 /// Shows the form of `e`'s kind.
 pub(crate) fn show(ui: &mut Ui, form: &mut Form<'_>, e: &Element) {
     match &e.kind {
-        ElementKind::Text(t) => text(ui, form, &e.id, t),
+        ElementKind::Text(t) => text(ui, form, e, t),
         ElementKind::Barcode(b) => barcode(ui, form, &e.id, b),
-        ElementKind::Qr(q) => qr(ui, form, &e.id, e.frame, q),
+        ElementKind::Qr(q) => qr(ui, form, &e.id, q),
         ElementKind::Image(i) => image(ui, form, &e.id, i),
-        ElementKind::Rect(r) => rect(ui, form, &e.id, r),
+        ElementKind::Frame(f) => frame_style(ui, form, &e.id, f),
         ElementKind::Line(l) => line(ui, form, &e.id, l),
     }
 }
@@ -233,7 +227,8 @@ fn insert_placeholder(ctx: &egui::Context, text_id: Id, source: &str, name: &str
     out
 }
 
-fn text(ui: &mut Ui, form: &mut Form<'_>, id: &str, t: &TextProps) {
+fn text(ui: &mut Ui, form: &mut Form<'_>, e: &Element, t: &TextProps) {
+    let id = e.id.as_str();
     let label = theme::section_heading(ui, "Text");
     template_text(ui, form, ("content", id), &t.content, true, label, |s| {
         update(id, "content", s)
@@ -287,39 +282,6 @@ fn text(ui: &mut Ui, form: &mut Form<'_>, id: &str, t: &TextProps) {
         face_note(ui, info.as_ref(), &t.font, |face| {
             form.fonts.is_embedded_face(face)
         });
-        ui.end_row();
-
-        let label = row_label(ui, "Size");
-        let fit = matches!(t.size, FontSize::FitFrame { .. });
-        if let Some(fit_sel) = choice(
-            ui,
-            ("size-mode", id),
-            label,
-            fit,
-            &[(true, "Fit frame"), (false, "Fixed")],
-        ) {
-            let size = match (fit_sel, t.size) {
-                (false, FontSize::FitFrame { max_pt }) => FontSize::Points { pt: max_pt },
-                (true, FontSize::Points { pt }) => FontSize::FitFrame { max_pt: pt },
-                (_, s) => s,
-            };
-            form.immediate.push(update(id, "size", size));
-        }
-        ui.end_row();
-        let (text, pt) = match t.size {
-            FontSize::FitFrame { max_pt } => ("Max size", max_pt),
-            FontSize::Points { pt } => ("Font size", pt),
-        };
-        let label = row_label(ui, text);
-        let size = t.size;
-        form.number(ui, ("pt", id), pt, 1.0..=400.0, 0.2, " pt", |v| {
-            let size = match size {
-                FontSize::FitFrame { .. } => FontSize::FitFrame { max_pt: v },
-                FontSize::Points { .. } => FontSize::Points { pt: v },
-            };
-            update(id, "size", size)
-        })
-        .labelled_by(label);
         ui.end_row();
 
         let label = row_label(ui, "Line spacing");
@@ -453,8 +415,8 @@ fn barcode(ui: &mut Ui, form: &mut Form<'_>, id: &str, b: &BarcodeProps) {
             ui,
             format!(
                 "Needs at least {:.1} mm; {:.1} mm for 2-dot bars",
-                f.min_frame_mm,
-                2.0 * f.min_frame_mm
+                f.min_width_mm,
+                2.0 * f.min_width_mm
             ),
         );
     }
@@ -498,35 +460,7 @@ fn quiet_zone_options(current: u8) -> Vec<(u8, String)> {
     out
 }
 
-/// Returns the module size choices: "Fit frame", then 1 to 8 dots with
-/// their size at `dpi`.
-fn module_size_options(dpi: Option<u32>) -> Vec<(Option<u8>, String)> {
-    let mut out = vec![(None, "Fit frame".to_owned())];
-    for d in 1..=QR_MAX_MODULE_DOTS {
-        let dots = if d == 1 { "dot" } else { "dots" };
-        let text = match dpi {
-            Some(dpi) => format!(
-                "{d} {dots} ({:.2} mm)",
-                f64::from(d) * 25.4 / f64::from(dpi)
-            ),
-            None => format!("{d} {dots}"),
-        };
-        out.push((Some(d), text));
-    }
-    out
-}
-
-/// Returns the frame side that holds the QR code of `facts` at its module
-/// size, mm, with half a dot of slack: the renderer rounds each frame edge
-/// to whole dots, so an exact side can lose a dot and, with "Fit frame",
-/// drop the module size.
-fn qr_side_mm(facts: &QrFacts, dpi: u32) -> f64 {
-    let side_dots = (facts.modules + 2 * facts.quiet_zone) * facts.module_dots;
-    let mm = (side_dots as f64 + 0.5) * 25.4 / f64::from(dpi);
-    round_mm((mm * 100.0).ceil() / 100.0)
-}
-
-fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, frame: Frame, q: &QrProps) {
+fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, q: &QrProps) {
     let label = theme::section_heading(ui, "QR data");
     template_text(ui, form, ("data", id), &q.data, true, label, |s| {
         update(id, "data", s)
@@ -546,23 +480,13 @@ fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, frame: Frame, q: &QrProps) {
             form.immediate.push(update(id, "quiet_zone", z));
         }
         ui.end_row();
-        let label = row_label(ui, "Module size");
-        let sizes = module_size_options(form.dpi);
-        let options: Vec<(Option<u8>, &str)> =
-            sizes.iter().map(|(v, t)| (*v, t.as_str())).collect();
-        if let Some(m) = choice(ui, ("module-size", id), label, q.module_dots, &options) {
-            form.immediate.push(update(id, "module_dots", m));
-        }
-        ui.end_row();
     });
     if q.quiet_zone < QR_STANDARD_QUIET_ZONE {
-        note(ui, "Keep the frame's surroundings clear");
+        note(ui, "Keep the surroundings of the bounds clear");
     }
-    let facts = match form.preview.facts_of(id).map(|f| &f.kind) {
-        Some(FactsKind::Qr(f)) if f.module_dots > 0 => Some(f.clone()),
-        _ => None,
-    };
-    if let Some(f) = &facts {
+    if let Some(FactsKind::Qr(f)) = form.preview.facts_of(id).map(|f| &f.kind)
+        && f.module_dots > 0
+    {
         note(
             ui,
             format!(
@@ -573,30 +497,6 @@ fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, frame: Frame, q: &QrProps) {
                 if f.module_dots == 1 { "" } else { "s" }
             ),
         );
-    }
-    ui.add_space(4.0);
-    let side = facts
-        .as_ref()
-        .zip(form.dpi)
-        .map(|(f, dpi)| qr_side_mm(f, dpi));
-    let r = ui
-        .add_enabled(
-            side.is_some(),
-            egui::Button::new(format!("{}  Fit frame to code", icon::CORNERS_IN)),
-        )
-        .on_hover_text("Sets width and height to the code's size")
-        .on_disabled_hover_text("No code size: invalid data or frame too small");
-    if r.clicked()
-        && let Some(side) = side
-    {
-        form.immediate.push(Command::SetFrame {
-            id: id.to_owned(),
-            frame: Frame {
-                w: side,
-                h: side,
-                ..frame
-            },
-        });
     }
 }
 
@@ -621,11 +521,6 @@ fn image(ui: &mut Ui, form: &mut Form<'_>, id: &str, i: &ImageProps) {
             form.replace_image = Some(id.to_owned());
         }
         ui.end_row();
-        let label = row_label(ui, "Fit");
-        if let Some(f) = choice(ui, ("fit", id), label, i.fit, &FITS) {
-            form.immediate.push(update(id, "fit", f));
-        }
-        ui.end_row();
         let label = row_label(ui, "Dither");
         if let Some(d) = choice(ui, ("dither", id), label, i.dither, &DITHERS) {
             form.immediate.push(update(id, "dither", d));
@@ -640,9 +535,10 @@ fn image(ui: &mut Ui, form: &mut Form<'_>, id: &str, i: &ImageProps) {
     });
 }
 
-fn rect(ui: &mut Ui, form: &mut Form<'_>, id: &str, r: &RectProps) {
-    theme::section_heading(ui, "Rectangle");
-    grid("rect-grid").show(ui, |ui| {
+/// Shows a frame's stroke, corner radius and fill.
+fn frame_style(ui: &mut Ui, form: &mut Form<'_>, id: &str, r: &FrameProps) {
+    theme::section_heading(ui, "Style");
+    grid("frame-style-grid").show(ui, |ui| {
         let label = row_label(ui, "Stroke");
         form.number(
             ui,
