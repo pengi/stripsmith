@@ -8,6 +8,7 @@ Designs and prints labels on Brother P-touch label printers. Supports the P-touc
 
 - Template editor with text, QR codes, barcodes, images, rectangles and lines.
 - Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON.
+- Dynamic layout: frames arrange their children in rows or columns, and text and QR codes hug their content, so each row's label length follows its data. See [docs/template_format.md](docs/template_format.md) and the `room-label` and `asset-tag` examples.
 - Live preview of every row, with warnings for QR codes that are too small to scan.
 - Target tape picked by type, width and colour from the Brother tape catalogue, or searched by order code.
 - Reads the loaded tape from the printer over the network: sets the template's tape and resolution from it in one click, warns in the editor when the template does not match it, and checks width, type and colour before printing.
@@ -65,6 +66,18 @@ claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mc
 ```
 
 Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md).
+
+## Dynamic layout
+
+A `frame` element is a box with an optional outline and fill; the rectangle tool draws one with an outline, and Group selection (Ctrl+G) wraps elements in one without. A frame holds child elements and can arrange them with an auto layout: a horizontal row or a vertical column, with gap, padding, justification and alignment (including text baselines). Elements with a `sizing` of `hug` take the size of their content (text with a point size, QR codes with `module_dots`, frames with children) and `fill` takes the space the parent leaves; in a hugging parent it counts with its content size, then spans the parent. The renderer lays out each data row, and an Auto label length follows the content. In the Auto layout section of the inspector, the Horizontal and Vertical rows set the justification along the layout direction (start, centre, end or space between; disabled while the frame has no free space, with the reason on hover) and the alignment across it. The Position & size section is a table with a Width and a Height column: the position (or the auto-layout frame that places the element), a size mode per axis (Fixed with its size, or Hug content or Fill with the resulting size, min and max), and the Content of text, QR codes and images: Fixed keeps the content's own size (font size, dots per module) so the box can hug it; Fit box scales the content to the box (text up to a maximum size, images by Contain, Cover or Stretch). Hug content on fit-box content first switches it to Fixed at the size it shows, and Fixed or Fit box on a hugging element fixes the box at its shown size, each as one undo step. The examples `examples/room-label.strip` and `examples/asset-tag.strip` use it:
+
+```sh
+stripsmith preview examples/room-label.strip --data examples/room-label.csv -o "room-{n}.png"
+```
+
+The format is described in [docs/template_format.md](docs/template_format.md) and the editing commands in [docs/commands.md](docs/commands.md).
+
+On the canvas, a click on nested content selects the top-level frame, and each further click selects the next level under the pointer; clicks on a sibling stay at that level. A double-click goes one level down. Shift+click adds to or removes from the selection by the same rule, and Ctrl+click (Cmd+click on macOS) selects the deepest element under the pointer. The outline selects exactly the clicked row.
 
 ## Build from source
 

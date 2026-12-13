@@ -79,15 +79,20 @@ Tapes: `list_tape_products {search?}` lists cassettes by order code
 directory); read-only, no printer contact.
 
 Output: `render_preview {doc, data?, scale?, overlays?}` returns a PNG image
-(`overlays` outlines the printable area, the margins and every element
-frame, also of elements that draw nothing)
+(`overlays` outlines the printable area, the margins and the bounds of
+every element, also of elements that draw nothing)
 and a JSON block with `length_mm`, issues, `layout` and the resolved size of
 each text, barcode and QR element (`elements`); `validate {doc, data?,
-tape?}` returns `issues` and the element sizes per data row (`rows`).
+tape?}` returns `issues` and the element sizes per data row (`rows`);
+`measure_labels {doc, rows?}` resolves the layout of each data row without
+drawing and returns its `length_mm` and the resolved bounds of every element
+(`bounds`, absolute mm from the end of the leading margin and the top of the
+printable area), or `error` for a row that cannot render. Hugged text and
+QR codes, and auto-layout frames, change bounds and length per row.
 
 Every tool has a `title`. `open_template`, `new_template`,
 `get_template`, `apply_commands`, `show_in_editor`, `list_documents`,
-`list_fonts`, `list_tape_products` and `validate` declare an
+`list_fonts`, `list_tape_products`, `validate` and `measure_labels` declare an
 `outputSchema` and return `structuredContent` besides the JSON text.
 `render_preview` returns content only: some clients show only `structuredContent` when present, which would
 drop the image.
