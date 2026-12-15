@@ -15,7 +15,7 @@ use stripsmith_model::{
 };
 
 use crate::actions::rotates;
-use crate::inspector::{Form, grid, row_label};
+use crate::inspector::{Form, combo_text_width, fixed_combo, grid, row_label};
 use crate::properties::update;
 use crate::resolved::{self, SizeMode, axis as axis_of};
 use crate::state::round_mm;
@@ -697,13 +697,8 @@ fn mode_text(mode: SizeMode) -> &'static str {
 /// Returns the text a combo box `width` wide shows for `mode`: "Hug" when
 /// "Hug content" does not fit, as in a narrow inspector.
 fn mode_box_text(ui: &Ui, mode: SizeMode, width: f32) -> &'static str {
-    let s = ui.spacing();
     let text = mode_text(mode);
-    let need = text_width(ui, text, egui::TextStyle::Button)
-        + 2.0 * s.button_padding.x
-        + s.icon_width
-        + s.icon_spacing;
-    if mode == SizeMode::Hug && need > width {
+    if mode == SizeMode::Hug && combo_text_width(ui, text) > width {
         "Hug"
     } else {
         text
@@ -731,11 +726,13 @@ fn mode_combo(
         (SizeMode::Fill, fill_blocker(t, id)),
     ];
     let mut out = None;
-    let r = egui::ComboBox::from_id_salt(("size-mode", axis, id))
-        .selected_text(mode_box_text(ui, current, width))
-        .width(width)
-        .truncate()
-        .show_ui(ui, |ui| {
+    let text = mode_box_text(ui, current, width);
+    let r = fixed_combo(
+        ui,
+        egui::ComboBox::from_id_salt(("size-mode", axis, id)),
+        text,
+        width,
+        |ui| {
             for (mode, blocker) in options {
                 let selected = current == mode;
                 let switches = mode == SizeMode::Hug && switch.is_some();
@@ -754,8 +751,9 @@ fn mode_combo(
                     out = Some(mode);
                 }
             }
-        })
-        .response;
+        },
+    )
+    .response;
     let blocked = options.iter().find(|o| o.0 == current).and_then(|o| o.1);
     let r =
         r.on_hover_text(blocked.map_or_else(|| mode_hover(t, id, axis, current), str::to_owned));
@@ -955,17 +953,19 @@ fn module_combo(ui: &mut Ui, id: &str, current: u8, dpi: Option<u32>, width: f32
         .map_or_else(String::new, |(_, t)| {
             format!("Printer dots per module: {t}")
         });
-    let r = egui::ComboBox::from_id_salt(("module-size", id))
-        .selected_text(dots_text(current))
-        .width(width)
-        .truncate()
-        .show_ui(ui, |ui| {
+    let r = fixed_combo(
+        ui,
+        egui::ComboBox::from_id_salt(("module-size", id)),
+        &dots_text(current),
+        width,
+        |ui| {
             for (d, t) in &options {
                 ui.selectable_value(&mut sel, *d, t);
             }
-        })
-        .response
-        .on_hover_text(hover);
+        },
+    )
+    .response
+    .on_hover_text(hover);
     name(ui, &r, "Module size");
     (sel != current).then_some(sel)
 }
@@ -979,11 +979,12 @@ fn content_mode_combo(ui: &mut Ui, c: &ContentSizing, id: &str, width: f32) -> O
     };
     let current = c.mode();
     let mut out = None;
-    let r = egui::ComboBox::from_id_salt(("content-mode", id))
-        .selected_text(text(current).0)
-        .width(width)
-        .truncate()
-        .show_ui(ui, |ui| {
+    let r = fixed_combo(
+        ui,
+        egui::ComboBox::from_id_salt(("content-mode", id)),
+        text(current).0,
+        width,
+        |ui| {
             for &mode in c.modes() {
                 let (label, hover) = text(mode);
                 let selected = current == mode;
@@ -996,9 +997,10 @@ fn content_mode_combo(ui: &mut Ui, c: &ContentSizing, id: &str, width: f32) -> O
                     out = Some(mode);
                 }
             }
-        })
-        .response
-        .on_hover_text(text(current).1);
+        },
+    )
+    .response
+    .on_hover_text(text(current).1);
     name(ui, &r, "Content mode");
     out
 }
@@ -1042,17 +1044,13 @@ fn combo<T: Copy + PartialEq>(
         .iter()
         .find(|(v, _)| *v == current)
         .map_or("", |(_, t)| *t);
-    let r = egui::ComboBox::from_id_salt(salt)
-        .selected_text(text)
-        .width(width)
-        .truncate()
-        .show_ui(ui, |ui| {
-            for (v, t) in options {
-                ui.selectable_value(&mut sel, *v, *t);
-            }
-        })
-        .response
-        .on_hover_text(hover);
+    let r = fixed_combo(ui, egui::ComboBox::from_id_salt(salt), text, width, |ui| {
+        for (v, t) in options {
+            ui.selectable_value(&mut sel, *v, *t);
+        }
+    })
+    .response
+    .on_hover_text(hover);
     self::name(ui, &r, name);
     (sel != current).then_some(sel)
 }

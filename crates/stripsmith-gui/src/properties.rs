@@ -13,7 +13,7 @@ use stripsmith_model::{
 };
 
 use crate::fonts;
-use crate::inspector::{Form, grid, row_label};
+use crate::inspector::{Form, fixed_combo, grid, row_label};
 use crate::issues;
 use crate::state::Editor;
 use crate::theme::{self, IconButton};
@@ -95,16 +95,13 @@ fn choice_sized<T: Copy + PartialEq>(
         .iter()
         .find(|(v, _)| *v == current)
         .map_or("", |(_, t)| *t);
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(text)
-        .width(width)
-        .show_ui(ui, |ui| {
-            for (v, t) in options {
-                ui.selectable_value(&mut sel, *v, *t);
-            }
-        })
-        .response
-        .labelled_by(label);
+    fixed_combo(ui, egui::ComboBox::from_id_salt(salt), text, width, |ui| {
+        for (v, t) in options {
+            ui.selectable_value(&mut sel, *v, *t);
+        }
+    })
+    .response
+    .labelled_by(label);
     (sel != current).then_some(sel)
 }
 

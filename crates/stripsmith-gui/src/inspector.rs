@@ -396,6 +396,45 @@ pub(crate) fn row_label(ui: &mut Ui, text: &str) -> Id {
     ui.label(RichText::new(text).color(p.text_weak)).id
 }
 
+/// Shows `combo` with `text` selected, exactly `width` wide: a longer text
+/// ends with an ellipsis and shows in full on hover, so long values keep
+/// the inspector's columns.
+pub(crate) fn fixed_combo<R>(
+    ui: &mut Ui,
+    combo: egui::ComboBox,
+    text: &str,
+    width: f32,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    // Truncation follows the available width, not the combo's own width.
+    let mut inner = ui
+        .scope(|ui| {
+            ui.set_max_width(width);
+            combo
+                .selected_text(text)
+                .width(width)
+                .truncate()
+                .show_ui(ui, contents)
+        })
+        .inner;
+    if combo_text_width(ui, text) > width {
+        inner.response = inner.response.on_hover_text(text);
+    }
+    inner
+}
+
+/// Returns the width a combo box needs to show `text` in full.
+pub(crate) fn combo_text_width(ui: &Ui, text: &str) -> f32 {
+    let s = ui.spacing();
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x;
+    text_w + 2.0 * s.button_padding.x + s.icon_width + s.icon_spacing
+}
+
 pub(crate) fn grid(id: &str) -> Grid {
     Grid::new(id)
         .num_columns(2)
@@ -507,15 +546,18 @@ fn resolution_combo(ui: &mut Ui, current: u32, outline: Option<egui::Color32>) -
         .into_iter()
         .map(|dpi| format!("{dpi} dpi: {}", models(dpi)))
         .collect();
-    let response = egui::ComboBox::from_id_salt("template-dpi")
-        .selected_text(format!("{current} dpi"))
-        .width(150.0)
-        .show_ui(ui, |ui| {
+    let response = fixed_combo(
+        ui,
+        egui::ComboBox::from_id_salt("template-dpi"),
+        &format!("{current} dpi"),
+        150.0,
+        |ui| {
             for dpi in resolutions() {
                 ui.selectable_value(&mut sel, dpi, format!("{dpi} dpi"));
             }
-        })
-        .response;
+        },
+    )
+    .response;
     // The heading above names the combo for the eye; screen readers and
     // tests get the plain word.
     ui.ctx()

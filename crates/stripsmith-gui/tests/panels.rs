@@ -737,3 +737,28 @@ fn length_fields_take_validation_limits() {
     h.run();
     assert_eq!(spin_range(&h, "Minimum"), (Some(0.0), Some(999.91)));
 }
+
+/// A selected value too long for its combo box ends with an ellipsis and
+/// shows in full on hover; the combo keeps its width.
+#[test]
+fn long_combo_value_keeps_the_width() {
+    let mut h = harness(ThemePreference::Light);
+    assert!(h.state_mut().editor.apply(vec![Command::UpdateElement {
+        id: "text-1".to_owned(),
+        properties: json!({ "font": { "family": "DejaVu Sans", "weight": 950 } })
+            .as_object()
+            .unwrap()
+            .clone(),
+    }]));
+    h.state_mut().editor.selection = vec!["text-1".to_owned()];
+    h.run();
+    let weight = h
+        .get_all_by_label("Weight")
+        .find(|n| n.accesskit_node().role() == Role::ComboBox)
+        .expect("weight combo");
+    let node = weight.accesskit_node();
+    assert_eq!(node.value().as_deref(), Some("Weight 950 (missing)"));
+    assert_eq!(node.description().as_deref(), Some("Weight 950 (missing)"));
+    let width = weight.rect().width();
+    assert!((width - 112.0).abs() < 0.5, "{width}");
+}
