@@ -744,6 +744,60 @@ fn unsupported_model_blocks_printing_with_link() {
     );
 }
 
+#[test]
+fn unsupported_model_finish_shows_link() {
+    let Some(dir) = in_child(
+        "unsupported_model_finish_shows_link",
+        "state=idle,model=7A,make=Brother PT-D800W",
+    ) else {
+        return;
+    };
+    let uri = PrinterUri::File {
+        path: dump_path(&dir),
+    }
+    .to_string();
+    let mut config = stripsmith_app::Config::default();
+    config.printers.insert(
+        PRINTER.to_owned(),
+        stripsmith_app::PrinterEntry { uri, device: None },
+    );
+    config.default_printer = Some(PRINTER.to_owned());
+    config.save().unwrap();
+    // A chained label from before the printer reported its model.
+    let state = stripsmith_app::PrinterStateFile {
+        chain_open: true,
+        chain_tape_width_mm: Some(12.0),
+        session: Some(stripsmith_app::Session {
+            started_at: "2026-01-01T00:00:00Z".to_owned(),
+            labels_printed: 1,
+            jobs: 1,
+        }),
+        ..Default::default()
+    };
+    PrinterStore::unlocked(PRINTER).save(&state).unwrap();
+    let mut h = app_with_rows(1);
+    wait_for(&mut h, "session in status", |a| a.printers.session_open());
+    h.state_mut().editor.toasts.clear();
+    h.get_by_role_and_label(Role::Button, "Finish").click();
+    h.step();
+    wait_for(&mut h, "finish", |a| a.printers.task.is_none());
+    h.run();
+    let errors: Vec<_> = h
+        .state()
+        .editor
+        .toasts
+        .iter()
+        .filter(|t| t.level == Level::Error)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].text.contains("Unsupported printer model"),
+        "{errors:?}"
+    );
+    assert!(errors[0].link.is_some(), "{errors:?}");
+    h.get_by_label_contains("Request support for this model");
+}
+
 /// Returns the "Tape from printer" button of the inspector.
 fn from_printer_button<'a>(h: &'a Harness<'_, StripsmithApp>) -> egui_kittest::Node<'a> {
     h.get_by_role_and_label(Role::Button, "Tape from printer")
