@@ -231,10 +231,11 @@ fn qr_quiet_zone_and_module_size_are_one_step_each() {
     h.run();
     h.get_by_label("1 dot (0.14 mm)");
     h.get_by_label("8 dots (1.13 mm)");
-    let (pick, text) = if fitted == 3 {
+    // Sizes from 3 dots exceed the printable height of 12 mm tape.
+    let (pick, text) = if fitted == 1 {
         (2, "2 dots (0.28 mm)")
     } else {
-        (3, "3 dots (0.42 mm)")
+        (1, "1 dot (0.14 mm)")
     };
     h.get_by_label(text).click();
     h.run();
@@ -244,6 +245,34 @@ fn qr_quiet_zone_and_module_size_are_one_step_each() {
     choose(&mut h, "Content mode", "Fit box");
     assert_eq!(module_dots(h.state().editor.template(), "qr-1"), None);
     assert_eq!(undo_len(&h), steps + 4);
+}
+
+/// Fixed module sizes whose code exceeds the printable height are
+/// disabled with the size on hover; the current size stays selectable.
+#[test]
+fn qr_module_sizes_beyond_printable_height_are_disabled() {
+    let mut h = harness(ThemePreference::Light);
+    let cmd = Command::UpdateElement {
+        id: "qr-1".to_owned(),
+        properties: json!({"module_size": 5}).as_object().unwrap().clone(),
+    };
+    assert!(h.state_mut().editor.apply(vec![cmd]));
+    select(&mut h, "qr-1");
+    // 21 modules and a quiet zone of 4 on each side: 29 modules; 12 mm
+    // tape prints 70 dots at 180 dpi, so 2 dots (58) fit and 3 (87) not.
+    let code = qr_facts(&h);
+    assert_eq!(code.modules + 2 * code.quiet_zone, 29);
+    assert!(!option_disabled(&mut h, "Module size", "2 dots (0.28 mm)"));
+    assert!(option_disabled(&mut h, "Module size", "3 dots (0.42 mm)"));
+    assert!(option_disabled(&mut h, "Module size", "8 dots (1.13 mm)"));
+    assert!(!option_disabled(&mut h, "Module size", "5 dots (0.71 mm)"));
+    combo(&h, "Module size").click();
+    h.run();
+    let three = h.get_by_label("3 dots (0.42 mm)");
+    assert_eq!(
+        three.accesskit_node().description().as_deref(),
+        Some("Needs 12.28 mm, printable height 9.87 mm")
+    );
 }
 
 #[test]

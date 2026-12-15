@@ -11,7 +11,7 @@ use stripsmith_app::FactsKind;
 use stripsmith_model::{
     AutoLayout, Bounds, ColumnAlign, Command, ContentMode, ContentSizing, CrossAlign, ElementKind,
     ElementRef, FontSize, ImageFit, Justify, LayoutDirection, LineLayout, ModuleSize, Point,
-    QR_MAX_MODULE_SIZE, Rotation, RowAlign, SizeRule, Template,
+    QR_MAX_MODULE_SIZE, Rotation, RowAlign, SizeRule, Template, ceil_mm, dots_to_mm, floor_mm,
 };
 
 use crate::actions::rotates;
@@ -932,7 +932,10 @@ fn option_widget(
             });
         }
         ContentSizing::Qr(ModuleSize::Fixed(dots)) => {
-            if let Some(d) = module_combo(ui, id, dots, form.dpi, width) {
+            let blockers: Vec<Option<String>> = (1..=QR_MAX_MODULE_SIZE)
+                .map(|d| module_blocker(form, id, d))
+                .collect();
+            if let Some(d) = module_combo(ui, id, dots, form.dpi, &blockers, width) {
                 let qr = ModuleSize::Fixed(d);
                 form.immediate
                     .push(content_update(e, ContentSizing::Qr(qr)));
@@ -942,9 +945,37 @@ fn option_widget(
     }
 }
 
+/// Returns why a QR code `id` with modules of `dots` cannot fit the
+/// printable height: its code, quiet zone included, as encoded for the
+/// shown data row. `None` when it fits or without render facts or tape.
+fn module_blocker(form: &Form<'_>, id: &str, dots: u8) -> Option<String> {
+    let Some(FactsKind::Qr(f)) = form.preview.facts_of(id).map(|f| &f.kind) else {
+        return None;
+    };
+    let (pins, dpi) = (form.printable_dots?, form.dpi?);
+    let side = (f.modules + 2 * f.quiet_zone) * usize::from(dots);
+    // Rounded apart like validation messages, so the two never show equal.
+    (side > pins as usize).then(|| {
+        format!(
+            "Needs {:.2} mm, printable height {:.2} mm",
+            ceil_mm(dots_to_mm(side as f64, dpi)),
+            floor_mm(dots_to_mm(f64::from(pins), dpi))
+        )
+    })
+}
+
 /// Shows the module size as a combo box `width` wide: the dots in the box,
-/// the dots with their size at `dpi` in the list. Returns the new size.
-fn module_combo(ui: &mut Ui, id: &str, current: u8, dpi: Option<u32>, width: f32) -> Option<u8> {
+/// the dots with their size at `dpi` in the list. Sizes with a reason in
+/// `blockers` (indexed from 1 dot) are disabled, the reason on hover; the
+/// current size stays selectable, so it shows.
+fn module_combo(
+    ui: &mut Ui,
+    id: &str,
+    current: u8,
+    dpi: Option<u32>,
+    blockers: &[Option<String>],
+    width: f32,
+) -> Option<u8> {
     let mut sel = current;
     let options = module_size_options(dpi);
     let hover = options
@@ -960,7 +991,19 @@ fn module_combo(ui: &mut Ui, id: &str, current: u8, dpi: Option<u32>, width: f32
         width,
         |ui| {
             for (d, t) in &options {
-                ui.selectable_value(&mut sel, *d, t);
+                let blocker = blockers.get(usize::from(*d) - 1).cloned().flatten();
+                let selected = sel == *d;
+                let r = ui.add_enabled(
+                    blocker.is_none() || *d == current,
+                    egui::Button::selectable(selected, t),
+                );
+                let r = match blocker {
+                    Some(b) => r.on_hover_text(&b).on_disabled_hover_text(b),
+                    None => r,
+                };
+                if r.clicked() {
+                    sel = *d;
+                }
             }
         },
     )

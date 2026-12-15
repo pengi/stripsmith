@@ -160,6 +160,8 @@ pub(crate) struct Form<'a> {
     pub preview: &'a PreviewCache,
     /// Printer resolution across the tape, dots per inch.
     pub dpi: Option<u32>,
+    /// Printable height of the template's tape in dots (pins).
+    pub printable_dots: Option<u32>,
     /// Element to select instead of the current selection.
     pub select: Option<String>,
 }
@@ -311,6 +313,10 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         embed_fonts: false,
         preview,
         dpi: profile.as_ref().map(|p| p.dpi_y),
+        printable_dots: profile.as_ref().and_then(|p| {
+            let tape = template.media.brother_tape().ok()?;
+            p.tape_for(&tape.cassette()).map(|w| w.pin_count)
+        }),
         select: None,
     };
     ScrollArea::vertical()
