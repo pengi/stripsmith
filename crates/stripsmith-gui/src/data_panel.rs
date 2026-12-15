@@ -22,7 +22,7 @@ use stripsmith_model::{Template, WhenMissing};
 use stripsmith_render::PreviewOptions;
 
 use crate::field_drag::FieldDrag;
-use crate::state::Editor;
+use crate::state::{Editor, try_lock_ws};
 use crate::theme::{self, IconButton};
 
 /// Height of the panel header, points.
@@ -698,9 +698,13 @@ fn ensure_thumb(ctx: &egui::Context, editor: &mut Editor, i: usize, key: (DocId,
         ctx.request_repaint();
         return;
     }
+    let Some(mut ws) = try_lock_ws(&editor.workspace, ctx) else {
+        return;
+    };
     editor.data.budget.1 -= 1;
     let data = bound_data(&editor.data.rows[i]);
-    let rendered = editor.ws().render_labels(&editor.doc, &[data]);
+    let rendered = ws.render_labels(&editor.doc, &[data]);
+    drop(ws);
     let thumb = match rendered {
         Ok(mut labels) if !labels.is_empty() => {
             let label = labels.remove(0);

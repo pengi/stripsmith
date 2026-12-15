@@ -6,7 +6,8 @@ mod common;
 use common::*;
 use eframe::egui::{self, Modifiers, ThemePreference, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
-use stripsmith_model::Bounds;
+use stripsmith_gui::state::lock_ws;
+use stripsmith_model::{Bounds, Command};
 
 #[test]
 fn sample_opens_and_renders() {
@@ -176,4 +177,25 @@ fn snapshot_light() {
 #[test]
 fn snapshot_dark() {
     snapshot(ThemePreference::Dark, "editor_dark");
+}
+
+#[test]
+fn frame_skips_a_held_workspace() {
+    let mut h = harness(ThemePreference::Light);
+    let workspace = h.state().editor.workspace.clone();
+    let doc = h.state().editor.doc.clone();
+    let mut ws = lock_ws(&workspace);
+    ws.apply(
+        &doc,
+        vec![Command::RenameTemplate {
+            name: "Renamed".to_owned(),
+        }],
+    )
+    .unwrap();
+    // A blocking lock in the frame would deadlock this thread.
+    h.step();
+    assert_eq!(h.state().editor.template().name, "Name tag");
+    drop(ws);
+    h.step();
+    assert_eq!(h.state().editor.template().name, "Renamed");
 }

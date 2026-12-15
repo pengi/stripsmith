@@ -285,17 +285,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let template = editor.template().clone();
     let profile = editor.profile();
     let selection = editor.selection.clone();
-    let embedded: Vec<(String, usize)> = editor
-        .ws()
-        .document(&editor.doc)
-        .map(|d| {
-            d.resources
-                .fonts
-                .iter()
-                .map(|(name, data)| (name.clone(), data.len()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let embedded = editor.embedded_fonts().to_vec();
     let doc = editor.doc.clone();
     // Lists fonts once per document, for the selector and the font status
     // of the template settings.

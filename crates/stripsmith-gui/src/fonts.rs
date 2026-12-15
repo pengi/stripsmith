@@ -20,7 +20,7 @@ use stripsmith_mcp::SharedWorkspace;
 use stripsmith_model::{ElementKind, FontRef, Template};
 use stripsmith_render::{Embedding, FaceInfo, FontFamilyInfo, FontSource};
 
-use crate::state::lock_ws;
+use crate::state::{lock_ws, try_lock_ws};
 use crate::theme;
 use crate::toasts::{Level, Message};
 
@@ -139,12 +139,13 @@ impl FontsState {
                 ctx.request_repaint();
                 return None;
             }
+            let mut ws = try_lock_ws(workspace, ctx)?;
             self.budget.1 -= 1;
             let font = FontRef {
                 family: family.to_owned(),
                 ..FontRef::default()
             };
-            let sample = lock_ws(workspace)
+            let sample = ws
                 .font_sample(Some(doc), &font, family, SAMPLE_PT * ppp)
                 .ok()
                 .flatten()

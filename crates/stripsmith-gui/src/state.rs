@@ -5,13 +5,18 @@
 //! The workspace is shared with the MCP endpoint (`Arc<Mutex<_>>`). The
 //! editor locks it per operation and never across a frame; it keeps a copy
 //! of the document's template and summary, refreshed by
-//! [`Editor::refresh`] after its own changes and at the start of each
-//! bounds, which picks up changes made by other clients, including a
-//! switch of the editor document ([`Workspace::show_in_editor`]).
+//! [`Editor::refresh`] after its own changes and by [`Editor::poll`] at
+//! the start of each frame, which picks up changes made by other clients,
+//! including a switch of the editor document
+//! ([`Workspace::show_in_editor`]). Per-frame reads use [`try_lock_ws`]:
+//! an MCP tool call can hold the workspace for seconds.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{MutexGuard, PoisonError, TryLockError};
+use std::time::Duration;
+
+use eframe::egui;
 
 use stripsmith_app::{ApplyOptions, DocId, DocumentInfo, Workspace};
 use stripsmith_mcp::SharedWorkspace;
@@ -202,11 +207,34 @@ pub fn lock_ws(ws: &SharedWorkspace) -> MutexGuard<'_, Workspace> {
     ws.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Delay before a frame retries a workspace another client holds.
+pub const BUSY_RETRY: Duration = Duration::from_millis(15);
+
+/// Locks the shared workspace when it is free; ignores poison like
+/// [`lock_ws`]. Returns `None` while another client holds it, after
+/// asking `ctx` for a repaint that tries again.
+pub fn try_lock_ws<'a>(
+    ws: &'a SharedWorkspace,
+    ctx: &egui::Context,
+) -> Option<MutexGuard<'a, Workspace>> {
+    match ws.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => {
+            ctx.request_repaint_after(BUSY_RETRY);
+            None
+        }
+    }
+}
+
 /// Copy of the open document's state, valid between refreshes.
 struct DocCache {
     info: DocumentInfo,
     template: Template,
     profile: Option<DeviceProfile>,
+    /// Embedded font files and their sizes in bytes. Embedding changes no
+    /// revision, so every refresh compares them.
+    embedded_fonts: Vec<(String, usize)>,
 }
 
 impl DocCache {
@@ -223,8 +251,22 @@ impl DocCache {
                 .expect("editor document stays open")
                 .clone(),
             profile: ws.profile(doc).ok(),
+            embedded_fonts: embedded_fonts(ws, doc),
         }
     }
+}
+
+/// Returns the font files embedded in `doc` with their sizes in bytes.
+fn embedded_fonts(ws: &Workspace, doc: &DocId) -> Vec<(String, usize)> {
+    ws.document(doc)
+        .map(|d| {
+            d.resources
+                .fonts
+                .iter()
+                .map(|(name, data)| (name.clone(), data.len()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Returns the fields renamed between two versions of a template: same
@@ -321,7 +363,22 @@ impl Editor {
     /// template. Follows a switch of the workspace's editor document by
     /// another client. Returns whether anything changed.
     pub fn refresh(&mut self) -> bool {
-        let ws = lock_ws(&self.workspace);
+        let workspace = self.workspace.clone();
+        self.refresh_from(lock_ws(&workspace))
+    }
+
+    /// Refreshes like [`Editor::refresh`] when the workspace is free. While
+    /// another client holds it, keeps the cached state, asks `ctx` for a
+    /// repaint soon and returns `false`.
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
+        let workspace = self.workspace.clone();
+        match try_lock_ws(&workspace, ctx) {
+            Some(ws) => self.refresh_from(ws),
+            None => false,
+        }
+    }
+
+    fn refresh_from(&mut self, ws: MutexGuard<'_, Workspace>) -> bool {
         if let Some(editor_doc) = ws.editor()
             && *editor_doc != self.doc
         {
@@ -335,7 +392,8 @@ impl Editor {
         let Some(info) = ws.list().into_iter().find(|d| d.id == self.doc) else {
             return false;
         };
-        if info == self.cache.info {
+        let embedded = embedded_fonts(&ws, &self.doc);
+        if info == self.cache.info && embedded == self.cache.embedded_fonts {
             return false;
         }
         if info.revision != self.cache.info.revision {
@@ -348,6 +406,7 @@ impl Editor {
             self.prune_selection();
         } else {
             self.cache.info = info;
+            self.cache.embedded_fonts = embedded;
         }
         true
     }
@@ -355,6 +414,12 @@ impl Editor {
     /// Returns the template as of the last [`Editor::refresh`].
     pub fn template(&self) -> &Template {
         &self.cache.template
+    }
+
+    /// Returns the font files embedded in the document with their sizes in
+    /// bytes, as of the last refresh.
+    pub fn embedded_fonts(&self) -> &[(String, usize)] {
+        &self.cache.embedded_fonts
     }
 
     /// Returns the profile of the document's device, `None` for an unknown

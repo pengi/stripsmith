@@ -337,8 +337,9 @@ impl StripsmithApp {
 impl eframe::App for StripsmithApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Picks up changes of other workspace clients (MCP).
-        self.editor.refresh();
+        // Picks up changes of other workspace clients (MCP) without waiting
+        // for a tool call that holds the workspace.
+        self.editor.poll(&ctx);
         self.files.printer_dpi = self.printers.config.default_printer_dpi();
         // The status bar and the inspector, drawn before the canvas, show
         // the issues and facts of this revision.
