@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use eframe::egui::ThemePreference;
 use serde::{Deserialize, Serialize};
 
+use crate::outline;
+
 /// Storage key of [`Prefs`].
 pub const KEY: &str = "stripsmith-prefs";
 /// Length of the recent files list.
@@ -102,17 +104,23 @@ impl McpPrefs {
     }
 }
 
-/// View settings of the outline panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// View settings of the outline panel. Preferences of older versions
+/// load with the defaults for the keys they lack.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutlinePrefs {
-    /// Shows the panel; preferences of older versions load with it shown.
+    /// Shows the panel.
     pub visible: bool,
+    /// Width of the panel, points.
+    pub width: f32,
 }
 
 impl Default for OutlinePrefs {
     fn default() -> Self {
-        Self { visible: true }
+        Self {
+            visible: true,
+            width: outline::DEFAULT_WIDTH,
+        }
     }
 }
 
@@ -181,6 +189,14 @@ mod tests {
     fn outline_shows_without_stored_setting() {
         let p: Prefs = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert!(p.outline.visible);
+        let p: Prefs = serde_json::from_str(r#"{"outline":{"visible":false}}"#).unwrap();
+        assert_eq!(
+            p.outline,
+            OutlinePrefs {
+                visible: false,
+                width: outline::DEFAULT_WIDTH
+            }
+        );
     }
 
     #[test]
@@ -197,7 +213,10 @@ mod tests {
                 restrict_root: true,
                 root: Some(PathBuf::from("/labels")),
             },
-            outline: OutlinePrefs { visible: false },
+            outline: OutlinePrefs {
+                visible: false,
+                width: 250.0,
+            },
         };
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Prefs>(&s).unwrap(), p);

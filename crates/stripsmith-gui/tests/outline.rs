@@ -10,7 +10,8 @@ use eframe::egui::{self, Key, Modifiers, Pos2, ThemePreference, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use egui_phosphor::regular as icon;
-use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::prefs::{OutlinePrefs, Prefs};
+use stripsmith_gui::{StripsmithApp, outline, theme};
 use stripsmith_model::{
     Arrangement, AutoLayout, Bounds, ColumnAlign, Command, ElementKind, Field, FrameProps, Justify,
     LayoutDirection, RowAlign, Size, SizeRule, TextProps, WhenMissing,
@@ -366,4 +367,28 @@ fn snapshot_outline_light() {
 #[test]
 fn snapshot_outline_dark() {
     snapshot(ThemePreference::Dark, "outline_dark");
+}
+
+/// The panel width persists in the preferences: a stored width restores
+/// on start, a resize changes the width to store.
+#[test]
+fn outline_width_restores_and_follows_resize() {
+    let h = harness_with(None, ThemePreference::Light);
+    assert_eq!(h.state().prefs().outline.width, outline::DEFAULT_WIDTH);
+
+    let prefs = Prefs {
+        outline: OutlinePrefs {
+            visible: true,
+            width: 280.0,
+        },
+        ..Prefs::default()
+    };
+    let mut h = harness_prefs(None, ThemePreference::Light, prefs);
+    assert_eq!(h.state().prefs().outline.width, 280.0);
+    // The resize handle just inside the panel's right edge; the edge
+    // follows the pointer, so the width ends up a few points short.
+    let edge = egui::pos2(theme::ICON_BUTTON + 18.0 + 280.0 - 2.0, 300.0);
+    drag(&mut h, edge, vec2(-40.0, 0.0));
+    let width = h.state().prefs().outline.width;
+    assert!((width - 240.0).abs() <= 3.0, "{width}");
 }

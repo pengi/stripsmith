@@ -9,6 +9,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use stripsmith_app::WorkspaceOptions;
+use stripsmith_gui::prefs::Prefs;
 use stripsmith_gui::products::ProductsState;
 use stripsmith_gui::resolved;
 use stripsmith_gui::{AppOptions, StripsmithApp};
@@ -38,7 +39,16 @@ pub fn harness_fonts(
     theme: ThemePreference,
     extra: Vec<PathBuf>,
 ) -> Harness<'static, StripsmithApp> {
-    harness_opts(path, theme, extra, false)
+    harness_opts(path, theme, extra, false, Prefs::default())
+}
+
+/// Returns the app like [`harness_with`] started with `prefs`.
+pub fn harness_prefs(
+    path: Option<PathBuf>,
+    theme: ThemePreference,
+    prefs: Prefs,
+) -> Harness<'static, StripsmithApp> {
+    harness_opts(path, theme, Vec::new(), false, prefs)
 }
 
 /// Returns the app like [`harness_with`] with printer integration on: it
@@ -52,7 +62,7 @@ pub fn harness_printers(
         std::env::var_os("STRIPSMITH_CONFIG_DIR").is_some(),
         "printer tests run with a temporary configuration"
     );
-    harness_opts(path, theme, Vec::new(), true)
+    harness_opts(path, theme, Vec::new(), true, Prefs::default())
 }
 
 fn harness_opts(
@@ -60,6 +70,7 @@ fn harness_opts(
     theme: ThemePreference,
     extra: Vec<PathBuf>,
     printers: bool,
+    prefs: Prefs,
 ) -> Harness<'static, StripsmithApp> {
     let mut font_dirs = vec![crates_dir().join("stripsmith-render/tests/fixtures/fonts")];
     font_dirs.extend(extra);
@@ -70,7 +81,7 @@ fn harness_opts(
             font_dirs,
         },
         theme: Some(theme),
-        prefs: Default::default(),
+        prefs,
         printers,
     };
     // The harness sets its own theme after building the app.

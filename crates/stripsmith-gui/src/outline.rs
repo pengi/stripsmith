@@ -15,6 +15,7 @@ use stripsmith_model::{
 };
 
 use crate::actions::{self, EditAction};
+use crate::prefs::OutlinePrefs;
 use crate::state::{Editor, outermost};
 use crate::theme::{self, Palette};
 use crate::tools::Tool;
@@ -73,6 +74,9 @@ struct Drag {
 pub struct OutlineState {
     /// Shows the panel; persisted in the preferences.
     pub visible: bool,
+    /// Width of the panel as last shown, points; persisted in the
+    /// preferences.
+    pub width: f32,
     /// Frames shown collapsed; all others are expanded.
     collapsed: HashSet<String>,
     /// Row a Shift+click range starts from.
@@ -88,15 +92,16 @@ pub struct OutlineState {
 
 impl Default for OutlineState {
     fn default() -> Self {
-        Self::new(true)
+        Self::new(OutlinePrefs::default())
     }
 }
 
 impl OutlineState {
     /// Returns the state of a panel shown or hidden, all frames expanded.
-    pub fn new(visible: bool) -> Self {
+    pub fn new(prefs: OutlinePrefs) -> Self {
         Self {
-            visible,
+            visible: prefs.visible,
+            width: prefs.width,
             collapsed: HashSet::new(),
             anchor: None,
             rename: None,

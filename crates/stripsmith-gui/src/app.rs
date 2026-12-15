@@ -119,7 +119,7 @@ impl StripsmithApp {
             mcp: McpHost::default(),
             mcp_prefs: options.prefs.mcp,
             settings: SettingsState::default(),
-            outline: OutlineState::new(options.prefs.outline.visible),
+            outline: OutlineState::new(options.prefs.outline),
         }
     }
 
@@ -230,6 +230,7 @@ impl StripsmithApp {
             mcp: self.mcp_prefs.clone(),
             outline: OutlinePrefs {
                 visible: self.outline.visible,
+                width: self.outline.width,
             },
         }
     }
@@ -420,13 +421,16 @@ impl eframe::App for StripsmithApp {
                 toolbar::palette(ui, &mut self.editor, &mut self.outline.visible)
             });
         if self.outline.visible {
-            Panel::left("outline")
-                .default_size(outline::DEFAULT_WIDTH)
+            // The default applies until egui holds the panel's state, so the
+            // stored width restores it on start.
+            let panel = Panel::left("outline")
+                .default_size(self.outline.width)
                 .size_range(outline::WIDTH_RANGE)
                 .frame(bar.inner_margin(Margin::symmetric(6, theme::PANEL_MARGIN)))
                 .show(ui, |ui| {
                     outline::show(ui, &mut self.outline, &mut self.editor)
                 });
+            self.outline.width = panel.response.rect.width();
         }
         Panel::right("inspector")
             .default_size(inspector::WIDTH)
