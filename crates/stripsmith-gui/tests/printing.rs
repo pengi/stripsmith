@@ -475,8 +475,12 @@ fn refused_print_keeps_dialog_open_with_error_toast() {
         return;
     };
     let mut h = setup(&dir, 1);
-    open_print_dialog(&mut h);
+    // Taken before the dialog opens: the poll that opening starts finishes
+    // within the frames of `open_print_dialog`, so a later timestamp leaves
+    // only the next interval poll, 10 s on, to end the wait, which races
+    // the 10 s limit of `wait_for`.
     let opened = Instant::now();
+    open_print_dialog(&mut h);
     wait_for(&mut h, "status after opening", |a| {
         a.printers.status.as_ref().is_some_and(|s| s.at > opened)
     });
