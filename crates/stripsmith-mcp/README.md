@@ -53,7 +53,10 @@ Units are mm. x runs along the tape, y across it, from the top-left of the print
 Documents: `open_template {path}`, `new_template {size, resolution?, name?}`,
 `save_template {doc, path?}`, `close_template {doc}`, `list_documents`,
 `list_templates {dir}`, `get_template {doc}`, `get_schema {which}`
-(`template` or `command`). `new_template`, `get_template` and
+(`template` or `command`). `open_template` returns a document of the same
+file that is open without unsaved changes (`already_open` true) instead of
+reading the file again; with unsaved changes in that document the file
+opens as a new document. `new_template`, `get_template` and
 `render_preview` report the printable area (`layout`: `printable_height`
 in mm, `printable_dots`, `resolution`, `content_length` of a fixed-length
 label). `size` is the tape size across the feed in mm; `resolution` is 180

@@ -129,16 +129,27 @@ async fn design_preview_save_open_roundtrip() {
         .await;
     assert_eq!(saved["path"], path.display().to_string());
 
+    // Unchanged since the save: the open document comes back, also for
+    // another spelling of the path.
+    let same_file = dir.path().join(".").join("t.strip");
+    let reopened = h.ok("open_template", json!({"path": same_file})).await;
+    assert_eq!(reopened["doc"], doc);
+    assert_eq!(reopened["already_open"], true);
+
+    // Unsaved changes: the file opens as a new document.
+    assert_eq!(h.ok("undo", json!({"doc": doc})).await["changed"], true);
     let opened = h.ok("open_template", json!({"path": path})).await;
+    assert_eq!(opened["already_open"], false);
     assert_eq!(opened["summary"]["name"], "t");
     assert_eq!(opened["summary"]["elements"][0]["type"], "text");
     let doc2 = opened["doc"].as_str().unwrap();
     assert_ne!(doc2, doc);
+    assert_eq!(h.ok("redo", json!({"doc": doc})).await["changed"], true);
     let a = h.ok("get_template", json!({"doc": doc})).await;
     let b = h.ok("get_template", json!({"doc": doc2})).await;
     assert_eq!(a["template"], b["template"]);
     assert_eq!(a["doc"], doc);
-    assert_eq!(a["revision"], 2);
+    assert_eq!(a["revision"], 4);
     assert_eq!(b["revision"], 0);
     assert_eq!(a["layout"]["resolution"], 180);
     assert!(a.get("selection").is_none());

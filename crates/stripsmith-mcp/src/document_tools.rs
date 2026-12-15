@@ -213,6 +213,9 @@ pub struct MeasuredRow {
 pub struct Opened {
     /// Document id for the other tools.
     doc: DocId,
+    /// The document was open already, unchanged since its last load or
+    /// save; nothing was read from the file.
+    already_open: bool,
     summary: TemplateSummary,
 }
 
@@ -391,11 +394,12 @@ pub struct PreviewInfo {
 impl StripsmithServer {
     #[tool(
         title = "Open label template",
-        description = "Opens a label template and returns its document id plus a summary (name, media, fields with when_missing, element ids and types). Accepts a .strip file, a bundle directory or a bare .json template.",
+        description = "Opens a label template and returns its document id plus a summary (name, media, fields with when_missing, element ids and types). Accepts a .strip file, a bundle directory or a bare .json template. A document of the same file that is open without unsaved changes is returned instead (`already_open` true; the file is not read again). A document of the file with unsaved changes stays as it is; the file then opens as a new document.",
         output_schema = schema_for_output::<Opened>(),
         annotations(
             read_only_hint = false,
             destructive_hint = false,
+            idempotent_hint = true,
             open_world_hint = false
         )
     )]
@@ -403,9 +407,16 @@ impl StripsmithServer {
         reply_structured((|| -> Res<_> {
             let path = confine(self.root().as_deref(), &p.path)?;
             let mut ws = self.lock();
-            let id = ws.open(&path)?;
+            let (id, already_open) = match ws.find_unchanged(&path) {
+                Some(id) => (id, true),
+                None => (ws.open(&path)?, false),
+            };
             let summary = TemplateSummary::of(ws.template(&id)?);
-            Ok(Opened { doc: id, summary })
+            Ok(Opened {
+                doc: id,
+                already_open,
+                summary,
+            })
         })())
     }
 

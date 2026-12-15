@@ -502,6 +502,23 @@ impl Workspace {
         Ok(self.insert(doc))
     }
 
+    /// Returns an open document of the file at `path` without unsaved
+    /// changes, the first opened if several. Paths compare canonicalised,
+    /// so a relative path or a symlink names the same file; a document
+    /// whose file no longer exists matches nothing.
+    pub fn find_unchanged(&self, path: &Path) -> Option<DocId> {
+        let wanted = path.canonicalize().ok()?;
+        self.docs
+            .iter()
+            .find(|(_, d)| {
+                !d.is_dirty()
+                    && d.path
+                        .as_deref()
+                        .is_some_and(|p| p.canonicalize().is_ok_and(|p| p == wanted))
+            })
+            .map(|(id, _)| id.clone())
+    }
+
     /// Saves to `path`, else to the document's own path. The format follows
     /// the extension: `.strip` ZIP, `.json` bare template (only without
     /// assets, fonts and extra entries), otherwise a bundle directory.
