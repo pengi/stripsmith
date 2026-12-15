@@ -6,8 +6,8 @@ use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stripsmith_app::{
-    AppError, ApplyOptions, PrintOptions, PrinterTape, Row, TapeSetRequest, TapeSource, finish,
-    printer_tape, start, state_name, status, tape_products, tape_set,
+    AppError, ApplyOptions, PrintOptions, PrinterTape, Row, StatusReport, TapeSetRequest,
+    TapeSource, finish, printer_tape, start, state_name, status, tape_products, tape_set,
 };
 use stripsmith_model::{
     Cassette, Color, Command, MaterialType, Media, Severity, adapt_to_printer, format_mm,
@@ -15,7 +15,7 @@ use stripsmith_model::{
 
 use crate::StripsmithServer;
 use crate::document_tools::ai_label;
-use crate::util::{Res, error_result, json_content, reply};
+use crate::util::{Res, ToolError, error_result, json_content, reply};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct PrinterParams {
@@ -132,15 +132,24 @@ pub struct FinishParams {
     defer: Option<bool>,
 }
 
+/// Runs printer work on the runtime's blocking pool. A job or a probe
+/// waits for the printer for seconds; on a runtime worker it would stall
+/// the other sessions (the GUI host runs two workers).
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Res<T> + Send + 'static) -> Res<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ToolError::Mcp(format!("Cannot complete printer call: {e}")))?
+}
+
 impl StripsmithServer {
     /// Prints a snapshot of the document; the workspace stays unlocked
     /// while the printer is contacted, so a host GUI keeps working.
-    fn print_doc(
+    async fn print_doc(
         &self,
         doc: &str,
         rows: Option<Vec<Row>>,
-        printer: Option<&str>,
-        opts: &PrintOptions,
+        printer: Option<String>,
+        opts: PrintOptions,
     ) -> Res<stripsmith_app::PrintOutcome> {
         let rows = rows
             .unwrap_or_default()
@@ -149,7 +158,64 @@ impl StripsmithServer {
             .map(|(i, r)| (i + 1, r))
             .collect();
         let snapshot = self.lock().print_snapshot(&Self::doc_id(doc), rows)?;
-        Ok(snapshot.print(printer, opts)?)
+        blocking(move || Ok(snapshot.print(printer.as_deref(), &opts)?)).await
+    }
+
+    /// Makes the tape and resolution of `report` the document's media.
+    fn use_tape(&self, p: UseTapeParams, report: StatusReport) -> Res<UsedTape> {
+        let (profile, loaded) = printer_tape(&report)?;
+        let (spec, source) = match loaded {
+            PrinterTape::Known { spec, source } => (spec, source),
+            PrinterTape::WidthOnly(w) => {
+                return Err(AppError::TapeRead(format!(
+                    "Unconfirmed tape colours for {} mm tape: call set_loaded_tape first",
+                    format_mm(w)
+                ))
+                .into());
+            }
+            PrinterTape::Unknown => {
+                return Err(AppError::TapeRead(
+                    "Unknown loaded tape, printer reports none: call set_loaded_tape first"
+                        .to_owned(),
+                )
+                .into());
+            }
+        };
+        let products = tape_products()
+            .map(|c| c.matching(&spec).map(|x| x.code.clone()).collect())
+            .unwrap_or_default();
+        let mut ws = self.lock();
+        let id = ws.resolve(&Self::doc_id(&p.doc))?;
+        let t = ws.template(&id)?;
+        let previous_media = t.media.clone();
+        let cmd = adapt_to_printer(t, &spec, &profile, p.scale.unwrap_or(true))
+            .map_err(AppError::from)?;
+        let scaled = matches!(&cmd, Some(Command::Batch { commands })
+            if commands.iter().any(|c| matches!(c, Command::ConvertMedia { .. })));
+        let changed = cmd.is_some();
+        let issues = match cmd {
+            Some(cmd) => {
+                let options = ApplyOptions {
+                    label: Some(ai_label(Some("Use loaded tape"))),
+                    ..ApplyOptions::default()
+                };
+                ws.apply_with(&id, vec![cmd], options)?.issues
+            }
+            None => Vec::new(),
+        };
+        let revision = ws.document(&id)?.document.revision();
+        Ok(UsedTape {
+            printer: report.target.name,
+            changed,
+            tape: spec,
+            tape_source: source,
+            products,
+            resolution: profile.dpi(),
+            previous_media,
+            scaled,
+            issues,
+            revision,
+        })
     }
 }
 
@@ -187,9 +253,10 @@ impl StripsmithServer {
             open_world_hint = true
         )
     )]
-    fn printer_status(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
-        reply((|| -> Res<Value> {
-            let report = status(self.printer(&p.printer).as_deref())?;
+    async fn printer_status(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
+        let printer = self.printer(&p.printer);
+        reply(blocking(move || -> Res<Value> {
+            let report = status(printer.as_deref())?;
             let model = match &report.model {
                 Some(Ok(d)) => json!(d),
                 Some(Err(m)) => json!({
@@ -227,7 +294,8 @@ impl StripsmithServer {
                 "state": report.state,
                 "warnings": report.warnings,
             }))
-        })())
+        })
+        .await)
     }
 
     #[tool(
@@ -240,18 +308,17 @@ impl StripsmithServer {
             open_world_hint = true
         )
     )]
-    fn set_loaded_tape(&self, Parameters(p): Parameters<TapeParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
-            let req = TapeSetRequest {
-                width_mm: p.width_mm,
-                media: p.media,
-                tape_color: p.tape_color,
-                text_color: p.text_color,
-                template_tape: None,
-                product: p.product,
-            };
-            Ok(tape_set(self.printer(&p.printer).as_deref(), req)?)
-        })())
+    async fn set_loaded_tape(&self, Parameters(p): Parameters<TapeParams>) -> CallToolResult {
+        let printer = self.printer(&p.printer);
+        let req = TapeSetRequest {
+            width_mm: p.width_mm,
+            media: p.media,
+            tape_color: p.tape_color,
+            text_color: p.text_color,
+            template_tape: None,
+            product: p.product,
+        };
+        reply(blocking(move || Ok(tape_set(printer.as_deref(), req)?)).await)
     }
 
     #[tool(
@@ -264,65 +331,12 @@ impl StripsmithServer {
             open_world_hint = true
         )
     )]
-    fn use_loaded_tape(&self, Parameters(p): Parameters<UseTapeParams>) -> CallToolResult {
-        reply((|| -> Res<UsedTape> {
-            // The probe runs without the workspace lock, so a host GUI
-            // keeps working while a sleeping printer wakes.
-            let report = status(self.printer(&p.printer).as_deref())?;
-            let (profile, loaded) = printer_tape(&report)?;
-            let (spec, source) = match loaded {
-                PrinterTape::Known { spec, source } => (spec, source),
-                PrinterTape::WidthOnly(w) => {
-                    return Err(AppError::TapeRead(format!(
-                        "Unconfirmed tape colours for {} mm tape: call set_loaded_tape first",
-                        format_mm(w)
-                    ))
-                    .into());
-                }
-                PrinterTape::Unknown => {
-                    return Err(AppError::TapeRead(
-                        "Unknown loaded tape, printer reports none: call set_loaded_tape first"
-                            .to_owned(),
-                    )
-                    .into());
-                }
-            };
-            let products = tape_products()
-                .map(|c| c.matching(&spec).map(|x| x.code.clone()).collect())
-                .unwrap_or_default();
-            let mut ws = self.lock();
-            let id = ws.resolve(&Self::doc_id(&p.doc))?;
-            let t = ws.template(&id)?;
-            let previous_media = t.media.clone();
-            let cmd = adapt_to_printer(t, &spec, &profile, p.scale.unwrap_or(true))
-                .map_err(AppError::from)?;
-            let scaled = matches!(&cmd, Some(Command::Batch { commands })
-                if commands.iter().any(|c| matches!(c, Command::ConvertMedia { .. })));
-            let changed = cmd.is_some();
-            let issues = match cmd {
-                Some(cmd) => {
-                    let options = ApplyOptions {
-                        label: Some(ai_label(Some("Use loaded tape"))),
-                        ..ApplyOptions::default()
-                    };
-                    ws.apply_with(&id, vec![cmd], options)?.issues
-                }
-                None => Vec::new(),
-            };
-            let revision = ws.document(&id)?.document.revision();
-            Ok(UsedTape {
-                printer: report.target.name,
-                changed,
-                tape: spec,
-                tape_source: source,
-                products,
-                resolution: profile.dpi(),
-                previous_media,
-                scaled,
-                issues,
-                revision,
-            })
-        })())
+    async fn use_loaded_tape(&self, Parameters(p): Parameters<UseTapeParams>) -> CallToolResult {
+        // The probe runs without the workspace lock, so a host GUI keeps
+        // working while a sleeping printer wakes.
+        let printer = self.printer(&p.printer);
+        let report = blocking(move || Ok(status(printer.as_deref())?)).await;
+        reply(report.and_then(|report| self.use_tape(p, report)))
     }
 
     #[tool(
@@ -334,10 +348,9 @@ impl StripsmithServer {
             open_world_hint = true
         )
     )]
-    fn start_session(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
-            Ok(start(self.printer(&p.printer).as_deref())?)
-        })())
+    async fn start_session(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
+        let printer = self.printer(&p.printer);
+        reply(blocking(move || Ok(start(printer.as_deref())?)).await)
     }
 
     #[tool(
@@ -349,14 +362,15 @@ impl StripsmithServer {
             open_world_hint = true
         )
     )]
-    fn print_labels(&self, Parameters(p): Parameters<PrintParams>) -> CallToolResult {
+    async fn print_labels(&self, Parameters(p): Parameters<PrintParams>) -> CallToolResult {
         let opts = PrintOptions {
             no_half_cut: p.full_cut.unwrap_or(false),
             allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
             finish: p.finish.unwrap_or(false),
             ..PrintOptions::default()
         };
-        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer).as_deref(), &opts))
+        let printer = self.printer(&p.printer);
+        print_result(self.print_doc(&p.doc, p.rows, printer, opts).await)
     }
 
     #[tool(
@@ -368,13 +382,10 @@ impl StripsmithServer {
             open_world_hint = true
         )
     )]
-    fn finish_session(&self, Parameters(p): Parameters<FinishParams>) -> CallToolResult {
-        reply((|| -> Res<_> {
-            Ok(finish(
-                self.printer(&p.printer).as_deref(),
-                p.defer.unwrap_or(false),
-            )?)
-        })())
+    async fn finish_session(&self, Parameters(p): Parameters<FinishParams>) -> CallToolResult {
+        let printer = self.printer(&p.printer);
+        let defer = p.defer.unwrap_or(false);
+        reply(blocking(move || Ok(finish(printer.as_deref(), defer)?)).await)
     }
 
     #[tool(
@@ -386,13 +397,14 @@ impl StripsmithServer {
             open_world_hint = true
         )
     )]
-    fn print_auto(&self, Parameters(p): Parameters<AutoParams>) -> CallToolResult {
+    async fn print_auto(&self, Parameters(p): Parameters<AutoParams>) -> CallToolResult {
         let opts = PrintOptions {
             auto: true,
             no_half_cut: p.full_cut.unwrap_or(false),
             allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
             ..PrintOptions::default()
         };
-        print_result(self.print_doc(&p.doc, p.rows, self.printer(&p.printer).as_deref(), &opts))
+        let printer = self.printer(&p.printer);
+        print_result(self.print_doc(&p.doc, p.rows, printer, opts).await)
     }
 }

@@ -505,3 +505,73 @@ fn warnings_before_a_failure_reach_error_text() {
     });
     assert!(!dump.exists(), "nothing printed");
 }
+
+#[test]
+fn print_waiting_for_printer_leaves_runtime_free() {
+    let Some(dump) = child_with_probe("print_waiting_for_printer_leaves_runtime_free", "") else {
+        return;
+    };
+    // Opening a FIFO for writing blocks until a reader opens it, like a
+    // printer that does not answer.
+    let fifo = dump.with_file_name("printer.fifo");
+    assert!(
+        Process::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let reader = {
+        let fifo = fifo.clone();
+        // Releases the print once the test is done, at the latest after
+        // 10 s, so a blocked runtime fails the test instead of hanging it.
+        std::thread::spawn(move || {
+            let waited = released.recv_timeout(std::time::Duration::from_secs(10));
+            (waited.is_ok(), std::fs::read(&fifo).unwrap())
+        })
+    };
+    // One worker: a print running on it would leave none for other calls.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let h = start(ServerOptions {
+            allow_print: true,
+            printer: Some(PrinterUri::File { path: fifo.clone() }.to_string()),
+            ..ServerOptions::default()
+        })
+        .await;
+        let doc = h.ok("new_template", json!({"size": 12})).await["doc"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.ok(
+            "apply_commands",
+            json!({"doc": doc, "commands": text_and_rect()}),
+        )
+        .await;
+        let peer = h.client.peer().clone();
+        let params = rmcp::model::CallToolRequestParams::new("print_auto")
+            .with_arguments(json!({"doc": doc}).as_object().cloned().unwrap());
+        let printing = tokio::spawn(async move { peer.call_tool(params).await.unwrap() });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        let docs = h.ok("list_documents", json!({})).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(docs["documents"].as_array().unwrap().len(), 1);
+        assert!(!printing.is_finished(), "print did not wait for the reader");
+        release.send(()).unwrap();
+        let printed = printing.await.unwrap();
+        assert_ne!(printed.is_error, Some(true), "{}", common::text(&printed));
+    });
+    let (in_time, bytes) = reader.join().unwrap();
+    assert!(in_time, "released by timeout");
+    assert_eq!(count_jobs(&bytes), 1);
+}
