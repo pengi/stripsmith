@@ -67,7 +67,30 @@ pub fn color_rgb(color: &Color) -> Option<[u8; 3]> {
         Color::FluorescentYellow => [238, 255, 60],
         Color::FluorescentGreen => [90, 255, 100],
         Color::FluorescentPink => [255, 90, 170],
-        Color::Other(_) => [160, 160, 160],
+        Color::Other(name) => other_rgb(name).unwrap_or(FALLBACK_RGB),
+    })
+}
+
+/// Grey for colour names without a known value.
+const FALLBACK_RGB: [u8; 3] = [160, 160, 160];
+
+/// Returns the sRGB colour of a vendor colour name without a [`Color`]
+/// variant. Patterned tapes (hearts, gingham, lace, geometric) get their
+/// base colour, since the preview draws no pattern.
+fn other_rgb(name: &str) -> Option<[u8; 3]> {
+    Some(match name {
+        "navy blue" => [22, 32, 90],
+        "wine red" => [110, 20, 40],
+        "berry pink" => [200, 50, 110],
+        "light gray" | "light grey" => [205, 205, 208],
+        "pastel blue" => [178, 208, 238],
+        "pastel pink" => [244, 200, 214],
+        "pastel purple" => [208, 188, 226],
+        "gold geometric" => [200, 160, 64],
+        "pink hearts" => [242, 156, 186],
+        "red gingham" => [200, 32, 40],
+        "silver lace" => [192, 192, 198],
+        _ => return None,
     })
 }
 
@@ -203,4 +226,33 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, RenderError> {
     img.write_to(&mut out, ImageFormat::Png)
         .map_err(|e| RenderError::Png(e.to_string()))?;
     Ok(out.into_inner())
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::*;
+    use stripsmith_model::builtin_products;
+
+    #[test]
+    fn catalogue_colours_have_a_value() {
+        for p in builtin_products() {
+            for c in [&p.tape_color, &p.text_color] {
+                if let Color::Other(name) = c {
+                    assert!(
+                        other_rgb(name).is_some(),
+                        "{}: no colour for `{name}`",
+                        p.code
+                    );
+                }
+                if !matches!(c, Color::Clear | Color::MatteClear) {
+                    assert!(color_rgb(c).is_some(), "{}: `{c}` has no colour", p.code);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_name_is_grey() {
+        assert_eq!(color_rgb(&Color::Other("mint".into())), Some(FALLBACK_RGB));
+    }
 }
