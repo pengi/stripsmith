@@ -705,3 +705,35 @@ fn live_drag_renders_embedded_fonts_without_changing_document() {
     assert!(!h.state().editor.live.is_showing());
     assert_eq!(undo_len(&h), 2);
 }
+
+/// Returns the minimum and maximum of the template's spin button `label`.
+fn spin_range(h: &Harness<'_, StripsmithApp>, label: &str) -> (Option<f64>, Option<f64>) {
+    let node = h
+        .get_all_by_label(label)
+        .find(|n| n.accesskit_node().role() == Role::SpinButton)
+        .expect("spin button");
+    let n = node.accesskit_node();
+    (n.min_numeric_value(), n.max_numeric_value())
+}
+
+/// The length fields stop at the limits validation applies: 999.91 mm on
+/// 180 dpi printers, 4.38 mm at the shortest.
+#[test]
+fn length_fields_take_validation_limits() {
+    let mut h = harness(ThemePreference::Light);
+    assert!(
+        h.state_mut()
+            .editor
+            .apply(vec![set_resolution(180), set_length(60.0)])
+    );
+    h.run();
+    assert_eq!(spin_range(&h, "Length"), (Some(4.38), Some(999.91)));
+    assert!(h.state_mut().editor.apply(vec![Command::UpdateMedia {
+        properties: json!({ "length": { "mode": "auto", "min": 0.0 } })
+            .as_object()
+            .unwrap()
+            .clone(),
+    }]));
+    h.run();
+    assert_eq!(spin_range(&h, "Minimum"), (Some(0.0), Some(999.91)));
+}

@@ -13,7 +13,7 @@ use egui_phosphor::regular as icon;
 use serde_json::{Map, Value, json};
 use stripsmith_model::{
     Command, DeviceProfile, ElementKind, ElementRef, EnforceMaterial, LabelLength, System,
-    TapeMedia, Template, device_profiles, resolutions,
+    TapeMedia, Template, ceil_mm, device_profiles, floor_mm, resolutions,
 };
 
 use stripsmith_app::DocId;
@@ -579,6 +579,18 @@ fn template_section(
     }
 }
 
+/// Returns the shortest and longest label length validation accepts on
+/// `tape`, mm, rounded inwards to 0.01 mm like its messages. Without a
+/// profile no limit is known.
+fn length_limits(profile: Option<&DeviceProfile>, tape: &TapeMedia) -> (f64, f64) {
+    profile.map_or((0.0, f64::INFINITY), |p| {
+        (
+            ceil_mm(p.min_length_mm),
+            floor_mm(p.max_length_for(&tape.cassette())),
+        )
+    })
+}
+
 /// Shows the settings of Brother tape media: target tape, resolution,
 /// enforced attributes, length, margins and cutting.
 fn tape_sections(
@@ -636,6 +648,7 @@ fn tape_sections(
         |r| r.length_mm,
     );
     let set_length = |length: LabelLength| media_update(json!({ "length": length }));
+    let (min_len, max_len) = length_limits(profile, tape);
     grid("length-grid").show(ui, |ui| {
         row_label(ui, "Mode");
         let fixed = matches!(tape.length, LabelLength::Fixed(_));
@@ -656,14 +669,14 @@ fn tape_sections(
         match tape.length {
             LabelLength::Fixed(mm) => {
                 let label = row_label(ui, "Length");
-                form.number(ui, "length-fixed", mm, 1.0..=1000.0, 0.1, " mm", |v| {
+                form.number(ui, "length-fixed", mm, min_len..=max_len, 0.1, " mm", |v| {
                     set_length(LabelLength::Fixed(v))
                 })
                 .labelled_by(label);
             }
             LabelLength::Auto { min } => {
                 let label = row_label(ui, "Minimum");
-                form.number(ui, "length-min", min, 0.0..=1000.0, 0.1, " mm", |v| {
+                form.number(ui, "length-min", min, 0.0..=max_len, 0.1, " mm", |v| {
                     set_length(LabelLength::Auto { min: v })
                 })
                 .labelled_by(label);
