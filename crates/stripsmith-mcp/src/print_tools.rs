@@ -232,7 +232,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Confirm loaded tape",
-        description = "Confirms which tape is loaded (width, material type `media`, colours, or a catalogue `product`). Needed only when the printer serves no status block (printer_status `detected_tape` null); a detected tape takes precedence. Print jobs are refused when the loaded tape does not satisfy the template. Refuses a width that differs from the detected one.",
+        description = "Confirms which tape is loaded (width, material type `media`, colours, or a catalogue `product`). Needed only when the printer serves no status block (printer_status `detected_tape` null); a detected tape takes precedence. Print jobs are refused when the loaded tape does not satisfy the template. Refuses a width that differs from the detected one. A failure lists the warnings that arose before it after the error line.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -327,7 +327,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Start print session",
-        description = "Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with print_labels `finish` on the last job, or with finish_session. Returns the detected tape and warnings.",
+        description = "Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with print_labels `finish` on the last job, or with finish_session. Returns the detected tape and warnings; a failure lists the warnings that arose before it after the error line.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -342,7 +342,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Print labels",
-        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. The last label stays in the printer for the next job; with `finish` true the job ends with a feed and cut and ends the session (no extra blank piece; `job.ended_session` holds the final counters). Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. An unsupported printer model refuses with a support link to show the user. Printing uses the model the printer reports; `notes` warn about a differing configured model and unconfirmed values of the model (half cut, print position): pass them on to the user. Check render_preview and validate first.",
+        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. The last label stays in the printer for the next job; with `finish` true the job ends with a feed and cut and ends the session (no extra blank piece; `job.ended_session` holds the final counters). Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. An unsupported printer model refuses with a support link to show the user. Printing uses the model the printer reports; `notes` warn about a differing configured model and unconfirmed values of the model (half cut, print position): pass them on to the user. A failure lists the warnings that arose before it after the error line: pass them on too. Check render_preview and validate first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -361,7 +361,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Finish print session",
-        description = "Ends the print session. Cuts the last chained label at its end with a chained blank finish page unless `defer` is true, which leaves it in the printer for the next job. The blank stays in the printer as lead-in; nothing comes out loose. To end the session with a last print, pass `finish` to print_labels instead: no blank piece.",
+        description = "Ends the print session. Cuts the last chained label at its end with a chained blank finish page unless `defer` is true, which leaves it in the printer for the next job. The blank stays in the printer as lead-in; nothing comes out loose. To end the session with a last print, pass `finish` to print_labels instead: no blank piece. A failure lists the warnings that arose before it after the error line.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

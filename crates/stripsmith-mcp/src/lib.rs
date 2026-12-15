@@ -7,7 +7,8 @@
 //! `ServiceExt::serve`, or over streamable HTTP with [`serve_http`].
 //!
 //! Tool failures are `is_error` results whose text is the library's
-//! `[code]: message`; request-level problems use `[mcp error]`.
+//! `[code]: message`, followed by the warnings gathered before the
+//! failure, one per line; request-level problems use `[mcp error]`.
 //!
 //! Every session reads [`SharedOptions`] per call, so a host changes
 //! `allow_print`, `printer` and `root` without restarting the server.

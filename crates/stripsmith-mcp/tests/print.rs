@@ -481,3 +481,27 @@ fn detected_model_without_half_cut_prints_full_cuts() {
     });
     assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 1);
 }
+
+#[test]
+fn warnings_before_a_failure_reach_error_text() {
+    // The model warning arises before the unconfirmed colours refuse the job.
+    let Some(dump) = child_with_probe(
+        "warnings_before_a_failure_reach_error_text",
+        "state=idle,model=76,width=12",
+    ) else {
+        return;
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (h, doc) = server_with_doc(&dump).await;
+        h.ok("start_session", json!({})).await;
+        let msg = h.err("print_labels", json!({"doc": doc})).await;
+        assert_eq!(
+            msg,
+            "[tape mismatch]: Unconfirmed tape colours for 12 mm tape: \
+             run `stripsmith tape set` or allow mismatch\n\
+             [printer warning]: Detected Brother PT-P710BT, configured Brother PT-P750W: \
+             printing uses detected model"
+        );
+    });
+    assert!(!dump.exists(), "nothing printed");
+}

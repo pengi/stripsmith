@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::Serialize;
-use stripsmith_app::AppError;
+use stripsmith_app::{AppError, Failure};
 
 /// Failure of a tool call; renders as `[code]: Headline`.
 #[derive(Debug)]
 pub enum ToolError {
-    App(AppError),
+    /// Library failure with the warnings and issues gathered before it;
+    /// most operations gather none.
+    App(Failure),
     /// Request-level problem outside the library: path confinement,
     /// unsupported combinations.
     Mcp(String),
@@ -19,7 +21,7 @@ pub enum ToolError {
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::App(e) => e.fmt(f),
+            Self::App(failure) => failure.error.fmt(f),
             Self::Mcp(m) => write!(f, "[mcp error]: {m}"),
         }
     }
@@ -27,29 +29,34 @@ impl fmt::Display for ToolError {
 
 impl From<AppError> for ToolError {
     fn from(e: AppError) -> Self {
-        Self::App(e)
+        Self::App(Failure::from(e))
     }
 }
 
-/// Drops the notes of the failure: tool errors carry the error text only.
-impl From<stripsmith_app::Failure> for ToolError {
-    fn from(f: stripsmith_app::Failure) -> Self {
-        Self::App(f.error)
+impl From<Failure> for ToolError {
+    fn from(f: Failure) -> Self {
+        Self::App(f)
     }
 }
 
 pub type Res<T> = Result<T, ToolError>;
 
-/// Returns the `is_error` result carrying `error`'s text; an unsupported
+/// Returns the `is_error` result carrying `error`'s text. The notes
+/// gathered before a library failure follow on their own lines, in the
+/// order they arose and formatted as the CLI prints them; the error stays
+/// the first line, which clients show as the headline. An unsupported
 /// printer model adds the link that requests support for it.
 pub fn error_result(error: &ToolError) -> CallToolResult {
     let mut text = error.to_string();
-    if let ToolError::App(e) = error
-        && let Some(url) = e.issue_url()
-    {
-        text.push_str(&format!(
-            "\nRequest support for this model (show the user this link): {url}"
-        ));
+    if let ToolError::App(failure) = error {
+        for note in &failure.notes {
+            text.push_str(&format!("\n{note}"));
+        }
+        if let Some(url) = failure.error.issue_url() {
+            text.push_str(&format!(
+                "\nRequest support for this model (show the user this link): {url}"
+            ));
+        }
     }
     CallToolResult::error(vec![ContentBlock::text(text)])
 }

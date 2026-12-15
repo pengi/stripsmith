@@ -134,7 +134,10 @@ a warning) refuses it unless `allow_tape_mismatch` is true, which the
 client sets only after asking the user.
 
 Failures are tool errors with text `[code]: message`, e.g.
-`[workspace error]: Unknown document `doc-9``.
+`[workspace error]: Unknown document `doc-9``. Warnings that arose before
+a failure of `print_labels`, `print_auto`, `set_loaded_tape`,
+`start_session` or `finish_session` follow the error, one per line, as the
+CLI prints them.
 
 ## Embedding
 
