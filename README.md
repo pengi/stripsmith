@@ -4,19 +4,21 @@
 
 Designs and prints labels on Brother P-touch label printers. Supports the P-touch raster models listed in [docs/supported_devices.md](docs/supported_devices.md), tested on the PT-P750W over Wi-Fi. Templates carry a `media` object (tape size, resolution, material, margins and length), not a printer model. Only Brother P-touch tape in horizontal orientation renders and prints today; the format also describes labels, vertical orientation and other printer systems, which parse and save but report as unsupported. Printers are reached over the network only.
 
-![The stripsmith editor with a pantry label and its data table](docs/screenshots/editor.png)
+![The stripsmith editor with the asset-tag example: the auto-layout frame selected, its Position & size table and Auto layout section in the inspector, and three data rows with previews of different lengths](docs/screenshots/editor.png)
 
 - Template editor with text, QR codes, barcodes, images, rectangles and lines.
 - Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON. A field's `when_missing` sets what a row without a value gets: empty text, a default, or a binding failure.
 - Dynamic layout: frames arrange their children in rows or columns, and text and QR codes hug their content, so each row's label length follows its data. See [docs/template_format.md](docs/template_format.md) and the `room-label` and `asset-tag` examples.
 - Live preview of every row, with warnings for QR codes that are too small to scan.
 - Target `media` picked by tape type, width and colour from the Brother tape catalogue, or searched by order code.
-- Reads the loaded tape from the printer over the network: sets the template's `media` size, material and `resolution` from it in one click, warns in the editor when the template does not match it, and checks width, type and colour before printing.
+- Reads the loaded tape from the printer over the network: sets the template's `media` size, material and `resolution` from it in one click, warns in the editor when the template does not match it, and checks width, type, colour and resolution before printing.
 - Half cut or full cut between labels, and chain printing to save tape.
 - `stripsmith` command line for previews, validation and batch printing.
 - `stripsmith-mcp` server that lets an AI assistant design, preview and print labels, either on the document open in the editor or through stdio.
 
-![The print dialog with rows, cut, chain printing and tape check](docs/screenshots/print-dialog.png)
+![The print dialog with three asset tags of different lengths, cut and chain printing options, and a tape check that reports Ready](docs/screenshots/print-dialog.png)
+
+![The Target tape section of the inspector with the colour list open: swatches and order codes for 24 mm laminated tape](docs/screenshots/tape.png)
 
 ## Install
 
