@@ -69,7 +69,7 @@ pub use profile::{
     DeviceProfile, DotLimits, DotRange, PT_P750W_ID, PrinterFamily, ProfileWarning, RasterCommand,
     RasterProtocol, StatusByteKind, TapeWidth, TubeWidth, ceil_mm, device_profile,
     device_profile_by_model, device_profile_by_status_code, device_profiles, dots_to_mm, floor_mm,
-    mm_to_dots, pt_p750w, reference_height_mm, reference_profile, resolutions,
+    format_mm, mm_to_dots, pt_p750w, reference_height_mm, reference_profile, resolutions,
 };
 pub use tape::{Cassette, Color, Material, MaterialType, TapeFamily, TapeMismatch, widths_match};
 pub use template::{Field, Location, Template, Walk, WalkEntry, WhenMissing, is_valid_field_name};

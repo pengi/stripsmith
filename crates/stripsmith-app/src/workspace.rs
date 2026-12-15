@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_bundle::{Bundle, load_template_json};
 use stripsmith_model::{
-    Cassette, Command, DeviceProfile, Document, ElementKind, FontRef, Media, Template, validate,
+    Cassette, Command, DeviceProfile, Document, ElementKind, FontRef, Media, Template, format_mm,
+    validate,
 };
 use stripsmith_render::{
     ElementBounds, ElementFacts, FontFamilyInfo, FontSample, MeasuredLabel, MemoryResources,
@@ -327,7 +328,8 @@ fn layout_of(template: &Template) -> Result<LayoutFacts> {
     let unsupported = || {
         AppError::workspace(format!(
             "Unsupported tape size {} mm at {} dpi",
-            cassette.size, tape.common.resolution
+            format_mm(cassette.size),
+            tape.common.resolution
         ))
     };
     let width = profile.tape_for(&cassette).ok_or_else(unsupported)?;

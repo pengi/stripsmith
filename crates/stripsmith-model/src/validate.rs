@@ -9,7 +9,7 @@ use crate::element::{ElementKind, FontSize, QR_MAX_QUIET_ZONE};
 use crate::error::ModelError;
 use crate::media::{LabelLength, LabelMedia, Media, TapeMedia};
 use crate::placement::{Axis, Bounds, ElementRef, Point, SizeRule};
-use crate::profile::{DeviceProfile, ceil_mm, floor_mm, resolutions};
+use crate::profile::{DeviceProfile, ceil_mm, floor_mm, format_mm, resolutions};
 use crate::tape::{Cassette, TapeFamily};
 use crate::template::{Template, WhenMissing, is_valid_field_name};
 
@@ -258,7 +258,10 @@ fn check_media(c: &mut Collector, media: &Media) {
         c.error(
             IssueCode::InvalidMedia,
             None,
-            format!("Invalid media {what} {value} mm, expected {expected}"),
+            format!(
+                "Invalid media {what} {} mm, expected {expected}",
+                format_mm(value)
+            ),
         );
     };
     let positive = |v: f64| v.is_finite() && v > 0.0;
@@ -275,7 +278,7 @@ fn check_media(c: &mut Collector, media: &Media) {
                 bad(
                     "printable size",
                     p,
-                    &format!("at most tape size {} mm", t.size),
+                    &format!("at most tape size {} mm", format_mm(t.size)),
                 );
             }
             for (edge, v) in [
@@ -299,25 +302,30 @@ fn check_label(c: &mut Collector, l: &LabelMedia) {
         let name = axis.size_name();
         let size = l.outer(axis);
         if !positive(size) {
-            bad(format!("Invalid media {name} {size} mm, expected positive"));
+            bad(format!(
+                "Invalid media {name} {} mm, expected positive",
+                format_mm(size)
+            ));
         } else if !positive(l.inner(axis)) {
             bad(format!(
-                "Invalid media margins across {name}: {} mm, expected less than {size} mm",
-                size - l.inner(axis)
+                "Invalid media margins across {name}: {} mm, expected less than {} mm",
+                format_mm(size - l.inner(axis)),
+                format_mm(size)
             ));
         }
     }
     for v in l.margins.values() {
         if !non_negative(v) {
             bad(format!(
-                "Invalid media margin {v} mm, expected non-negative"
+                "Invalid media margin {} mm, expected non-negative",
+                format_mm(v)
             ));
         }
     }
     if !non_negative(l.corner_radius) {
         bad(format!(
             "Invalid media corner radius {} mm, expected non-negative",
-            l.corner_radius
+            format_mm(l.corner_radius)
         ));
     }
 }
@@ -357,7 +365,8 @@ fn check_brother_tape(
             None,
             format!(
                 "Unsupported {what} width {} mm for {}",
-                cassette.size, profile.name
+                format_mm(cassette.size),
+                profile.name
             ),
         );
     }
@@ -370,7 +379,9 @@ fn check_brother_tape(
             None,
             format!(
                 "Unexpected printable size {} mm for {} mm tape at {} dpi, expected {table:.2} mm",
-                tape.printable.size, tape.size, tape.common.resolution
+                format_mm(tape.printable.size),
+                format_mm(tape.size),
+                tape.common.resolution
             ),
         );
     }
@@ -609,7 +620,10 @@ fn check_properties(c: &mut Collector, e: ElementRef<'_>) {
         c.error(
             IssueCode::InvalidProperty,
             Some(id),
-            format!("Invalid {what} {value} in `{id}`, expected {expected}"),
+            format!(
+                "Invalid {what} {} in `{id}`, expected {expected}",
+                format_mm(value)
+            ),
         );
     };
     let positive = |v: f64| v.is_finite() && v > 0.0;
@@ -683,7 +697,7 @@ fn check_properties(c: &mut Collector, e: ElementRef<'_>) {
             bad(
                 &format!("minimum {name}"),
                 min,
-                &format!("at most maximum {max}"),
+                &format!("at most maximum {}", format_mm(max)),
             );
         }
     }

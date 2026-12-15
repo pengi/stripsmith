@@ -36,6 +36,18 @@ pub fn ceil_mm(mm: f64) -> f64 {
     (mm * 100.0 - STEP_EPS).ceil() / 100.0
 }
 
+/// Formats `mm` for messages with at most two decimals and no trailing
+/// zeros, e.g. `11.999999` as `12` and `1.40` as `1.4`. Non-finite values
+/// print as Rust formats them.
+pub fn format_mm(mm: f64) -> String {
+    let s = format!("{mm:.2}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        s
+    }
+}
+
 /// Printable pin range and margins of one tape width.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TapeWidth {
@@ -501,6 +513,22 @@ pub fn device_profile_by_model(name: &str) -> Option<DeviceProfile> {
 mod tests {
     use super::*;
     use crate::tape::{Color, MaterialType};
+
+    #[test]
+    fn format_mm_trims_to_two_decimals() {
+        for (mm, shown) in [
+            (11.999999, "12"),
+            (12.0, "12"),
+            (3.5, "3.5"),
+            (1.404, "1.4"),
+            (0.126, "0.13"),
+            (-2.5, "-2.5"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "inf"),
+        ] {
+            assert_eq!(format_mm(mm), shown, "{mm}");
+        }
+    }
 
     /// Pins the PT-P750W rows of the printer tables: the profile the
     /// driver and the golden-byte tests were built against.

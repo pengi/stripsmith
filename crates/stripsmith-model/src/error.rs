@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::profile::format_mm;
+
 /// Errors from editing, binding and converting templates.
 ///
 /// Every message follows `[error code]: Headline`, so callers (CLI, MCP, GUI)
@@ -52,7 +54,10 @@ pub enum ModelError {
     InvalidValue { what: String, reason: String },
     #[error("[model error]: Unsupported resolution {resolution} dpi, expected {expected}")]
     UnsupportedResolution { resolution: u32, expected: String },
-    #[error("[model error]: Unsupported tape size {size} mm at {resolution} dpi")]
+    #[error(
+        "[model error]: Unsupported tape size {} mm at {resolution} dpi",
+        format_mm(*size)
+    )]
     UnsupportedTapeSize { size: f64, resolution: u32 },
     #[error("[media error]: Unsupported media `{0}`, expected `tape`")]
     UnsupportedMedia(&'static str),

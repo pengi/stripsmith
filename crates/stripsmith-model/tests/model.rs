@@ -1306,3 +1306,39 @@ fn media_validation() {
         "Outside printable area: `rect-1` bottom edge at 9.80 mm, printable height 8.00 mm"
     );
 }
+
+#[test]
+fn messages_show_values_with_at_most_two_decimals() {
+    let p = pt_p750w();
+    let mut t = sample();
+    let id = t.elements[0].node.id.clone();
+    let ElementKind::Frame(frame) = &mut t.elements[0].node.kind else {
+        panic!("sample starts with a frame");
+    };
+    frame.stroke = Some(Stroke::new(-0.333333));
+    let tape = tape_mut(&mut t);
+    tape.size = 11.999999;
+    tape.printable.size = 13.0;
+    tape.margins.trailing = -1.004;
+    let messages: Vec<String> = validate(&t, &p, None)
+        .into_iter()
+        .filter(|i| matches!(i.code, IssueCode::InvalidMedia | IssueCode::InvalidProperty))
+        .map(|i| i.message)
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Invalid media printable size 13 mm, expected at most tape size 12 mm".to_owned(),
+            "Invalid media trailing margin -1 mm, expected non-negative".to_owned(),
+            format!("Invalid stroke width -0.33 in `{id}`, expected positive"),
+        ]
+    );
+    let mismatch = TapeMismatch::Size {
+        expected: 11.999999,
+        loaded: 3.5,
+    };
+    assert_eq!(
+        mismatch.to_string(),
+        "Expected tape size 12 mm, loaded 3.5 mm"
+    );
+}

@@ -9,7 +9,9 @@ use stripsmith_app::{
     AppError, ApplyOptions, PrintOptions, PrinterTape, Row, TapeSetRequest, TapeSource, finish,
     printer_tape, start, state_name, status, tape_products, tape_set,
 };
-use stripsmith_model::{Cassette, Color, Command, MaterialType, Media, Severity, adapt_to_printer};
+use stripsmith_model::{
+    Cassette, Color, Command, MaterialType, Media, Severity, adapt_to_printer, format_mm,
+};
 
 use crate::StripsmithServer;
 use crate::document_tools::ai_label;
@@ -272,7 +274,8 @@ impl StripsmithServer {
                 PrinterTape::Known { spec, source } => (spec, source),
                 PrinterTape::WidthOnly(w) => {
                     return Err(AppError::TapeRead(format!(
-                        "Unconfirmed tape colours for {w} mm tape: call set_loaded_tape first"
+                        "Unconfirmed tape colours for {} mm tape: call set_loaded_tape first",
+                        format_mm(w)
                     ))
                     .into());
                 }

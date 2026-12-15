@@ -3,6 +3,8 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::profile::format_mm;
+
 /// Widths closer than this count as equal; catalogue widths such as 3.5 mm
 /// arrive from JSON and from printer status as slightly different floats.
 pub const WIDTH_TOLERANCE_MM: f64 = 0.05;
@@ -62,7 +64,10 @@ impl fmt::Display for Cassette {
         write!(
             f,
             "{} mm {}, {} on {}",
-            self.size, m.r#type, m.text_color, m.color
+            format_mm(self.size),
+            m.r#type,
+            m.text_color,
+            m.color
         )
     }
 }
@@ -332,7 +337,12 @@ impl fmt::Display for TapeMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TapeMismatch::Size { expected, loaded } => {
-                write!(f, "Expected tape size {expected} mm, loaded {loaded} mm")
+                write!(
+                    f,
+                    "Expected tape size {} mm, loaded {} mm",
+                    format_mm(*expected),
+                    format_mm(*loaded)
+                )
             }
             TapeMismatch::MaterialType { expected, loaded } => {
                 write!(f, "Expected {expected} material, loaded {loaded}")

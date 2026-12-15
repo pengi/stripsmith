@@ -15,7 +15,7 @@ use crate::element::Padding;
 use crate::error::ModelError;
 use crate::number_or::{NumberOr, number_or_schema};
 use crate::placement::Axis;
-use crate::profile::{DeviceProfile, floor_mm, reference_height_mm};
+use crate::profile::{DeviceProfile, floor_mm, format_mm, reference_height_mm};
 use crate::tape::{Cassette, Material, TapeMismatch};
 
 /// Resolution of media that state none: the 180 dpi P-touch families
@@ -178,7 +178,7 @@ impl Enforce {
     /// Describes the tape to switch to, naming only enforced attributes.
     pub fn describe_target(&self, target: &Cassette) -> String {
         let m = &target.material;
-        let mut s = format!("{} mm", target.size);
+        let mut s = format!("{} mm", format_mm(target.size));
         if self.material.r#type {
             s.push_str(&format!(" {}", m.r#type));
         }

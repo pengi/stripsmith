@@ -19,7 +19,9 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use stripsmith_model::{Color, MaterialType, ProductCatalogue, ProductVariant, TapeProduct};
+use stripsmith_model::{
+    Color, MaterialType, ProductCatalogue, ProductVariant, TapeProduct, format_mm,
+};
 
 use crate::error::{AppError, Result};
 use crate::state::config_dir;
@@ -65,7 +67,7 @@ pub fn parse_tapes(text: &str, path: &Path) -> Result<Vec<TapeProduct>> {
         if !(t.width_mm.is_finite() && t.width_mm > 0.0 && t.width_mm < 1000.0) {
             return Err(invalid(format!(
                 "Invalid width {} mm of `{code}`, expected positive",
-                t.width_mm
+                format_mm(t.width_mm)
             )));
         }
         if let Some(m) = t.length_m

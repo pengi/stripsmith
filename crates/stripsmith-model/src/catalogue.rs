@@ -8,7 +8,7 @@
 //! is not in the catalogue opens unchanged.
 
 use crate::product::TapeProduct;
-use crate::profile::DeviceProfile;
+use crate::profile::{DeviceProfile, format_mm};
 use crate::tape::{Cassette, Color, MaterialType, TapeFamily, widths_match};
 
 /// Distances closer than this count as a tie when picking the closest
@@ -297,8 +297,11 @@ pub fn unprintable_reason(
         return None;
     }
     Some(match tape.family() {
-        TapeFamily::Tape => format!("{} mm tape not supported by {target}", tape.size),
-        family => format!("{} mm {family} not supported by {target}", tape.size),
+        TapeFamily::Tape => format!("{} mm tape not supported by {target}", format_mm(tape.size)),
+        family => format!(
+            "{} mm {family} not supported by {target}",
+            format_mm(tape.size)
+        ),
     })
 }
 
