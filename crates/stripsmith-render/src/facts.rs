@@ -39,6 +39,9 @@ pub struct QrFacts {
     pub module_dots: usize,
     /// Side of the code including its quiet zone, in mm.
     pub size_mm: f64,
+    /// Prints ink around blank dark modules, quiet zone included, because
+    /// the tape is darker than its ink.
+    pub inverted: bool,
 }
 
 /// Layout of a 1D barcode.
@@ -53,6 +56,9 @@ pub struct BarcodeFacts {
     pub width_mm: f64,
     /// Bounds width the symbol needs at 1-dot bars, in mm.
     pub min_width_mm: f64,
+    /// Prints ink around blank bars, quiet zones included, because the tape
+    /// is darker than its ink.
+    pub inverted: bool,
 }
 
 /// Rounds to 0.01, the precision facts report lengths and sizes in.

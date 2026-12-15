@@ -47,6 +47,9 @@ pub enum RenderIssueCode {
     /// QR code modules or barcode bars are one dot wide; such codes scan
     /// poorly.
     BarcodeLowResolution,
+    /// Inverted QR code on dark tape has no quiet zone; the tape around it
+    /// reads as dark modules.
+    MissingQuietZone,
     /// Image asset is not in the resources.
     MissingAsset,
     /// Image asset cannot be decoded.
@@ -72,6 +75,7 @@ impl RenderIssueCode {
             RenderIssueCode::InvalidBarcodeData => "invalid_barcode_data",
             RenderIssueCode::BarcodeTooSmall => "barcode_too_small",
             RenderIssueCode::BarcodeLowResolution => "barcode_low_resolution",
+            RenderIssueCode::MissingQuietZone => "missing_quiet_zone",
             RenderIssueCode::MissingAsset => "missing_asset",
             RenderIssueCode::InvalidImage => "invalid_image",
             RenderIssueCode::ElementTooLarge => "element_too_large",
@@ -96,6 +100,7 @@ impl RenderIssueCode {
             | RenderIssueCode::FontFallback
             | RenderIssueCode::MissingGlyphs
             | RenderIssueCode::BarcodeLowResolution
+            | RenderIssueCode::MissingQuietZone
             | RenderIssueCode::LabelTooShort => Severity::Warning,
         }
     }

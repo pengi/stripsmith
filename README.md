@@ -9,7 +9,7 @@ Designs and prints labels on Brother P-touch label printers. Supports the P-touc
 - Template editor with text, QR codes, barcodes, images, rectangles and lines.
 - Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON. A field's `when_missing` sets what a row without a value gets: empty text, a default, or a binding failure.
 - Dynamic layout: frames arrange their children in rows or columns, and text and QR codes hug their content, so each row's label length follows its data. See [docs/template_format.md](docs/template_format.md) and the `room-label` and `asset-tag` examples.
-- Live preview of every row, with warnings for QR codes that are too small to scan.
+- Live preview of every row, with warnings for QR codes that are too small to scan; on dark tape, QR codes and barcodes print inverted so they scan.
 - Target `media` picked by tape type, width and colour from the Brother tape catalogue, or searched by order code.
 - Reads the loaded tape from the printer over the network: sets the template's `media` size, material and `resolution` from it in one click, warns in the editor when the template does not match it, and checks width, type, colour and resolution before printing.
 - Half cut or full cut between labels, and chain printing to save tape.

@@ -341,6 +341,9 @@ impl Renderer {
             px_per_pt: f64::from(profile.dpi_y) / 72.0,
         };
         let leading = tape.margins.leading;
+        // From the template's media, not the loaded tape, so preview and
+        // print stay identical.
+        let inverted_codes = preview::inverts_codes(&cassette.material);
         let mut facts = Vec::new();
         let bounds = prepared
             .element_bounds()
@@ -363,6 +366,7 @@ impl Renderer {
                 leading,
                 profile,
                 &scale,
+                inverted_codes,
                 resources,
                 &mut canvas,
                 &mut out,
@@ -389,6 +393,7 @@ impl Renderer {
     /// Draws one bound element at `f`, its box in label coordinates;
     /// `source` is the element before binding. A frame draws only its own
     /// stroke and fill; its children are drawn as elements of their own.
+    /// `inverted_codes` draws QR codes and barcodes inverted for dark tape.
     #[allow(clippy::too_many_arguments)]
     fn draw_element(
         &mut self,
@@ -398,6 +403,7 @@ impl Renderer {
         leading_mm: f64,
         profile: &DeviceProfile,
         scale: &Scale,
+        inverted_codes: bool,
         resources: &dyn Resources,
         canvas: &mut Coverage,
         out: &mut Drawn<'_>,
@@ -512,6 +518,7 @@ impl Renderer {
                     scale.px_per_pt,
                     scale.dots_per_mm,
                     id,
+                    inverted_codes,
                 ) {
                     Ok((notes, facts)) => {
                         notes.into_iter().for_each(|n| push(issues, n));
@@ -524,17 +531,19 @@ impl Renderer {
                     }
                 }
             }
-            ElementKind::Qr(p) => match barcode::draw_qr(&mut cov, p, scale.dots_per_mm, id) {
-                Ok((note, facts)) => {
-                    note.into_iter().for_each(|n| push(issues, n));
-                    fact(FactsKind::Qr(facts));
+            ElementKind::Qr(p) => {
+                match barcode::draw_qr(&mut cov, p, scale.dots_per_mm, id, inverted_codes) {
+                    Ok((notes, facts)) => {
+                        notes.into_iter().for_each(|n| push(issues, n));
+                        fact(FactsKind::Qr(facts));
+                    }
+                    Err((note, facts)) => {
+                        push(issues, note);
+                        facts.into_iter().for_each(|f| fact(FactsKind::Qr(f)));
+                        shapes::draw_cross(&mut cov);
+                    }
                 }
-                Err((note, facts)) => {
-                    push(issues, note);
-                    facts.into_iter().for_each(|f| fact(FactsKind::Qr(f)));
-                    shapes::draw_cross(&mut cov);
-                }
-            },
+            }
             ElementKind::Image(p) => {
                 // An empty path, typically an optional field left blank,
                 // means no image, as empty content means no text.
@@ -876,6 +885,7 @@ mod tests {
                 bar_dots: 1,
                 width_mm: 15.95,
                 min_width_mm: 15.95,
+                inverted: false,
             })
         );
         let warning = out
@@ -897,8 +907,37 @@ mod tests {
             json,
             serde_json::json!({
                 "element_id": "q", "type": "qr", "modules": 21, "quiet_zone": 4,
-                "module_dots": 1, "size_mm": 4.09
+                "module_dots": 1, "size_mm": 4.09, "inverted": false
             })
+        );
+    }
+
+    #[test]
+    fn codes_invert_on_dark_template_tape() {
+        let mut r = renderer();
+        let res = MemoryResources::default();
+        let qr = ElementKind::Qr(stripsmith_model::QrProps {
+            data: "x".into(),
+            module_size: stripsmith_model::ModuleSize::Fixed(2),
+            ..Default::default()
+        });
+        let mut t = template(vec![el("q", Bounds::new(0.0, 0.0, 9.0, 9.0), qr)]);
+        let material = &mut tape_mut(&mut t).common.material;
+        material.color = stripsmith_model::Color::Black;
+        material.text_color = stripsmith_model::Color::White;
+        let out = r.render(&t, &Map::new(), &pt_p750w(), &res).unwrap();
+        let FactsKind::Qr(q) = &out.facts[0].kind else {
+            panic!("expected qr facts")
+        };
+        assert!(q.inverted);
+        // 9 mm = 64 dots; 29 modules at 2 dots = 58, centred: the code
+        // starts 3 dots in, after the 14-dot leading margin.
+        let pin0 = pt_p750w().tape_width(12.0).unwrap().pin_offset as usize;
+        assert!(out.bitmap.get(14 + 3, pin0 + 3), "quiet zone ink");
+        assert!(!out.bitmap.get(14 + 2, pin0 + 3), "outside code blank");
+        assert!(
+            !out.bitmap.get(14 + 3 + 8, pin0 + 3 + 8),
+            "dark module blank"
         );
     }
 

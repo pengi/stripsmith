@@ -1,7 +1,7 @@
 //! Colour preview of a rendered label as it comes out of the printer.
 
 use image::{ImageFormat, Rgba, RgbaImage};
-use stripsmith_model::{Color, mm_to_dots};
+use stripsmith_model::{Color, Material, mm_to_dots};
 
 use crate::RenderedLabel;
 use crate::issue::RenderError;
@@ -94,6 +94,34 @@ fn other_rgb(name: &str) -> Option<[u8; 3]> {
     })
 }
 
+/// Ink colour the preview draws when the cassette's ink has no colour.
+const DEFAULT_INK: [u8; 3] = [24, 24, 24];
+
+/// Returns the relative luminance (WCAG 2) of an sRGB colour, 0 to 1.
+fn luminance(rgb: [u8; 3]) -> f64 {
+    let lin = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// Returns whether QR codes and barcodes print inverted on `material`:
+/// ink around light modules, so the code reads dark on light as scanners
+/// expect. True when the tape is darker than its ink; clear tape shows the
+/// surface behind it and never inverts.
+pub(crate) fn inverts_codes(material: &Material) -> bool {
+    let Some(tape) = color_rgb(&material.color) else {
+        return false;
+    };
+    let ink = color_rgb(&material.text_color).unwrap_or(DEFAULT_INK);
+    luminance(tape) < luminance(ink)
+}
+
 fn blend(img: &mut RgbaImage, x: u32, y: u32, c: [u8; 4]) {
     if x >= img.width() || y >= img.height() {
         return;
@@ -146,7 +174,7 @@ pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
     let sx = scale * f64::from(g.dpi_y) / f64::from(g.dpi_x);
     let width = ((label.length_dots as f64 * sx).round() as u32).max(1);
 
-    let ink = color_rgb(&g.cassette.material.text_color).unwrap_or([24, 24, 24]);
+    let ink = color_rgb(&g.cassette.material.text_color).unwrap_or(DEFAULT_INK);
     let tape = color_rgb(&g.cassette.material.color);
     let cell = (2.0 * scale).round().max(4.0) as u32;
     let mut img = RgbaImage::from_fn(width, height, |x, y| {
@@ -229,9 +257,17 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, RenderError> {
 }
 
 #[cfg(test)]
-mod colour_tests {
+mod tests {
     use super::*;
     use stripsmith_model::builtin_products;
+
+    fn material(text_color: Color, color: Color) -> Material {
+        Material {
+            color,
+            text_color,
+            ..Material::default()
+        }
+    }
 
     #[test]
     fn catalogue_colours_have_a_value() {
@@ -254,5 +290,35 @@ mod colour_tests {
     #[test]
     fn unknown_name_is_grey() {
         assert_eq!(color_rgb(&Color::Other("mint".into())), Some(FALLBACK_RGB));
+    }
+
+    #[test]
+    fn codes_invert_on_tape_darker_than_ink() {
+        let inverted = [
+            (Color::White, Color::Black),
+            (Color::Gold, Color::Black),
+            (Color::White, Color::Red),
+            (Color::Gold, Color::Navy),
+            (Color::Gold, Color::Other("wine red".into())),
+        ];
+        for (ink, tape) in inverted {
+            assert!(
+                inverts_codes(&material(ink.clone(), tape.clone())),
+                "{ink} on {tape}"
+            );
+        }
+        let normal = [
+            (Color::Black, Color::White),
+            (Color::Black, Color::Clear),
+            (Color::White, Color::Clear),
+            (Color::Blue, Color::White),
+            (Color::Black, Color::Yellow),
+        ];
+        for (ink, tape) in normal {
+            assert!(
+                !inverts_codes(&material(ink.clone(), tape.clone())),
+                "{ink} on {tape}"
+            );
+        }
     }
 }

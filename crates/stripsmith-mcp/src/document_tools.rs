@@ -709,7 +709,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "Render label preview",
-        description = "Renders the label as a PNG image (image content) and returns its `length` in mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm; barcode bar_dots, width_mm, min_width_mm) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields. Look at the image after edits.",
+        description = "Renders the label as a PNG image (image content) and returns its `length` in mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields. Look at the image after edits.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {

@@ -392,9 +392,17 @@ fn element_issues(ui: &mut Ui, form: &Form<'_>, id: &str) {
 }
 
 /// Shows a small note in the weak text colour, wrapped.
-fn note(ui: &mut Ui, text: impl Into<String>) {
+fn note(ui: &mut Ui, text: impl Into<String>) -> egui::Response {
     let p = theme::current(ui);
-    ui.add(egui::Label::new(RichText::new(text).small().color(p.text_weak)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).small().color(p.text_weak)).wrap())
+}
+
+/// Shows that a QR code or barcode prints inverted, with the reason on
+/// hover.
+fn inverted_note(ui: &mut Ui) {
+    note(ui, "Inverted for dark tape").on_hover_text(
+        "Tape is darker than its ink: the code prints light around dark modules, as scanners expect",
+    );
 }
 
 fn barcode(ui: &mut Ui, form: &mut Form<'_>, id: &str, b: &BarcodeProps) {
@@ -421,6 +429,9 @@ fn barcode(ui: &mut Ui, form: &mut Form<'_>, id: &str, b: &BarcodeProps) {
                 2.0 * f.min_width_mm
             ),
         );
+        if f.inverted {
+            inverted_note(ui);
+        }
     }
     ui.add_space(4.0);
     grid("barcode-options-grid").show(ui, |ui| {
@@ -486,19 +497,22 @@ fn qr(ui: &mut Ui, form: &mut Form<'_>, id: &str, q: &QrProps) {
     if q.quiet_zone < QR_STANDARD_QUIET_ZONE {
         note(ui, "Keep the surroundings of the bounds clear");
     }
-    if let Some(FactsKind::Qr(f)) = form.preview.facts_of(id).map(|f| &f.kind)
-        && f.module_dots > 0
-    {
-        note(
-            ui,
-            format!(
-                "Code {:.2} mm: {} modules at {} dot{} each",
-                f.size_mm,
-                f.modules + 2 * f.quiet_zone,
-                f.module_dots,
-                if f.module_dots == 1 { "" } else { "s" }
-            ),
-        );
+    if let Some(FactsKind::Qr(f)) = form.preview.facts_of(id).map(|f| &f.kind) {
+        if f.module_dots > 0 {
+            note(
+                ui,
+                format!(
+                    "Code {:.2} mm: {} modules at {} dot{} each",
+                    f.size_mm,
+                    f.modules + 2 * f.quiet_zone,
+                    f.module_dots,
+                    if f.module_dots == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        if f.inverted {
+            inverted_note(ui);
+        }
     }
 }
 

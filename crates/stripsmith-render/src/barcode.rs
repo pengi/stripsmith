@@ -170,18 +170,28 @@ pub(crate) fn module_layout(modules: usize, available: usize) -> Option<(usize, 
     (module > 0).then(|| (module, (available - module * modules) / 2))
 }
 
-fn fill(cov: &mut Coverage, x: usize, y: usize, w: usize, h: usize) {
+/// Sets a `w` × `h` rectangle at `x`, `y` to `value`.
+fn fill(cov: &mut Coverage, (x, y, w, h): (usize, usize, usize, usize), value: u8) {
     for yy in y..y + h {
         for xx in x..x + w {
-            cov.set(xx, yy, 255);
+            cov.set(xx, yy, value);
         }
     }
+}
+
+/// Returns the coverage of dark modules: ink normally, blank when the code
+/// prints inverted.
+fn module_ink(inverted: bool) -> u8 {
+    if inverted { 0 } else { 255 }
 }
 
 /// Failure of a barcode or QR element: the issue and, when the data
 /// encoded, the facts of the symbol that did not fit.
 pub(crate) type Failure<F> = (Note, Option<F>);
 
+/// Draws a 1D barcode into `cov`. `inverted` prints ink over the quiet
+/// zones and spaces and leaves the bars blank, for tape darker than its
+/// ink; the human-readable text stays ink.
 pub(crate) fn draw_barcode(
     store: &mut FontStore,
     cov: &mut Coverage,
@@ -189,6 +199,7 @@ pub(crate) fn draw_barcode(
     px_per_pt: f64,
     dots_per_mm: f64,
     id: &str,
+    inverted: bool,
 ) -> Result<(Vec<Note>, BarcodeFacts), Failure<BarcodeFacts>> {
     let name = props.symbology.name();
     let pattern = encode_1d(props.symbology, &props.data).map_err(|reason| {
@@ -207,6 +218,7 @@ pub(crate) fn draw_barcode(
         bar_dots: module,
         width_mm: round2(mm(total * module)),
         min_width_mm: round2(mm(total)),
+        inverted,
     };
     let Some((module, offset)) = module_layout(total, cov.width()) else {
         return Err((
@@ -263,9 +275,13 @@ pub(crate) fn draw_barcode(
             notes.extend(out.notes);
         }
     }
+    if inverted {
+        fill(cov, (offset, 0, total * module, bar_h), 255);
+    }
     for (i, on) in pattern.modules.iter().enumerate() {
         if *on {
-            fill(cov, x_bars + i * module, 0, module, bar_h);
+            let bar = (x_bars + i * module, 0, module, bar_h);
+            fill(cov, bar, module_ink(inverted));
         }
     }
     Ok((notes, facts(module)))
@@ -294,12 +310,16 @@ pub(crate) fn qr_side_dots(props: &QrProps) -> Option<usize> {
     Some((matrix.len() + 2 * qr_quiet_zone(props)) * module)
 }
 
+/// Draws a QR code into `cov`. `inverted` prints ink over the quiet zone
+/// and light modules and leaves dark modules blank, for tape darker than
+/// its ink.
 pub(crate) fn draw_qr(
     cov: &mut Coverage,
     props: &QrProps,
     dots_per_mm: f64,
     id: &str,
-) -> Result<(Option<Note>, QrFacts), Failure<QrFacts>> {
+    inverted: bool,
+) -> Result<(Vec<Note>, QrFacts), Failure<QrFacts>> {
     let matrix = encode_qr(&props.data, props.error_correction).map_err(|reason| {
         (
             (
@@ -318,8 +338,9 @@ pub(crate) fn draw_qr(
         quiet_zone: quiet,
         module_dots: module,
         size_mm: round2(mm(n * module)),
+        inverted,
     };
-    let mut warning = None;
+    let mut notes = Vec::new();
     let module = match props.module_size {
         ModuleSize::Fixed(dots) => {
             let module = qr_module_dots(dots);
@@ -355,7 +376,7 @@ pub(crate) fn draw_qr(
             // One-dot modules (0.14 mm at 180 dpi) scan poorly with most
             // readers. A fixed module size is the user's explicit choice.
             if module == 1 {
-                warning = Some((
+                notes.push((
                     RenderIssueCode::BarcodeLowResolution,
                     format!(
                         "QR code `{id}` has 1-dot modules, expected at least 2 dots: enlarge bounds to {:.1} mm",
@@ -366,16 +387,32 @@ pub(crate) fn draw_qr(
             module
         }
     };
-    let x0 = (cov.width() - module * n) / 2 + quiet * module;
-    let y0 = (cov.height() - module * n) / 2 + quiet * module;
+    // Without a quiet zone, the dark tape around an inverted code reads as
+    // dark modules and hides the finder patterns' outer edges.
+    if inverted && quiet == 0 {
+        notes.push((
+            RenderIssueCode::MissingQuietZone,
+            format!(
+                "Missing quiet zone around QR code `{id}` on dark tape: set quiet zone to at least 1 module"
+            ),
+        ));
+    }
+    let left = (cov.width() - module * n) / 2;
+    let top = (cov.height() - module * n) / 2;
+    if inverted {
+        fill(cov, (left, top, n * module, n * module), 255);
+    }
+    let x0 = left + quiet * module;
+    let y0 = top + quiet * module;
     for (y, row) in matrix.iter().enumerate() {
         for (x, on) in row.iter().enumerate() {
             if *on {
-                fill(cov, x0 + x * module, y0 + y * module, module, module);
+                let cell = (x0 + x * module, y0 + y * module, module, module);
+                fill(cov, cell, module_ink(inverted));
             }
         }
     }
-    Ok((warning, facts(module)))
+    Ok((notes, facts(module)))
 }
 
 #[cfg(test)]
@@ -456,7 +493,7 @@ mod tests {
     #[test]
     fn qr_too_small_gives_note() {
         let mut cov = Coverage::new(20, 20);
-        let (err, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1").unwrap_err();
+        let (err, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1", false).unwrap_err();
         assert_eq!(err.0, RenderIssueCode::BarcodeTooSmall);
         assert_eq!(
             err.1,
@@ -468,8 +505,9 @@ mod tests {
     #[test]
     fn qr_with_one_dot_modules_warns() {
         let mut cov = Coverage::new(29, 29);
-        let (note, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1").unwrap();
-        assert_eq!(note.unwrap().0, RenderIssueCode::BarcodeLowResolution);
+        let (note, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1", false).unwrap();
+        let codes: Vec<_> = note.iter().map(|n| n.0).collect();
+        assert_eq!(codes, [RenderIssueCode::BarcodeLowResolution]);
         assert_eq!(
             facts,
             QrFacts {
@@ -477,11 +515,12 @@ mod tests {
                 quiet_zone: 4,
                 module_dots: 1,
                 size_mm: 4.09,
+                inverted: false,
             }
         );
         let mut cov = Coverage::new(58, 58);
-        let (note, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1").unwrap();
-        assert!(note.is_none());
+        let (note, facts) = draw_qr(&mut cov, &qr("x"), DPMM, "qr-1", false).unwrap();
+        assert!(note.is_empty());
         assert_eq!(facts.module_dots, 2);
     }
 
@@ -494,8 +533,8 @@ mod tests {
             quiet_zone: 0,
             ..qr("x")
         };
-        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "qr-1").unwrap();
-        assert!(note.is_none());
+        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "qr-1", false).unwrap();
+        assert!(note.is_empty());
         assert_eq!((facts.quiet_zone, facts.module_dots), (0, 2));
         // Centred: (49 - 42) / 2 = 3 dots offset; the finder pattern's
         // corner module is dark.
@@ -512,15 +551,15 @@ mod tests {
         // 29 modules at 2 dots = 58 dots, centred in 80: offset 11, finder
         // starts 4 modules (8 dots) further.
         let mut cov = Coverage::new(80, 70);
-        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "q").unwrap();
-        assert!(note.is_none());
+        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "q", false).unwrap();
+        assert!(note.is_empty());
         assert_eq!(facts.module_dots, 2);
         assert_eq!(facts.size_mm, 8.18);
         assert_eq!(cov.get(11 + 8, 6 + 8), 255);
         assert_eq!(cov.get(11 + 7, 6 + 8), 0);
 
         let mut cov = Coverage::new(80, 35);
-        let (err, facts) = draw_qr(&mut cov, &props, DPMM, "q").unwrap_err();
+        let (err, facts) = draw_qr(&mut cov, &props, DPMM, "q", false).unwrap_err();
         assert_eq!(err.0, RenderIssueCode::BarcodeTooSmall);
         assert_eq!(
             err.1,
@@ -534,9 +573,124 @@ mod tests {
             ..qr("x")
         };
         let mut cov = Coverage::new(80, 80);
-        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "q").unwrap();
-        assert!(note.is_none());
+        let (note, facts) = draw_qr(&mut cov, &props, DPMM, "q", false).unwrap();
+        assert!(note.is_empty());
         assert_eq!(facts.module_dots, 1);
+    }
+
+    #[test]
+    fn inverted_qr_inks_quiet_zone_and_light_modules() {
+        // 29 modules at 2 dots = 58 dots, centred in 80 x 70: the code
+        // spans x 11..69, y 6..64; modules start 8 dots further in.
+        let props = QrProps {
+            module_size: ModuleSize::Fixed(2),
+            ..qr("x")
+        };
+        let mut normal = Coverage::new(80, 70);
+        draw_qr(&mut normal, &props, DPMM, "q", false).unwrap();
+        let mut cov = Coverage::new(80, 70);
+        let (notes, facts) = draw_qr(&mut cov, &props, DPMM, "q", true).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(facts.inverted);
+        // Quiet zone: ink at its outer corners.
+        assert_eq!(cov.get(11, 6), 255);
+        assert_eq!(cov.get(68, 63), 255);
+        // Dark module (finder corner) blank, light module (finder ring) ink.
+        assert_eq!(cov.get(11 + 8, 6 + 8), 0);
+        assert_eq!(cov.get(11 + 8 + 2, 6 + 8 + 2), 255);
+        // Outside the code the box stays blank.
+        assert_eq!(cov.get(10, 6), 0);
+        assert_eq!(cov.get(69, 64), 0);
+        // Inside the code, inverted is the exact complement of normal.
+        for y in 6..64 {
+            for x in 11..69 {
+                assert_eq!(cov.get(x, y), 255 - normal.get(x, y), "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_qr_without_quiet_zone_warns() {
+        let props = QrProps {
+            quiet_zone: 0,
+            ..qr("x")
+        };
+        let mut cov = Coverage::new(49, 49);
+        let (notes, _) = draw_qr(&mut cov, &props, DPMM, "qr-1", true).unwrap();
+        assert_eq!(
+            notes,
+            [(
+                RenderIssueCode::MissingQuietZone,
+                "Missing quiet zone around QR code `qr-1` on dark tape: set quiet zone to at least 1 module"
+                    .to_owned()
+            )]
+        );
+        let mut cov = Coverage::new(49, 49);
+        let (notes, _) = draw_qr(&mut cov, &props, DPMM, "qr-1", false).unwrap();
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn inverted_barcode_inks_quiet_zones_and_spaces() {
+        let mut store = FontStore::new(false);
+        let props = BarcodeProps {
+            symbology: Symbology::Ean8,
+            data: "9638507".into(),
+            show_text: false,
+            ..BarcodeProps::default()
+        };
+        // 81 modules in 170 dots: 2-dot modules, offset (170 - 162) / 2 = 4,
+        // bars from 4 + 7 * 2 = 18.
+        let draw = |store: &mut FontStore, inverted| {
+            let mut cov = Coverage::new(170, 30);
+            let (_, facts) =
+                draw_barcode(store, &mut cov, &props, 2.5, DPMM, "b", inverted).unwrap();
+            assert_eq!((facts.bar_dots, facts.inverted), (2, inverted));
+            cov
+        };
+        let normal = draw(&mut store, false);
+        let cov = draw(&mut store, true);
+        assert_eq!(normal.get(18, 10), 255, "first bar");
+        assert_eq!(cov.get(18, 10), 0, "bar blank");
+        assert_eq!(cov.get(4, 10), 255, "left quiet zone ink");
+        assert_eq!(cov.get(165, 29), 255, "right quiet zone ink");
+        assert_eq!(cov.get(3, 10), 0, "outside symbol blank");
+        assert_eq!(cov.get(166, 10), 0, "outside symbol blank");
+        for y in 0..30 {
+            for x in 4..166 {
+                assert_eq!(cov.get(x, y), 255 - normal.get(x, y), "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn inverted_barcode_keeps_text_as_ink() {
+        let r = crate::test_util::fixture_resources();
+        let mut store = FontStore::new(false);
+        store.sync(&r);
+        let props = BarcodeProps {
+            symbology: Symbology::Ean8,
+            data: "9638507".into(),
+            show_text: true,
+            ..BarcodeProps::default()
+        };
+        let mut cov = Coverage::new(170, 60);
+        draw_barcode(&mut store, &mut cov, &props, 2.5, DPMM, "b", true).unwrap();
+        // Text takes the bottom 28 % (17 dots) after a 2-dot gap: bars end
+        // at y 41. The gap and the text area keep the tape colour around
+        // the digits.
+        assert_eq!(cov.get(4, 40), 255);
+        assert_eq!(cov.get(4, 41), 0);
+        let text_rows = 43..60;
+        let text_ink = text_rows
+            .clone()
+            .flat_map(|y| (0..170).map(move |x| (x, y)))
+            .filter(|&(x, y)| cov.get(x, y) > 0)
+            .count();
+        assert!(
+            text_ink > 0 && text_ink < 170 * text_rows.len() / 2,
+            "{text_ink}"
+        );
     }
 
     #[test]

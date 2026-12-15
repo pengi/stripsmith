@@ -307,6 +307,8 @@ its `min`, or 0, and validation reports it.
 | `show_text` | `true` | Prints the human-readable text below the bars. |
 | `rotation` | `0` | As for text. |
 
+On tape darker than its ink (white on black, gold on black, white on red), the barcode prints inverted so scanners see dark bars on a light ground: ink fills the quiet zones and the spaces, the bars stay tape-coloured, and the human-readable text prints in ink as usual.
+
 ### QR code
 
 ```json
@@ -320,6 +322,8 @@ its `min`, or 0, and validation reports it.
 | `module_size` | `{"mode": "fit_box"}` | A number, 1 to 8, is printer dots per module: the code keeps its size and is centred in the box. `{"mode": "fit_box"}` takes the largest whole number of dots at which the code fits the box. |
 | `quiet_zone` | `4` | Blank modules on each side inside the box, 0 to 4. ISO/IEC 18004 asks for 4; with less, keep the surroundings clear. |
 | `rotation` | `0` | As for text. |
+
+On tape darker than its ink, the QR code prints inverted: ink fills the quiet zone and the light modules, the dark modules stay tape-coloured, and a `quiet_zone` of 0 gives a `missing_quiet_zone` warning.
 
 ### Image
 
