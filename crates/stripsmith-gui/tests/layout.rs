@@ -11,6 +11,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use stripsmith_app::Row;
 use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::panels::PanelKind;
 use stripsmith_model::{
     Arrangement, AutoChild, AutoLayout, BarcodeProps, Bounds, Cassette, Color, ColumnAlign,
     Command, CrossAlign, Element, ElementKind, Field, FontRef, FontSize, FrameProps, FreeChild,
@@ -183,6 +184,7 @@ fn auto_layout_section_edits_through_update_element() {
         (LayoutDirection::Horizontal, CrossAlign::Baseline)
     );
 
+    reveal(&mut h, "Align middle");
     h.get_by_label("Align middle").click();
     h.run();
     assert_eq!(
@@ -242,6 +244,7 @@ fn space_between_is_a_justify_option() {
         },
     }]));
     h.run();
+    reveal(&mut h, "Space between");
     h.get_by_label("Space between").click();
     h.run();
     assert_eq!(
@@ -275,6 +278,7 @@ fn justify_needs_free_space_along_the_direction() {
     }]));
     h.run();
     assert!(!is_disabled(&h, "Justify end"));
+    reveal(&mut h, "Justify end");
     h.get_by_label("Justify end").click();
     h.run();
     assert_eq!(layout_of(&h, "group-2").unwrap().justify(), Justify::End);
@@ -431,6 +435,7 @@ fn content_font_size_edits_the_text_size() {
     let mut h = case_f(ThemePreference::Light);
     select(&mut h, "text-1");
     let steps = undo_len(&h);
+    reveal(&mut h, "Font size");
     let rect = h
         .get_all_by_label("Font size")
         .find(|n| n.accesskit_node().role() == egui::accesskit::Role::SpinButton)
@@ -524,7 +529,7 @@ fn fit_box_on_hugging_text_fixes_the_shown_size() {
     assert_eq!(text_size(&h, "text-1"), FontSize::Fixed(20.0));
 }
 
-/// Returns whether the inspector shows `text` as the "Current" label
+/// Returns whether the Label panel shows `text` as the "Current" label
 /// length; the data panel's Length column shows the same text.
 fn shows_current_length(h: &Harness<'_, StripsmithApp>, text: &str) -> bool {
     h.get_all_by_label(text)
@@ -539,6 +544,7 @@ fn resolved_length_follows_the_shown_row() {
         row("Store", "R2", "S1"),
     ]);
     h.run();
+    show_panel(&mut h, PanelKind::Label);
     let length = |h: &Harness<'_, StripsmithApp>| h.state().editor.label_length_mm();
     let long = length(&h);
     // Without content the label is its margins; the layout of the row

@@ -130,6 +130,7 @@ fn symbology_edit_is_one_undo_step() {
     let to = screen_of(&h, 40.0, 8.0);
     drag(&mut h, from, to - from);
     let steps = undo_len(&h);
+    reveal(&mut h, "Symbology");
     combo(&h, "Symbology").click();
     h.run();
     h.get_by_label("Code 39").click();
@@ -428,10 +429,11 @@ fn nested_elements_select_and_drag() {
 #[test]
 fn field_rename_updates_placeholders_in_one_step() {
     let mut h = harness(ThemePreference::Light);
-    // Template section: the second "Name" text field is the field's name.
+    // Nothing selected and the Label panel behind Media: the only "Name"
+    // text field is the first field's, in the Fields panel.
     let field_name = |h: &Harness<'static, StripsmithApp>| {
         h.get_all_by_role_and_label(egui::accesskit::Role::TextInput, "Name")
-            .nth(1)
+            .next()
             .expect("field name input")
             .accesskit_node()
             .id()

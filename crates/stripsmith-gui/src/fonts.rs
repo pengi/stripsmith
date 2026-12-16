@@ -532,17 +532,25 @@ fn size_text(bytes: usize) -> String {
     }
 }
 
-/// Shows the template's fonts: families in use with their source, the
-/// embedded files, and the embed action. Returns whether the user asked
-/// to embed.
-pub(crate) fn template_section(
+/// Shows the Fonts panel: families in use with their source, the
+/// embedded files, and the embed action.
+pub fn show_panel(ui: &mut Ui, editor: &mut crate::state::Editor) {
+    let embedded = editor.embedded_fonts().to_vec();
+    crate::inspector::panel(ui, editor, "fonts", |ui, form, t| {
+        if template_section(ui, form.fonts, t, &embedded) {
+            form.embed_fonts = true;
+        }
+    });
+}
+
+/// Shows the template's fonts. Returns whether the user asked to embed.
+fn template_section(
     ui: &mut Ui,
     fonts: &FontsState,
     t: &Template,
     embedded: &[(String, usize)],
 ) -> bool {
     let p = theme::current(ui);
-    theme::section_heading(ui, "Fonts");
     let families = used_families(t);
     if families.is_empty() {
         ui.label(RichText::new("No text elements").color(p.text_weak));

@@ -208,6 +208,7 @@ fn qr_quiet_zone_and_module_size_are_one_step_each() {
     let mut h = harness(ThemePreference::Light);
     select(&mut h, "qr-1");
     let steps = undo_len(&h);
+    reveal(&mut h, "Quiet zone");
     combo(&h, "Quiet zone").click();
     h.run();
     h.get_by_label("Narrow (2)").click();
@@ -284,6 +285,7 @@ fn qr_other_quiet_zone_shows_module_count() {
     };
     h.state_mut().editor.apply(vec![cmd]);
     select(&mut h, "qr-1");
+    reveal(&mut h, "Quiet zone");
     combo(&h, "Quiet zone").click();
     h.run();
     h.get_by_label("3 modules");

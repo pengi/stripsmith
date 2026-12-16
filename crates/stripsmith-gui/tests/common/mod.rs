@@ -270,6 +270,25 @@ pub fn toggle_panel(h: &mut Harness<'_, StripsmithApp>, kind: PanelKind) {
     h.run();
 }
 
+/// Clicks the tab of panel `kind`, which shows the panel in its tab
+/// group.
+pub fn show_panel(h: &mut Harness<'_, StripsmithApp>, kind: PanelKind) {
+    h.get_by_role_and_label(egui::accesskit::Role::Tab, &panel_label(kind))
+        .click();
+    h.run();
+}
+
+/// Scrolls the first widget labelled `label` into view, as a user scrolls
+/// a panel to reach a widget below its fold: clicks go to the screen
+/// position of a widget, and the panel clips what it does not show.
+pub fn reveal(h: &mut Harness<'_, StripsmithApp>, label: &str) {
+    h.get_all_by_label(label)
+        .next()
+        .unwrap_or_else(|| panic!("widget {label}"))
+        .scroll_to_me();
+    h.run();
+}
+
 /// Drags from `from` by `by` in eight steps, holding `modifiers`.
 pub fn drag_with(h: &mut Harness<'_, StripsmithApp>, from: Pos2, by: Vec2, modifiers: Modifiers) {
     h.event(egui::Event::ModifiersChanged(modifiers));
@@ -331,6 +350,7 @@ fn list_option<'a>(h: &'a Harness<'_, StripsmithApp>, option: &'a str) -> egui_k
 
 /// Opens the combo box labelled `label` and clicks its option `option`.
 pub fn choose(h: &mut Harness<'_, StripsmithApp>, label: &str, option: &str) {
+    reveal(h, label);
     combo_box(h, label).click();
     h.run();
     list_option(h, option).click();
@@ -340,6 +360,7 @@ pub fn choose(h: &mut Harness<'_, StripsmithApp>, label: &str, option: &str) {
 /// Returns whether option `option` of the combo box labelled `label` is
 /// disabled; the list closes again.
 pub fn option_disabled(h: &mut Harness<'_, StripsmithApp>, label: &str, option: &str) -> bool {
+    reveal(h, label);
     combo_box(h, label).click();
     h.run();
     let disabled = list_option(h, option).accesskit_node().is_disabled();

@@ -1,5 +1,5 @@
-//! Fields editor of the template settings, and renaming a field together
-//! with the placeholders that use it.
+//! Fields panel of the template, and renaming a field together with the
+//! placeholders that use it.
 
 use eframe::egui::{self, Id, Modal, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use stripsmith_model::{Command, Field, Template, WhenMissing, element_placeholders};
 
 use crate::files;
-use crate::inspector::{Form, grid, row_label};
+use crate::inspector::{self, Form, grid, row_label};
 use crate::state::Editor;
 use crate::theme;
 
@@ -181,26 +181,27 @@ fn unused_name(t: &Template) -> String {
         .unwrap_or_default()
 }
 
-/// Shows the fields editor of the template settings.
-pub(crate) fn section(ui: &mut Ui, form: &mut Form<'_>, t: &Template) {
+/// Shows the Fields panel: a card per field and the Add field button.
+pub fn show_panel(ui: &mut Ui, editor: &mut Editor) {
+    inspector::panel(ui, editor, "fields", section);
+}
+
+/// Shows the Add field button and a card per field.
+fn section(ui: &mut Ui, form: &mut Form<'_>, t: &Template) {
     let p = theme::current(ui);
-    ui.horizontal(|ui| {
-        theme::section_heading(ui, "Fields");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button(format!("{}  Add field", icon::PLUS))
-                .clicked()
-            {
-                form.immediate.push(Command::AddField {
-                    field: Field {
-                        when_missing: WhenMissing::Empty,
-                        ..Field::new(unused_name(t))
-                    },
-                    index: None,
-                });
-            }
+    if ui
+        .small_button(format!("{}  Add field", icon::PLUS))
+        .clicked()
+    {
+        form.immediate.push(Command::AddField {
+            field: Field {
+                when_missing: WhenMissing::Empty,
+                ..Field::new(unused_name(t))
+            },
+            index: None,
         });
-    });
+    }
+    ui.add_space(4.0);
     if t.fields.is_empty() {
         ui.label(
             RichText::new(

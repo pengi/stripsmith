@@ -29,8 +29,9 @@ fn sample_opens_and_renders() {
     let mapping = app.editor.canvas.mapping.unwrap();
     let canvas = app.editor.canvas.rect.unwrap();
     assert!(canvas.contains_rect(mapping.image_rect()));
-    // Template settings show without a selection.
-    h.get_by_label("Template");
+    // The media settings show beside the selection hint.
+    h.get_by_label("Scale layout");
+    h.get_by_label("Select an element to edit its properties");
     h.get_by_label("Undo (Ctrl+Z)");
 }
 

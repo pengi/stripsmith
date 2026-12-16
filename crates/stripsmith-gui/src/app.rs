@@ -27,8 +27,8 @@ use crate::settings::SettingsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View, template_cassette};
 use crate::toasts::{Level, Link};
 use crate::{
-    auto_layout, canvas, data_panel, field_drag, fields, inspector, print_dialog, printer_dialogs,
-    products, settings, theme, toolbar,
+    auto_layout, canvas, data_panel, field_drag, fields, fonts, inspector, print_dialog,
+    printer_dialogs, products, settings, template_panels, theme, toolbar,
 };
 
 /// Start-up options.
@@ -160,7 +160,7 @@ impl StripsmithApp {
     /// Makes the selected printer's loaded `tape` the target tape and the
     /// resolution of its `profile` the template's, as one undo step. A
     /// template that matches already gets an info toast; a change shows in
-    /// the inspector and the status pill, without a message. Without a
+    /// the Media panel and the status pill, without a message. Without a
     /// profile only the tape changes.
     fn use_printer_tape(&mut self, tape: &Cassette, profile: Option<&DeviceProfile>) {
         let name = self.printers.selected.clone().unwrap_or_default();
@@ -188,7 +188,7 @@ impl StripsmithApp {
         }
     }
 
-    /// Starts or cancels the "Tape from printer" request the inspector
+    /// Starts or cancels the "Tape from printer" request the Media panel
     /// recorded, and answers a waiting one from the first status of the
     /// selected printer polled after the click.
     fn tape_from_printer(&mut self) {
@@ -374,7 +374,11 @@ impl TabViewer for PanelViewer<'_> {
                 canvas::show(ui, self.editor);
             }
             PanelKind::Layers => outline::show(ui, self.outline, self.editor),
-            PanelKind::Properties => inspector::show(ui, self.editor),
+            PanelKind::Properties => inspector::show_properties(ui, self.editor),
+            PanelKind::Media => template_panels::show_media(ui, self.editor),
+            PanelKind::Label => template_panels::show_label(ui, self.editor),
+            PanelKind::Fields => fields::show_panel(ui, self.editor),
+            PanelKind::Fonts => fonts::show_panel(ui, self.editor),
             PanelKind::Data => data_panel::show(ui, self.editor),
         }
     }
@@ -393,7 +397,11 @@ impl TabViewer for PanelViewer<'_> {
         let margin = match tab {
             PanelKind::Canvas => Margin::ZERO,
             PanelKind::Layers => Margin::symmetric(6, theme::PANEL_MARGIN),
-            PanelKind::Properties => Margin::same(theme::PANEL_MARGIN),
+            PanelKind::Properties
+            | PanelKind::Media
+            | PanelKind::Label
+            | PanelKind::Fields
+            | PanelKind::Fonts => Margin::same(theme::PANEL_MARGIN),
             PanelKind::Data => Margin::symmetric(10, 0),
         };
         let mut style = global.clone();
@@ -408,7 +416,7 @@ impl TabViewer for PanelViewer<'_> {
         *tab != PanelKind::Canvas
     }
 
-    /// Panels scroll inside themselves (outline, inspector, data table)
+    /// Panels scroll inside themselves (outline, forms, data table)
     /// or not at all (canvas, which pans).
     fn scroll_bars(&self, _tab: &PanelKind) -> [bool; 2] {
         [false, false]
@@ -422,8 +430,8 @@ impl eframe::App for StripsmithApp {
         // for a tool call that holds the workspace.
         self.editor.poll(&ctx);
         self.files.printer_dpi = self.printers.config.default_printer_dpi();
-        // The status bar and the inspector, drawn before the canvas, show
-        // the issues and facts of this revision.
+        // The status bar and the panels, drawn in any order relative to
+        // the canvas, show the issues and facts of this revision.
         canvas::refresh_preview(&ctx, &mut self.editor);
         data_panel::refresh_lengths(&mut self.editor);
         if let Some(action) = self.printers.update(&ctx, &mut self.editor.toasts) {
@@ -438,8 +446,8 @@ impl eframe::App for StripsmithApp {
             &self.mcp_prefs,
             self.printers.selected.clone(),
         );
-        // One evaluation per frame serves the status pill and the
-        // inspector's warnings.
+        // One evaluation per frame serves the status pill and the Media
+        // panel's warnings.
         if self.printers.enabled {
             let catalogue = self
                 .editor
@@ -513,6 +521,9 @@ impl eframe::App for StripsmithApp {
         // Toasts float over the canvas; while another tab covers it, over
         // the whole dock.
         let canvas_rect = viewer.canvas.unwrap_or(dock_rect);
+        // After every panel: an edit buffered in a panel that was not
+        // drawn this pass ends here.
+        inspector::finish_pass(&mut self.editor);
         // Panels mark the auto layout hover in any order relative to the
         // canvas, so the preview is decided once all of them ran and shows
         // on the next pass.

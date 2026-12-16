@@ -7,13 +7,21 @@ use common::*;
 use eframe::egui::accesskit::Role;
 use eframe::egui::{self, ThemePreference};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::panels::{PanelKind, PanelLayout};
 use stripsmith_gui::prefs::Prefs;
 use stripsmith_gui::toolbar::PANELS_LABEL;
 
-const CLOSABLE: [PanelKind; 3] = [PanelKind::Layers, PanelKind::Properties, PanelKind::Data];
+const CLOSABLE: [PanelKind; 7] = [
+    PanelKind::Layers,
+    PanelKind::Properties,
+    PanelKind::Media,
+    PanelKind::Label,
+    PanelKind::Fields,
+    PanelKind::Fonts,
+    PanelKind::Data,
+];
 
 /// Returns the rectangle of `kind`'s tab, `None` while the panel is
 /// closed.
@@ -22,24 +30,35 @@ fn tab(h: &Harness<'_, StripsmithApp>, kind: PanelKind) -> Option<egui::Rect> {
         .map(|n| n.rect())
 }
 
-/// Asserts that the content of `kind` shows: a widget only that panel
-/// draws.
-fn assert_content(h: &Harness<'_, StripsmithApp>, kind: PanelKind, shown: bool) {
-    let found = match kind {
-        PanelKind::Layers => h.query_by_role_and_label(Role::TreeItem, "Label").is_some(),
-        PanelKind::Properties => h.query_by_label("Template").is_some(),
-        PanelKind::Data => h.query_by_label("Add row").is_some(),
+/// Returns a widget only the panel of `kind` draws, with nothing
+/// selected.
+fn content(h: &Harness<'_, StripsmithApp>, kind: PanelKind) -> Option<egui::Rect> {
+    let node = match kind {
+        PanelKind::Layers => h.query_by_role_and_label(Role::TreeItem, "Label"),
+        PanelKind::Properties => h.query_by_label("Select an element to edit its properties"),
+        PanelKind::Media => h.query_by_label("Scale layout"),
+        PanelKind::Label => h.query_by_label("Half cut between labels"),
+        PanelKind::Fields => h.query_by_label_contains("Add field"),
+        PanelKind::Fonts => h.query_by_label_contains("Embed fonts in template"),
+        PanelKind::Data => h.query_by_label("Add row"),
         PanelKind::Canvas => unreachable!("the canvas is always shown"),
     };
-    assert_eq!(found, shown, "{kind:?}");
+    node.map(|n| n.rect())
+}
+
+/// Asserts that the content of `kind` shows, or does not.
+fn assert_content(h: &Harness<'_, StripsmithApp>, kind: PanelKind, shown: bool) {
+    assert_eq!(content(h, kind).is_some(), shown, "{kind:?}");
 }
 
 #[test]
 fn default_layout_shows_every_panel() {
-    let h = harness(ThemePreference::Light);
+    let mut h = harness(ThemePreference::Light);
+    // Media leads its tab group; Label and Fonts show on a click.
     for kind in CLOSABLE {
         assert!(tab(&h, kind).is_some(), "{kind:?}");
-        assert_content(&h, kind, true);
+        let stacked = matches!(kind, PanelKind::Label | PanelKind::Fonts);
+        assert_content(&h, kind, !stacked);
     }
     // The canvas tab names the template.
     let canvas_tab = format!("{}  sample.strip", PanelKind::Canvas.icon());
@@ -47,18 +66,51 @@ fn default_layout_shows_every_panel() {
     let editor = &h.state().editor;
     let canvas = editor.canvas.rect.unwrap();
     assert!(canvas.contains_rect(editor.canvas.mapping.unwrap().image_rect()));
-    // Layers on the left, Properties on the right, Data below the canvas.
-    assert!(tab(&h, PanelKind::Layers).unwrap().right() <= canvas.left());
-    assert!(tab(&h, PanelKind::Properties).unwrap().left() >= canvas.right());
-    assert!(tab(&h, PanelKind::Data).unwrap().top() >= canvas.bottom());
+    let tab_of = |kind| tab(&h, kind).unwrap();
+    let content_of = |kind| content(&h, kind).unwrap();
+    // Left column: Layers above Fields.
+    for kind in [PanelKind::Layers, PanelKind::Fields] {
+        assert!(tab_of(kind).right() <= canvas.left(), "{kind:?}");
+        assert!(content_of(kind).right() <= canvas.left(), "{kind:?}");
+    }
+    assert!(tab_of(PanelKind::Fields).top() > content_of(PanelKind::Layers).bottom());
+    assert!(content_of(PanelKind::Fields).top() > tab_of(PanelKind::Fields).bottom());
+    // Right column: Properties above Media, Label and Fonts.
+    for kind in [PanelKind::Properties, PanelKind::Media] {
+        assert!(tab_of(kind).left() >= canvas.right(), "{kind:?}");
+        assert!(content_of(kind).left() >= canvas.right(), "{kind:?}");
+    }
+    let group = tab_of(PanelKind::Media);
+    assert!(group.top() > content_of(PanelKind::Properties).bottom());
+    for kind in [PanelKind::Label, PanelKind::Fonts] {
+        assert_eq!(tab_of(kind).top(), group.top(), "{kind:?}");
+        assert!(tab_of(kind).left() > group.left(), "{kind:?}");
+    }
+    // Data below the canvas.
+    assert!(tab_of(PanelKind::Data).top() >= canvas.bottom());
+    assert!(content_of(PanelKind::Data).top() >= canvas.bottom());
     // The canvas keeps most of the width.
     assert!(canvas.width() > 600.0, "{canvas:?}");
+    // A click on a stacked tab shows its content in the group's place.
+    for kind in [PanelKind::Label, PanelKind::Fonts] {
+        show_panel(&mut h, kind);
+        let shown = content(&h, kind).expect("content after a click");
+        assert!(shown.left() >= canvas.right(), "{kind:?}");
+        assert!(shown.top() > group.bottom(), "{kind:?}");
+        assert_content(&h, PanelKind::Media, false);
+    }
 }
 
 #[test]
 fn panels_menu_closes_and_reopens_panels() {
     let mut h = harness(ThemePreference::Light);
+    // Opening a panel makes it the active tab of its group, as a click on
+    // its tab does.
+    let mut expected = PanelLayout::default();
     for kind in CLOSABLE {
+        show_panel(&mut h, kind);
+        expected.focus(kind);
+        assert_content(&h, kind, true);
         toggle_panel(&mut h, kind);
         assert!(tab(&h, kind).is_none(), "{kind:?}");
         assert_content(&h, kind, false);
@@ -66,9 +118,9 @@ fn panels_menu_closes_and_reopens_panels() {
         toggle_panel(&mut h, kind);
         assert!(tab(&h, kind).is_some(), "{kind:?}");
         assert_content(&h, kind, true);
+        // Each panel came back at its default place.
+        assert_eq!(h.state().panels, expected, "{kind:?}");
     }
-    // Each panel came back at its default place.
-    assert_eq!(h.state().panels, PanelLayout::default());
 }
 
 #[test]
@@ -89,6 +141,9 @@ fn panels_menu_lists_closable_panels_and_resets() {
     h.run();
     assert_eq!(h.state().panels, PanelLayout::default());
     for kind in CLOSABLE {
+        assert!(tab(&h, kind).is_some(), "{kind:?}");
+    }
+    for kind in [PanelKind::Layers, PanelKind::Data] {
         assert_content(&h, kind, true);
     }
 }
@@ -129,4 +184,67 @@ fn stored_layout_restores_on_start() {
     assert_content(&h, PanelKind::Data, false);
     assert_content(&h, PanelKind::Layers, true);
     assert_eq!(h.state().prefs().panels, panels);
+}
+
+#[test]
+fn fitted_canvas_follows_its_size() {
+    let mut h = harness(ThemePreference::Light);
+    let view = |h: &Harness<'_, StripsmithApp>| {
+        let editor = &h.state().editor;
+        let canvas = editor.canvas.rect.unwrap();
+        let label = editor.canvas.mapping.unwrap().image_rect();
+        assert!(canvas.contains_rect(label), "{label:?} in {canvas:?}");
+        (canvas, editor.view.zoom)
+    };
+    assert!(h.state().editor.view.fitted);
+    let (narrow, zoom) = view(&h);
+    // Without the left column the canvas widens and the label grows.
+    toggle_panel(&mut h, PanelKind::Layers);
+    toggle_panel(&mut h, PanelKind::Fields);
+    let (wide, wide_zoom) = view(&h);
+    assert!(wide.width() > narrow.width() + 100.0, "{wide:?}");
+    assert!(wide_zoom > zoom, "{wide_zoom} vs {zoom}");
+    // Back in the narrow canvas it shrinks to fit again.
+    toggle_panel(&mut h, PanelKind::Layers);
+    toggle_panel(&mut h, PanelKind::Fields);
+    let (back, back_zoom) = view(&h);
+    assert_eq!(back, narrow);
+    assert_eq!(back_zoom, zoom);
+
+    // A zoom the user chose stays when the canvas size changes.
+    h.state_mut().editor.view.step(true);
+    h.run();
+    let chosen = h.state().editor.view.zoom;
+    toggle_panel(&mut h, PanelKind::Layers);
+    assert!(!h.state().editor.view.fitted);
+    assert_eq!(h.state().editor.view.zoom, chosen);
+}
+
+#[test]
+fn edit_in_progress_applies_when_its_panel_closes() {
+    let mut h = harness(ThemePreference::Light);
+    show_panel(&mut h, PanelKind::Label);
+    let name = h.state().editor.template().name.clone();
+    // The Fields panel has "Name" inputs too; the template's shows its name.
+    let input = h
+        .get_all_by_role_and_label(Role::TextInput, "Name")
+        .find(|n| n.value().as_deref() == Some(name.as_str()))
+        .expect("template name input")
+        .accesskit_node()
+        .id();
+    h.get_by(|n| n.id() == input).focus();
+    h.run();
+    h.get_by(|n| n.id() == input).type_text(" 2");
+    h.run();
+    assert_eq!(
+        h.state().editor.template().name,
+        name,
+        "buffered while typing"
+    );
+    assert!(h.state().editor.inspector.has_pending());
+    h.state_mut().panels.close(PanelKind::Label).unwrap();
+    h.run();
+    assert!(!h.state().editor.inspector.has_pending());
+    assert_eq!(h.state().editor.template().name, format!("{name} 2"));
+    assert_eq!(undo_len(&h), 1);
 }

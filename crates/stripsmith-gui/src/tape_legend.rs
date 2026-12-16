@@ -2,7 +2,7 @@
 //! colour and printer resolution. An icon's glyph names the check, its
 //! colour and corner badge give the state, its accessible label is the
 //! short text and its hover text adds the details. Shared by the print
-//! dialog and the printer popup; the inspector's warnings use the same
+//! dialog and the printer popup; the Media panel's warnings use the same
 //! looks and texts.
 
 use eframe::egui::{self, Color32, Ui};

@@ -15,6 +15,7 @@ use serde_json::json;
 use stripsmith_app::Row;
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::data_panel::DataDialog;
+use stripsmith_gui::panels::PanelKind;
 use stripsmith_gui::products::ProductsState;
 use stripsmith_gui::toasts::Level;
 use stripsmith_model::{
@@ -57,6 +58,7 @@ fn temp_dir(name: &str) -> PathBuf {
 fn open_font_selector(h: &mut Harness<'_, StripsmithApp>) {
     let pos = center_of(h, "text-1");
     click(h, pos, Modifiers::NONE);
+    reveal(h, "Font family");
     h.get_by_label("Font family").click();
     h.run();
 }
@@ -485,6 +487,8 @@ fn tape_colour_checkbox_sets_both_colour_fields() {
     assert!(!requirements(&h).r#type);
     assert_eq!(undo_len(&h), 1);
 
+    checkbox(&h, "Tape colour").scroll_to_me();
+    h.run();
     checkbox(&h, "Tape colour").click();
     h.run();
     let r = requirements(&h);
@@ -727,6 +731,7 @@ fn length_fields_take_validation_limits() {
             .apply(vec![set_resolution(180), set_length(60.0)])
     );
     h.run();
+    show_panel(&mut h, PanelKind::Label);
     assert_eq!(spin_range(&h, "Length"), (Some(4.38), Some(999.91)));
     assert!(h.state_mut().editor.apply(vec![Command::UpdateMedia {
         properties: json!({ "length": { "mode": "auto", "min": 0.0 } })

@@ -1,10 +1,10 @@
 //! "Tape from printer" in the Target tape section: the printer state the
-//! inspector shows, the button beside the product row, the evaluation of
+//! Media panel shows, the button beside the product row, the evaluation of
 //! the status that answers a click, and the warnings of the template
 //! against the loaded tape.
 //!
-//! The inspector sees no printers; the app writes a [`PrinterView`] into
-//! the inspector state each frame and acts on the request the button
+//! The Media panel sees no printers; the app writes a [`PrinterView`]
+//! into the inspector state each frame and acts on the request the button
 //! records (see `StripsmithApp`). A tape that matches already shows as an
 //! info toast, a failure as an error toast; a change shows in the
 //! template itself, without a message.

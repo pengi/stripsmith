@@ -333,7 +333,7 @@ pub struct PrinterPanel {
     /// polled after it.
     pub tape_request: Option<Instant>,
     /// Last status against the current template, for the pill and the
-    /// inspector's warnings; [`Self::evaluate_status`] sets it once per
+    /// Media panel's warnings; [`Self::evaluate_status`] sets it once per
     /// frame. `None` with printer integration off.
     pub summary: Option<Summary>,
 }

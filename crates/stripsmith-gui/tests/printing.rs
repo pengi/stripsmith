@@ -890,6 +890,9 @@ fn colour_warning_follows_enforcement() {
 
     // A check switched off never warns.
     h.get_by_role_and_label(Role::CheckBox, "Tape colour")
+        .scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::CheckBox, "Tape colour")
         .click();
     h.run();
     assert!(h.query_by_label("Tape warning").is_none());

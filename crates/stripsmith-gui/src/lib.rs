@@ -11,11 +11,12 @@
 //! [`clipboard`] (copy and paste), [`live`] (live re-render),
 //! [`field_drag`] (field headers dragged onto the label), [`mapping`]
 //! (mm ↔ screen), [`resolved`] (layout of the shown data row),
-//! [`layout_overlay`] (padding, gap and hug overlays), [`inspector`],
-//! [`properties`] and [`layout_form`] (property, sizing and auto layout
-//! forms), [`fonts`] (font selector), [`products`] (tape product picker),
-//! [`from_printer`] ("Tape from printer" button),
-//! [`fields`] (fields editor), [`data_panel`] (data rows, batch preview),
+//! [`layout_overlay`] (padding, gap and hug overlays), [`inspector`]
+//! (panel forms, Properties panel), [`properties`] and [`layout_form`]
+//! (property, sizing and auto layout forms), [`template_panels`] (Media
+//! and Label panels), [`fonts`] (font selector, Fonts panel),
+//! [`products`] (tape product picker), [`from_printer`] ("Tape from
+//! printer" button), [`fields`] (Fields panel), [`data_panel`] (data rows, batch preview),
 //! [`outline`] (element tree, rename, drag and drop),
 //! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences),
 //! [`ui_font`] (UI font preparation), [`printer_panel`] (printer
@@ -59,6 +60,7 @@ pub mod state;
 pub mod status_worker;
 pub mod tape_legend;
 pub mod task;
+pub mod template_panels;
 #[cfg(test)]
 mod test_tree;
 pub mod theme;

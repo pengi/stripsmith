@@ -935,7 +935,7 @@ fn option_widget(
             let blockers: Vec<Option<String>> = (1..=QR_MAX_MODULE_SIZE)
                 .map(|d| module_blocker(form, id, d))
                 .collect();
-            if let Some(d) = module_combo(ui, id, dots, form.dpi, &blockers, width) {
+            if let Some(d) = module_combo(ui, id, dots, form.dpi(), &blockers, width) {
                 let qr = ModuleSize::Fixed(d);
                 form.immediate
                     .push(content_update(e, ContentSizing::Qr(qr)));
@@ -952,7 +952,7 @@ fn module_blocker(form: &Form<'_>, id: &str, dots: u8) -> Option<String> {
     let Some(FactsKind::Qr(f)) = form.preview.facts_of(id).map(|f| &f.kind) else {
         return None;
     };
-    let (pins, dpi) = (form.printable_dots?, form.dpi?);
+    let (pins, dpi) = (form.printable_dots?, form.dpi()?);
     let side = (f.modules + 2 * f.quiet_zone) * usize::from(dots);
     // Rounded apart like validation messages, so the two never show equal.
     (side > pins as usize).then(|| {

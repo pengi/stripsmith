@@ -27,18 +27,30 @@ pub enum PanelKind {
     Canvas,
     /// Element tree.
     Layers,
-    /// Properties of the selection, or the template settings without one.
+    /// Properties of the selected elements.
     Properties,
+    /// Target tape, resolution and the material checks at print.
+    Media,
+    /// Template name, label length, margins and cutting.
+    Label,
+    /// Fields that placeholders take their values from.
+    Fields,
+    /// Font families in use and the embedded font files.
+    Fonts,
     /// Data rows and batch preview.
     Data,
 }
 
 impl PanelKind {
     /// Every kind, in the order of the Panels menu.
-    pub const ALL: [PanelKind; 4] = [
+    pub const ALL: [PanelKind; 8] = [
         PanelKind::Canvas,
         PanelKind::Layers,
         PanelKind::Properties,
+        PanelKind::Media,
+        PanelKind::Label,
+        PanelKind::Fields,
+        PanelKind::Fonts,
         PanelKind::Data,
     ];
 
@@ -48,6 +60,10 @@ impl PanelKind {
             PanelKind::Canvas => "Canvas",
             PanelKind::Layers => "Layers",
             PanelKind::Properties => "Properties",
+            PanelKind::Media => "Media",
+            PanelKind::Label => "Label",
+            PanelKind::Fields => "Fields",
+            PanelKind::Fonts => "Fonts",
             PanelKind::Data => "Data",
         }
     }
@@ -58,6 +74,10 @@ impl PanelKind {
             PanelKind::Canvas => icon::PENCIL_RULER,
             PanelKind::Layers => icon::TREE_VIEW,
             PanelKind::Properties => icon::SLIDERS_HORIZONTAL,
+            PanelKind::Media => icon::CASSETTE_TAPE,
+            PanelKind::Label => icon::TAG,
+            PanelKind::Fields => icon::BRACKETS_CURLY,
+            PanelKind::Fonts => icon::TEXT_AA,
             PanelKind::Data => icon::TABLE,
         }
     }
@@ -94,24 +114,33 @@ impl Default for PanelLayout {
 /// Returns the default layout:
 ///
 /// ```text
-/// +--------+-----------------+------------+
-/// | Layers |     Canvas      | Properties |
-/// |        +-----------------+            |
-/// |        |      Data       |            |
-/// +--------+-----------------+------------+
+/// +--------+-----------------+-------------+
+/// | Layers |                 | Properties  |
+/// |        |     Canvas      |             |
+/// +--------+                 +-------------+
+/// | Fields +-----------------+ Media|Label |
+/// |        |      Data       | |Fonts      |
+/// +--------+-----------------+-------------+
 /// ```
 ///
-/// Each column is a node of its own, so a panel added later splits its
-/// column (below Layers, below Properties) without moving the others.
+/// Each column is a node of its own, so a panel reopened later splits its
+/// column without moving the others.
 fn default_dock() -> DockState<PanelKind> {
     let mut dock = DockState::new(vec![PanelKind::Canvas]);
     let tree = dock.main_surface_mut();
-    // Fractions are the share of the left or upper part: Layers about
-    // 220 pt and Properties about 300 pt of a 1280 pt window, Data about
-    // 300 pt of the height.
-    let [centre, _layers] = tree.split_left(NodeIndex::root(), 0.18, vec![PanelKind::Layers]);
-    let [centre, _properties] = tree.split_right(centre, 0.7, vec![PanelKind::Properties]);
+    // Fractions are the share of the left or upper part: the left column
+    // about 220 pt and the right one about 300 pt of a 1280 pt window,
+    // Data about 300 pt of the height, the upper panel of a side column a
+    // little more than half of it.
+    let [centre, left] = tree.split_left(NodeIndex::root(), 0.18, vec![PanelKind::Layers]);
+    let [centre, right] = tree.split_right(centre, 0.7, vec![PanelKind::Properties]);
     let [canvas, _data] = tree.split_below(centre, 0.6, vec![PanelKind::Data]);
+    tree.split_below(left, 0.55, vec![PanelKind::Fields]);
+    tree.split_below(
+        right,
+        0.55,
+        vec![PanelKind::Media, PanelKind::Label, PanelKind::Fonts],
+    );
     dock.set_focused_node_and_surface(NodePath::new(SurfaceIndex::main(), canvas));
     dock
 }
@@ -174,7 +203,7 @@ impl PanelLayout {
 
     /// Places closed panel `kind` in the main surface, following the
     /// default layout: as a tab beside an open panel that shares its tab
-    /// group there, else split off the smallest node holding the open
+    /// group there, in the group's default order, else split off the smallest node holding the open
     /// panels of its nearest sibling subtree.
     fn insert(&mut self, kind: PanelKind) {
         let default = default_dock();
@@ -187,7 +216,15 @@ impl PanelLayout {
         if let Some((leaf, _)) = mates.iter().find_map(|m| main.find_tab(m))
             && let Ok(leaf) = main.leaf_mut(leaf)
         {
-            leaf.append_tab(kind);
+            // After the last mate that precedes it by default, else first,
+            // so the mates keep their default order.
+            let before = &mates[..mates.iter().position(|m| *m == kind).unwrap_or(0)];
+            let index = leaf
+                .tabs
+                .iter()
+                .rposition(|t| before.contains(t))
+                .map_or(0, |i| i + 1);
+            leaf.insert_tab(index, kind);
             return;
         }
         while let Some(parent) = node.parent() {
@@ -557,7 +594,28 @@ mod tests {
         out
     }
 
-    const DEFAULT_SHAPE: &str = "(Layers , ((Canvas / Data) , Properties))";
+    const DEFAULT_SHAPE: &str =
+        "((Layers / Fields) , ((Canvas / Data) , (Properties / Media|Label|Fonts)))";
+
+    /// Every kind the user can close, in [`PanelKind::ALL`] order.
+    fn closable() -> Vec<PanelKind> {
+        PanelKind::ALL
+            .into_iter()
+            .filter(|k| k.is_closable())
+            .collect()
+    }
+
+    /// Calls `visit` with every permutation of `items` (Heap's algorithm).
+    fn permutations(items: &mut [PanelKind], k: usize, visit: &mut impl FnMut(&[PanelKind])) {
+        if k <= 1 {
+            visit(items);
+            return;
+        }
+        for i in 0..k {
+            permutations(items, k - 1, visit);
+            items.swap(if k.is_multiple_of(2) { i } else { 0 }, k - 1);
+        }
+    }
 
     #[test]
     fn default_layout_opens_every_kind_once() {
@@ -575,7 +633,16 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            [r#""canvas""#, r#""layers""#, r#""properties""#, r#""data""#]
+            [
+                r#""canvas""#,
+                r#""layers""#,
+                r#""properties""#,
+                r#""media""#,
+                r#""label""#,
+                r#""fields""#,
+                r#""fonts""#,
+                r#""data""#
+            ]
         );
     }
 
@@ -589,40 +656,60 @@ mod tests {
 
     #[test]
     fn closed_panels_reopen_at_their_default_place() {
-        for kind in [PanelKind::Layers, PanelKind::Properties, PanelKind::Data] {
+        for kind in closable() {
             let mut l = PanelLayout::default();
             l.close(kind).unwrap();
             assert!(!l.is_open(kind));
             assert!(is_valid(&l.dock));
             l.open(kind);
             assert_eq!(main_shape(&l), DEFAULT_SHAPE, "{kind:?}");
+            // Opening makes the panel the active tab of its group; Media is
+            // the active one by default.
+            l.focus(PanelKind::Media);
             assert_eq!(l, PanelLayout::default(), "{kind:?}");
         }
     }
 
     #[test]
     fn panels_reopen_in_any_order() {
-        let others = [PanelKind::Layers, PanelKind::Properties, PanelKind::Data];
-        let orders = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        for order in orders {
+        let mut others = closable();
+        let n = others.len();
+        let mut count = 0;
+        permutations(&mut others, n, &mut |order| {
             let mut l = PanelLayout::default();
-            for k in others {
-                l.close(k).unwrap();
+            for k in order {
+                l.close(*k).unwrap();
             }
             assert_eq!(main_shape(&l), "Canvas");
-            for i in order {
-                l.open(others[i]);
+            for k in order {
+                l.open(*k);
                 assert!(is_valid(&l.dock));
             }
             assert_eq!(main_shape(&l), DEFAULT_SHAPE, "{order:?}");
+            l.focus(PanelKind::Media);
+            assert_eq!(l, PanelLayout::default(), "{order:?}");
+            count += 1;
+        });
+        assert_eq!(count, (1..=n).product::<usize>());
+    }
+
+    #[test]
+    fn tab_reopens_in_its_group_order() {
+        let mut l = PanelLayout::default();
+        for kind in [PanelKind::Media, PanelKind::Fonts] {
+            l.close(kind).unwrap();
         }
+        // Data stacked into the group keeps its place before Label.
+        l.close(PanelKind::Data).unwrap();
+        let main = l.dock.main_surface_mut();
+        let (group, _) = main.find_tab(&PanelKind::Label).unwrap();
+        main.leaf_mut(group).unwrap().insert_tab(0, PanelKind::Data);
+        l.open(PanelKind::Fonts);
+        l.open(PanelKind::Media);
+        assert_eq!(
+            main_shape(&l),
+            "((Layers / Fields) , (Canvas , (Properties / Media|Data|Label|Fonts)))"
+        );
     }
 
     #[test]
@@ -635,16 +722,20 @@ mod tests {
 
     #[test]
     fn panel_reopens_beside_moved_neighbours() {
-        // Data stacked as a tab on Properties, Layers closed: Layers comes
+        // Data stacked as a tab on Properties, Layers and Fields closed: Layers comes
         // back on the left of everything.
         let mut l = PanelLayout::default();
         l.close(PanelKind::Data).unwrap();
         l.close(PanelKind::Layers).unwrap();
+        l.close(PanelKind::Fields).unwrap();
         let main = l.dock.main_surface_mut();
         let (props, _) = main.find_tab(&PanelKind::Properties).unwrap();
         main.leaf_mut(props).unwrap().append_tab(PanelKind::Data);
         l.open(PanelKind::Layers);
-        assert_eq!(main_shape(&l), "(Layers , (Canvas , Properties|Data))");
+        assert_eq!(
+            main_shape(&l),
+            "(Layers , (Canvas , (Properties|Data / Media|Label|Fonts)))"
+        );
         assert!(is_valid(&l.dock));
     }
 
@@ -722,7 +813,7 @@ mod tests {
         assert!(load(layout(canvas_window)).is_none());
 
         assert!(load("{\"surfaces\": 3}".to_owned()).is_none());
-        let unknown = layout(PanelLayout::default().dock).replace("\"data\"", "\"fonts\"");
+        let unknown = layout(PanelLayout::default().dock).replace("\"data\"", "\"printer\"");
         assert!(load(unknown).is_none());
     }
 

@@ -209,6 +209,11 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, p.canvas);
+    // Moving and resizing panels resizes the canvas; a view in fit mode
+    // follows, so the label neither overflows nor shrinks away.
+    if editor.view.fitted && editor.canvas.rect.is_some_and(|r| r.size() != rect.size()) {
+        editor.view.fit_pending = true;
+    }
     editor.canvas.rect = Some(rect);
 
     let template = editor.template().clone();
