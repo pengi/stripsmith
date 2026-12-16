@@ -263,6 +263,7 @@ impl PanelLayout {
         viewer: &mut impl TabViewer<Tab = PanelKind>,
     ) {
         let bounds = ui.max_rect();
+        let before = self.dock.clone();
         DockArea::new(&mut self.dock)
             .id(egui::Id::unique("panels"))
             .style(style)
@@ -273,6 +274,18 @@ impl PanelLayout {
             .draggable_separator_junctions(false)
             .window_bounds(bounds)
             .show_inside(ui, viewer);
+        self.settle(before);
+        self.label_dividers(ui.ctx());
+    }
+
+    /// Undoes a drop that put a tab beside the canvas: egui_dock 0.23
+    /// cannot refuse a drop target, so the canvas leaf accepts tabs on
+    /// its tab bar and centre. Panels dock only beside the canvas, never
+    /// over it.
+    fn settle(&mut self, before: DockState<PanelKind>) {
+        if !canvas_alone(&self.dock) {
+            self.dock = before;
+        }
         // The viewer keeps the canvas open and out of windows, and drag
         // and drop only moves tabs, so this holds; a breach resets rather
         // than leaving a layout without the canvas.
@@ -280,7 +293,6 @@ impl PanelLayout {
             debug_assert!(false, "panel layout lost an invariant");
             self.reset();
         }
-        self.label_dividers(ui.ctx());
     }
 
     /// Names the dividers between panels for screen readers and tests:
@@ -450,10 +462,7 @@ impl<'de> Deserialize<'de> for PanelLayout {
 /// Returns whether `dock` is a well-formed tree that keeps the
 /// invariants of [`PanelLayout`].
 fn is_valid(dock: &DockState<PanelKind>) -> bool {
-    let Some(Surface::Main(main)) = dock.get_surface(SurfaceIndex::main()) else {
-        return false;
-    };
-    if main.find_tab(&PanelKind::Canvas).is_none() {
+    if !canvas_alone(dock) {
         return false;
     }
     let mut seen = Vec::new();
@@ -475,6 +484,17 @@ fn is_valid(dock: &DockState<PanelKind>) -> bool {
         }
     }
     true
+}
+
+/// Returns whether the main surface holds the canvas in a leaf of its
+/// own.
+fn canvas_alone(dock: &DockState<PanelKind>) -> bool {
+    let Some(Surface::Main(main)) = dock.get_surface(SurfaceIndex::main()) else {
+        return false;
+    };
+    main.find_tab(&PanelKind::Canvas)
+        .and_then(|(node, _)| main[node].tabs())
+        .is_some_and(|tabs| tabs.len() == 1)
 }
 
 /// Returns whether `tree` is a non-empty binary tree whose splits have
@@ -808,6 +828,10 @@ mod tests {
         let no_canvas = DockState::new(vec![PanelKind::Layers]);
         assert!(load(layout(no_canvas)).is_none());
 
+        let mut beside_canvas = DockState::new(vec![PanelKind::Canvas]);
+        beside_canvas.push_to_first_leaf(PanelKind::Data);
+        assert!(load(layout(beside_canvas)).is_none());
+
         let mut canvas_window = DockState::new(vec![PanelKind::Layers]);
         canvas_window.add_window(vec![PanelKind::Canvas]);
         assert!(load(layout(canvas_window)).is_none());
@@ -815,6 +839,31 @@ mod tests {
         assert!(load("{\"surfaces\": 3}".to_owned()).is_none());
         let unknown = layout(PanelLayout::default().dock).replace("\"data\"", "\"printer\"");
         assert!(load(unknown).is_none());
+    }
+
+    #[test]
+    fn drop_onto_canvas_is_undone() {
+        let mut l = PanelLayout::default();
+        let before = l.dock.clone();
+        l.close(PanelKind::Data).unwrap();
+        let (canvas, _) = l.dock.main_surface().find_tab(&PanelKind::Canvas).unwrap();
+        l.dock.main_surface_mut()[canvas].append_tab(PanelKind::Data);
+        l.settle(before);
+        assert_eq!(l, PanelLayout::default());
+    }
+
+    #[test]
+    fn drop_beside_canvas_stays() {
+        let mut l = PanelLayout::default();
+        let before = l.dock.clone();
+        l.close(PanelKind::Data).unwrap();
+        let (canvas, _) = l.dock.main_surface().find_tab(&PanelKind::Canvas).unwrap();
+        l.dock
+            .main_surface_mut()
+            .split_right(canvas, 0.7, vec![PanelKind::Data]);
+        let moved = l.clone();
+        l.settle(before);
+        assert_eq!(l, moved);
     }
 
     #[test]
