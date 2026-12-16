@@ -1,5 +1,6 @@
-//! Data panel column headers dragged onto the label: the drag payload, the
-//! field chip that follows the pointer, and the text element a drop adds.
+//! Fields dragged onto the label, from the data panel's column headers or
+//! the Fields panel's rows: the drag payload, the field chip that follows
+//! the pointer, and the text element a drop adds.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, DragAndDrop, FontId, Id, LayerId, Order,
@@ -20,7 +21,8 @@ pub const DEFAULT_POINTS: f64 = 14.0;
 /// Offset of the dragged field chip from the pointer, points.
 const GHOST_OFFSET: egui::Vec2 = vec2(14.0, 8.0);
 
-/// Drag-and-drop payload of a data panel column header.
+/// Drag-and-drop payload of a data panel column header or a Fields panel
+/// row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDrag {
     /// Name of the dragged field.

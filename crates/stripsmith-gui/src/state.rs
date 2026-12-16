@@ -401,9 +401,11 @@ impl Editor {
             drop(ws);
             for (old, new) in field_renames(&self.cache.template, &cache.template) {
                 self.data.rename_column(&old, &new);
+                self.inspector.field_row.follow_rename(&old, &new);
             }
             self.cache = cache;
             self.prune_selection();
+            self.inspector.field_row.prune(&self.cache.template);
         } else {
             self.cache.info = info;
             self.cache.embedded_fonts = embedded;

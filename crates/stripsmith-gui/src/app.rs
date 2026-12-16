@@ -396,12 +396,11 @@ impl TabViewer for PanelViewer<'_> {
     fn tab_style_override(&self, tab: &PanelKind, global: &TabStyle) -> Option<TabStyle> {
         let margin = match tab {
             PanelKind::Canvas => Margin::ZERO,
-            PanelKind::Layers => Margin::symmetric(6, theme::PANEL_MARGIN),
-            PanelKind::Properties
-            | PanelKind::Media
-            | PanelKind::Label
-            | PanelKind::Fields
-            | PanelKind::Fonts => Margin::same(theme::PANEL_MARGIN),
+            // Row highlights of lists reach closer to the edges than forms.
+            PanelKind::Layers | PanelKind::Fields => Margin::symmetric(6, theme::PANEL_MARGIN),
+            PanelKind::Properties | PanelKind::Media | PanelKind::Label | PanelKind::Fonts => {
+                Margin::same(theme::PANEL_MARGIN)
+            }
             PanelKind::Data => Margin::symmetric(10, 0),
         };
         let mut style = global.clone();

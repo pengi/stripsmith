@@ -429,18 +429,13 @@ fn nested_elements_select_and_drag() {
 #[test]
 fn field_rename_updates_placeholders_in_one_step() {
     let mut h = harness(ThemePreference::Light);
-    // Nothing selected and the Label panel behind Media: the only "Name"
-    // text field is the first field's, in the Fields panel.
-    let field_name = |h: &Harness<'static, StripsmithApp>| {
-        h.get_all_by_role_and_label(egui::accesskit::Role::TextInput, "Name")
-            .next()
-            .expect("field name input")
-            .accesskit_node()
-            .id()
-    };
-    let id = field_name(&h);
-    h.get_by(|n| n.id() == id).focus();
-    h.run();
+    // A double-click on the row of the first field edits its name inline.
+    double_click_field(&mut h, "name");
+    let id = h
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, "Field name")
+        .accesskit_node()
+        .id();
+    assert!(h.get_by(|n| n.id() == id).accesskit_node().is_focused());
     h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
     h.run();
     h.get_by(|n| n.id() == id).type_text("person");

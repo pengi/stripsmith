@@ -9,14 +9,15 @@
 //! [`tools`] (element creation), [`snap`] (snapping), [`actions`] (edit
 //! actions), [`auto_layout`] (auto layout action and preview),
 //! [`clipboard`] (copy and paste), [`live`] (live re-render),
-//! [`field_drag`] (field headers dragged onto the label), [`mapping`]
+//! [`field_drag`] (fields dragged onto the label), [`mapping`]
 //! (mm ↔ screen), [`resolved`] (layout of the shown data row),
 //! [`layout_overlay`] (padding, gap and hug overlays), [`inspector`]
 //! (panel forms, Properties panel), [`properties`] and [`layout_form`]
 //! (property, sizing and auto layout forms), [`template_panels`] (Media
 //! and Label panels), [`fonts`] (font selector, Fonts panel),
 //! [`products`] (tape product picker), [`from_printer`] ("Tape from
-//! printer" button), [`fields`] (Fields panel), [`data_panel`] (data rows, batch preview),
+//! printer" button), [`fields`] (Fields table, field rename),
+//! [`data_panel`] (data rows, batch preview),
 //! [`outline`] (element tree, rename, drag and drop),
 //! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences),
 //! [`ui_font`] (UI font preparation), [`printer_panel`] (printer

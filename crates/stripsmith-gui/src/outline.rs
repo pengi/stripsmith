@@ -346,7 +346,7 @@ fn perform(ctx: &egui::Context, editor: &mut Editor, request: Request) {
 }
 
 /// Paints a row's hover or selection background.
-fn paint_background(ui: &Ui, rect: Rect, p: &Palette, selected: bool, hovered: bool) {
+pub(crate) fn paint_background(ui: &Ui, rect: Rect, p: &Palette, selected: bool, hovered: bool) {
     let fill = if selected {
         p.accent_weak
     } else if hovered {

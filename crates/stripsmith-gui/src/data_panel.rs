@@ -447,10 +447,7 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
     let fields = editor.template().fields.clone();
     if fields.is_empty() {
         ui.add_space(6.0);
-        ui.label(
-            RichText::new("No fields. Add fields in the template settings (no selection).")
-                .color(p.text_weak),
-        );
+        ui.label(RichText::new("No fields. Add fields in the Fields panel.").color(p.text_weak));
         return;
     }
     ScrollArea::both()

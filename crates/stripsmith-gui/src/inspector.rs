@@ -21,7 +21,7 @@ use stripsmith_mcp::SharedWorkspace;
 
 use crate::actions::{self, EditAction};
 use crate::canvas::PreviewCache;
-use crate::fields::{self, RenamePrompt};
+use crate::fields::{self, FieldRow, RenamePrompt};
 use crate::fonts::{self, FontsState};
 use crate::from_printer::PrinterView;
 use crate::issues;
@@ -57,6 +57,8 @@ pub struct InspectorState {
     pending: Vec<Pending>,
     /// Field rename waiting for the placeholder question.
     pub rename: Option<RenamePrompt>,
+    /// Row of the Fields table the user works on.
+    pub field_row: FieldRow,
     /// Width changes scale the layout (`convert_media`) instead of only
     /// setting the media (`set_media`).
     pub scale_on_width_change: bool,
@@ -74,6 +76,7 @@ impl Default for InspectorState {
         Self {
             pending: Vec::new(),
             rename: None,
+            field_row: FieldRow::None,
             scale_on_width_change: true,
             printer: PrinterView::default(),
             tape_from_printer: false,
@@ -103,6 +106,12 @@ impl InspectorState {
             p.seen = true;
             p.active = active;
         }
+    }
+
+    /// Drops the buffered edit of widget `id`, for an edit the user
+    /// cancelled.
+    pub(crate) fn discard(&mut self, id: Id) {
+        self.pending.retain(|p| p.id != id);
     }
 
     /// Returns whether an edit is buffered; the canvas and shortcuts wait
@@ -300,13 +309,28 @@ impl Form<'_> {
 }
 
 /// Shows one panel of the template or the selection in a vertical
-/// scroll area: builds a [`Form`] over `editor`, runs `body` with it and
-/// the template, then applies what `body` recorded, in the order of the
-/// pass: released buffered edits, discrete edits, then the requests.
+/// scroll area, with a [`Form`] as [`form_pass`] runs it.
 pub(crate) fn panel(
     ui: &mut Ui,
     editor: &mut Editor,
     salt: &str,
+    body: impl FnOnce(&mut Ui, &mut Form<'_>, &Template),
+) {
+    form_pass(ui, editor, |ui, form, t| {
+        ScrollArea::vertical()
+            .id_salt(("panel-scroll", salt))
+            .auto_shrink([false, false])
+            .show(ui, |ui| body(ui, form, t));
+    });
+}
+
+/// Builds a [`Form`] over `editor`, runs `body` with it and the template
+/// in `ui`, then applies what `body` recorded, in the order of the pass:
+/// released buffered edits, discrete edits, then the requests. Panels
+/// that lay out their own scroll areas call it directly.
+pub(crate) fn form_pass(
+    ui: &mut Ui,
+    editor: &mut Editor,
     body: impl FnOnce(&mut Ui, &mut Form<'_>, &Template),
 ) {
     let template = editor.template().clone();
@@ -342,10 +366,7 @@ pub(crate) fn panel(
         }),
         select: None,
     };
-    ScrollArea::vertical()
-        .id_salt(("panel-scroll", salt))
-        .auto_shrink([false, false])
-        .show(ui, |ui| body(ui, &mut form, &template));
+    body(ui, &mut form, &template);
     let Form {
         immediate,
         replace_image,

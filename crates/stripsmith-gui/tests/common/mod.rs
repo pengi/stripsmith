@@ -456,3 +456,23 @@ pub fn tape_of(h: &Harness<'_, StripsmithApp>) -> TapeMedia {
         .expect("tape media")
         .clone()
 }
+
+/// Returns the row of field `name` in the Fields table.
+pub fn field_row<'a>(h: &'a Harness<'_, StripsmithApp>, name: &'a str) -> egui_kittest::Node<'a> {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, name)
+}
+
+/// Double-clicks the row of field `name` in the Fields table, which
+/// turns its name into a text edit.
+pub fn double_click_field(h: &mut Harness<'_, StripsmithApp>, name: &str) {
+    // A harness step advances the clock by a second, more than egui's
+    // double click delay.
+    h.ctx
+        .options_mut(|o| o.input_options.max_double_click_delay = 1.5);
+    field_row(h, name).click();
+    h.step();
+    field_row(h, name).click();
+    h.run();
+    h.ctx
+        .options_mut(|o| o.input_options.max_double_click_delay = 0.3);
+}

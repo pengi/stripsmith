@@ -182,7 +182,7 @@ fn placeholder_hint(ui: &mut Ui, fields: &[String], source: &str) -> Option<Stri
                 },
             )
             .response
-            .on_disabled_hover_text("Add fields in the template settings (no selection)");
+            .on_disabled_hover_text("Add fields in the Fields panel");
         });
         let (text, color) = match placeholders(source) {
             Err(_) => ("Invalid placeholder syntax".to_owned(), p.error_text),
