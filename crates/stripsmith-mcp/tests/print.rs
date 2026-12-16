@@ -506,6 +506,9 @@ fn warnings_before_a_failure_reach_error_text() {
     assert!(!dump.exists(), "nothing printed");
 }
 
+// Needs a FIFO; Git Bash's `mkfifo` on Windows creates a file that never
+// blocks a writer.
+#[cfg(unix)]
 #[test]
 fn print_waiting_for_printer_leaves_runtime_free() {
     let Some(dump) = child_with_probe("print_waiting_for_printer_leaves_runtime_free", "") else {
