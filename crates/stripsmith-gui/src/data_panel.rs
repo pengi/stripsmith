@@ -1,4 +1,4 @@
-//! Bottom data panel: rows of field values with one column per template
+//! Data panel: rows of field values with one column per template
 //! field and the label length of each row, CSV and JSON import, CSV
 //! export and a batch preview strip. A column header dragged onto the
 //! label adds a text bound to its field ([`crate::field_drag`]).
@@ -12,8 +12,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Frame, Margin, Panel, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, vec2,
+    self, Color32, ColorImage, CornerRadius, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, vec2,
 };
 use egui_phosphor::regular as icon;
 use serde_json::Value;
@@ -90,8 +90,6 @@ pub struct DataState {
     pub rows: Vec<Row>,
     /// Index of the row the canvas shows.
     pub selected: usize,
-    /// The panel shows the table; otherwise only its header.
-    pub open: bool,
     pub picker: DataPicker,
     /// Columns of the last loaded file that name no template field.
     pub ignored: Vec<String>,
@@ -107,7 +105,6 @@ impl Default for DataState {
         Self {
             rows: vec![Row::new()],
             selected: 0,
-            open: true,
             picker: Box::new(pick_dialog),
             ignored: Vec::new(),
             thumbs: HashMap::new(),
@@ -348,29 +345,11 @@ pub fn save(editor: &mut Editor, path: &Path) {
     }
 }
 
-/// Shows the data panel at the bottom of the central area.
+/// Shows the data panel's contents: the toolbar row, the table and the
+/// batch strip.
 pub fn show(ui: &mut Ui, editor: &mut Editor) {
-    let p = theme::current(ui);
-    let frame = Frame::new()
-        .fill(p.panel)
-        .inner_margin(Margin::symmetric(10, 0));
-    if editor.data.open {
-        Panel::bottom("data")
-            .resizable(true)
-            .default_size(300.0)
-            .size_range(150.0..=600.0)
-            .frame(frame)
-            .show(ui, |ui| {
-                header(ui, editor);
-                body(ui, editor);
-            });
-    } else {
-        Panel::bottom("data-collapsed")
-            .exact_size(HEADER_HEIGHT)
-            .resizable(false)
-            .frame(frame)
-            .show(ui, |ui| header(ui, editor));
-    }
+    header(ui, editor);
+    body(ui, editor);
 }
 
 fn header(ui: &mut Ui, editor: &mut Editor) {
@@ -385,24 +364,6 @@ fn header(ui: &mut Ui, editor: &mut Editor) {
     );
     let ui = &mut child;
     ui.spacing_mut().item_spacing.x = 4.0;
-    let caret = if editor.data.open {
-        icon::CARET_DOWN
-    } else {
-        icon::CARET_RIGHT
-    };
-    let toggle = ui
-        .add(
-            egui::Button::new(RichText::new(format!("{caret}  Data")).family(theme::semibold()))
-                .frame(false),
-        )
-        .on_hover_text(if editor.data.open {
-            "Hide data rows"
-        } else {
-            "Show data rows"
-        });
-    if toggle.clicked() {
-        editor.data.open = !editor.data.open;
-    }
     let n = editor.data.rows.len();
     ui.label(
         RichText::new(format!("{n} row{}", if n == 1 { "" } else { "s" }))
@@ -454,7 +415,6 @@ fn header(ui: &mut Ui, editor: &mut Editor) {
         }
         if ui.add(IconButton::new(icon::PLUS, "Add row")).clicked() {
             editor.data.add_row();
-            editor.data.open = true;
         }
     });
 }

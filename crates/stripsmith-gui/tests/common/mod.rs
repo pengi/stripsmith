@@ -13,9 +13,11 @@ use egui_kittest::wgpu::{WgpuTestRenderer, create_render_state, default_wgpu_set
 use egui_kittest::{Harness, LazyRenderer};
 use serde_json::json;
 use stripsmith_app::WorkspaceOptions;
+use stripsmith_gui::panels::PanelKind;
 use stripsmith_gui::prefs::Prefs;
 use stripsmith_gui::products::ProductsState;
 use stripsmith_gui::resolved;
+use stripsmith_gui::toolbar::PANELS_LABEL;
 use stripsmith_gui::{AppOptions, StripsmithApp};
 use stripsmith_model::{
     Arrangement, AutoChild, AutoLayout, Bounds, Command, ElementKind, FrameProps, FreeChild,
@@ -247,6 +249,24 @@ pub fn click(h: &mut Harness<'_, StripsmithApp>, pos: Pos2, modifiers: Modifiers
             modifiers,
         );
     }
+    h.run();
+}
+
+/// Returns the label of `kind`'s checkbox in the Panels menu and of its
+/// tab, apart from the canvas tab, which names the template.
+pub fn panel_label(kind: PanelKind) -> String {
+    format!("{}  {}", kind.icon(), kind.title())
+}
+
+/// Opens or closes panel `kind` through the toolbar's Panels menu, then
+/// closes the menu.
+pub fn toggle_panel(h: &mut Harness<'_, StripsmithApp>, kind: PanelKind) {
+    h.get_by_label(PANELS_LABEL).click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &panel_label(kind))
+        .click();
+    h.run();
+    h.get_by_label(PANELS_LABEL).click();
     h.run();
 }
 

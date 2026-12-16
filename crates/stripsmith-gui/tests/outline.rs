@@ -10,8 +10,8 @@ use eframe::egui::{self, Key, Modifiers, Pos2, ThemePreference, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use egui_phosphor::regular as icon;
-use stripsmith_gui::prefs::{OutlinePrefs, Prefs};
-use stripsmith_gui::{StripsmithApp, outline, theme};
+use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::panels::PanelKind;
 use stripsmith_model::{
     Arrangement, AutoLayout, Bounds, ColumnAlign, Command, ElementKind, Field, FrameProps, Justify,
     LayoutDirection, RowAlign, Size, SizeRule, TextProps, WhenMissing,
@@ -179,13 +179,11 @@ fn outline_shows_tree_with_chips() {
     h.run();
     item(&h, "shelf");
 
-    // The palette toggle hides and shows the panel.
-    h.get_by_label("Outline").click();
-    h.run();
+    // The Panels menu closes and reopens the panel.
+    toggle_panel(&mut h, PanelKind::Layers);
     assert!(h.query_by_role_and_label(Role::TreeItem, "Lines").is_none());
-    assert!(!h.state().prefs().outline.visible);
-    h.get_by_label("Outline").click();
-    h.run();
+    assert!(!h.state().prefs().panels.is_open(PanelKind::Layers));
+    toggle_panel(&mut h, PanelKind::Layers);
     item(&h, "Lines");
 }
 
@@ -369,26 +367,22 @@ fn snapshot_outline_dark() {
     snapshot(ThemePreference::Dark, "outline_dark");
 }
 
-/// The panel width persists in the preferences: a stored width restores
-/// on start, a resize changes the width to store.
+/// The layout persists in the preferences: a separator drag changes the
+/// layout to store, and a stored layout restores on start.
 #[test]
-fn outline_width_restores_and_follows_resize() {
-    let h = harness_with(None, ThemePreference::Light);
-    assert_eq!(h.state().prefs().outline.width, outline::DEFAULT_WIDTH);
+fn layers_width_follows_resize_and_restores() {
+    let mut h = harness_with(None, ThemePreference::Light);
+    let width = |h: &Harness<'_, StripsmithApp>| row(h, "Label").width();
+    let before = width(&h);
+    let divider = h
+        .get_by_role_and_label(Role::Splitter, "Resize Layers and Canvas")
+        .rect();
+    drag(&mut h, divider.center(), vec2(60.0, 0.0));
+    let after = width(&h);
+    assert!((after - before - 60.0).abs() <= 3.0, "{before} -> {after}");
+    let prefs = h.state().prefs();
+    assert_ne!(prefs.panels, Default::default());
 
-    let prefs = Prefs {
-        outline: OutlinePrefs {
-            visible: true,
-            width: 280.0,
-        },
-        ..Prefs::default()
-    };
-    let mut h = harness_prefs(None, ThemePreference::Light, prefs);
-    assert_eq!(h.state().prefs().outline.width, 280.0);
-    // The resize handle just inside the panel's right edge; the edge
-    // follows the pointer, so the width ends up a few points short.
-    let edge = egui::pos2(theme::ICON_BUTTON + 18.0 + 280.0 - 2.0, 300.0);
-    drag(&mut h, edge, vec2(-40.0, 0.0));
-    let width = h.state().prefs().outline.width;
-    assert!((width - 240.0).abs() <= 3.0, "{width}");
+    let h = harness_prefs(None, ThemePreference::Light, prefs);
+    assert!((width(&h) - after).abs() <= 1.0, "{after} -> {}", width(&h));
 }

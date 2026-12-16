@@ -15,17 +15,10 @@ use stripsmith_model::{
 };
 
 use crate::actions::{self, EditAction};
-use crate::prefs::OutlinePrefs;
 use crate::state::{Editor, outermost};
 use crate::theme::{self, Palette};
 use crate::tools::Tool;
 
-/// Default width of the panel, points.
-pub const DEFAULT_WIDTH: f32 = 220.0;
-/// Width range the panel resizes in, points.
-pub const WIDTH_RANGE: std::ops::RangeInclusive<f32> = 160.0..=360.0;
-/// Accessible label and tooltip of the toggle that shows the panel.
-pub const TOGGLE_LABEL: &str = "Outline";
 /// Accessible label of the root row, which stands for the label itself.
 pub const ROOT_LABEL: &str = "Label";
 
@@ -69,14 +62,9 @@ struct Drag {
     target: Option<DropTarget>,
 }
 
-/// State of the outline panel.
-#[derive(Debug, Clone)]
+/// State of the outline panel; all frames start expanded.
+#[derive(Debug, Clone, Default)]
 pub struct OutlineState {
-    /// Shows the panel; persisted in the preferences.
-    pub visible: bool,
-    /// Width of the panel as last shown, points; persisted in the
-    /// preferences.
-    pub width: f32,
     /// Frames shown collapsed; all others are expanded.
     collapsed: HashSet<String>,
     /// Row a Shift+click range starts from.
@@ -88,28 +76,6 @@ pub struct OutlineState {
     seen: Vec<String>,
     /// Row to scroll into view on the next frame.
     scroll_to: Option<String>,
-}
-
-impl Default for OutlineState {
-    fn default() -> Self {
-        Self::new(OutlinePrefs::default())
-    }
-}
-
-impl OutlineState {
-    /// Returns the state of a panel shown or hidden, all frames expanded.
-    pub fn new(prefs: OutlinePrefs) -> Self {
-        Self {
-            visible: prefs.visible,
-            width: prefs.width,
-            collapsed: HashSet::new(),
-            anchor: None,
-            rename: None,
-            drag: None,
-            seen: Vec::new(),
-            scroll_to: None,
-        }
-    }
 }
 
 impl OutlineState {
@@ -318,7 +284,6 @@ enum Request {
 
 /// Shows the outline panel's contents.
 pub fn show(ui: &mut Ui, state: &mut OutlineState, editor: &mut Editor) {
-    theme::section_heading(ui, "Outline");
     state.follow_selection(editor.template(), &editor.selection);
     if state
         .rename

@@ -8,12 +8,16 @@ use crate::auto_layout;
 use crate::files::{self, Action, FileState};
 use crate::issues;
 use crate::mcp_host::HostStatus;
+use crate::panels::PanelLayout;
 use crate::prefs::McpPrefs;
 use crate::printer_panel::{self, PanelAction, PrinterPanel};
 use crate::settings::{self, SettingsState};
 use crate::state::{Editor, template_cassette};
 use crate::theme::{self, IconButton};
 use crate::tools::Tool;
+
+/// Accessible label and tooltip of the toolbar's Panels button.
+pub const PANELS_LABEL: &str = "Panels";
 
 /// Requests of the toolbar to the app.
 #[derive(Debug, Default)]
@@ -32,6 +36,7 @@ pub fn top(
     files_state: &mut FileState,
     theme_pref: &mut ThemePreference,
     printers: &mut PrinterPanel,
+    panels: &mut PanelLayout,
 ) -> TopOutput {
     let mut out = TopOutput::default();
     let info = editor.info();
@@ -142,6 +147,7 @@ pub fn top(
             if ui.add(IconButton::new(icon::GEAR, "Settings")).clicked() {
                 out.settings = true;
             }
+            panels_menu(ui, panels);
             theme::toolbar_separator(ui);
             ui.add_space(4.0);
             out.action = printer_panel::pill(ui, editor, printers);
@@ -177,6 +183,40 @@ fn auto_layout_button(ui: &mut Ui, editor: &Editor) -> bool {
         auto_layout::mark_hovered(ui.ctx());
     }
     response.clicked()
+}
+
+/// Shows the Panels button and its menu: a checkbox per closable panel
+/// and "Reset layout". The menu stays open while panels are toggled.
+fn panels_menu(ui: &mut Ui, panels: &mut PanelLayout) {
+    let response = ui.add(IconButton::new(icon::SIDEBAR, PANELS_LABEL));
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(180.0);
+            for (kind, open) in panels.panels() {
+                if !kind.is_closable() {
+                    continue;
+                }
+                let mut checked = open;
+                let text = format!("{}  {}", kind.icon(), kind.title());
+                if ui.checkbox(&mut checked, text).changed() {
+                    if checked {
+                        panels.open(kind);
+                    } else {
+                        // Only closable kinds are listed.
+                        let _ = panels.close(kind);
+                    }
+                }
+            }
+            ui.separator();
+            if ui
+                .button(format!("{}  Reset layout", icon::ARROW_COUNTER_CLOCKWISE))
+                .clicked()
+            {
+                panels.reset();
+                ui.close();
+            }
+        });
 }
 
 /// Returns the undo or redo button tooltip, also its accessibility label:
@@ -259,18 +299,8 @@ fn short_dir(dir: &std::path::Path) -> String {
     }
 }
 
-/// Shows the tool palette and, at its foot, the outline panel toggle.
-pub fn palette(ui: &mut Ui, editor: &mut Editor, outline: &mut bool) {
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-        ui.add_space(6.0);
-        if ui
-            .add(IconButton::new(icon::TREE_VIEW, crate::outline::TOGGLE_LABEL).selected(*outline))
-            .clicked()
-        {
-            *outline = !*outline;
-        }
-    });
-    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+/// Shows the tool palette.
+pub fn palette(ui: &mut Ui, editor: &mut Editor) {
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add_space(6.0);

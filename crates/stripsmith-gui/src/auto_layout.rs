@@ -166,7 +166,8 @@ pub fn mark_hovered(ctx: &egui::Context) {
 }
 
 /// Sets the canvas preview from the hover state of this pass. Runs after
-/// the toolbar, the outline and the canvas context menu.
+/// every panel, wherever the dock puts the canvas, so the canvas shows
+/// the preview from the next pass on; see [`crate::app`].
 pub fn update_preview(ctx: &egui::Context, editor: &mut Editor) {
     let pass = ctx.cumulative_pass_nr();
     let hovered = ctx.data(|d| d.get_temp::<u64>(hover_id())) == Some(pass);

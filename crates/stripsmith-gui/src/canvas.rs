@@ -252,10 +252,6 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     {
         interact::drop_field(ui, &mapping, editor, pos, &drag.field);
     }
-    // After the toolbar, the outline and the context menu, which mark the
-    // auto layout hover.
-    auto_layout::update_preview(ui.ctx(), editor);
-
     paint_label(&painter, &mapping, editor, &p);
     paint_overlays(&painter, &mapping, editor, &p);
     if !issue_tooltip(&response, &mapping, editor) {

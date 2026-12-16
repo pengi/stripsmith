@@ -33,9 +33,6 @@ use crate::resolved;
 use crate::state::{Editor, round_mm};
 use crate::theme;
 
-/// Width of the inspector panel, points.
-pub const WIDTH: f32 = 304.0;
-
 #[derive(Debug, Clone, PartialEq)]
 enum Buffered {
     Num(f64),

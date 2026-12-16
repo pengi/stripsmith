@@ -1,13 +1,15 @@
-//! The eframe application: panel layout, shortcuts, window title and close
-//! handling.
+//! The eframe application: fixed bars, the panel dock and the content of
+//! each panel, shortcuts, window title and close handling.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Frame, Key, KeyboardShortcut, Margin, Modifiers, Panel, ThemePreference, ViewportCommand,
+    self, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Panel, Rect, ThemePreference, Ui,
+    ViewportCommand, WidgetText,
 };
+use egui_dock::{TabStyle, TabViewer};
 use stripsmith_app::{Workspace, WorkspaceOptions};
 use stripsmith_model::{Cassette, DEFAULT_RESOLUTION, DeviceProfile, adapt_to_printer};
 
@@ -16,7 +18,8 @@ use crate::files::{self, Action, FileState, UNTITLED};
 use crate::from_printer::{self, Answer, PrinterView};
 use crate::mcp_host::McpHost;
 use crate::outline::{self, OutlineState};
-use crate::prefs::{self, McpPrefs, OutlinePrefs, Prefs};
+use crate::panels::{PanelKind, PanelLayout};
+use crate::prefs::{self, McpPrefs, Prefs};
 use crate::print_dialog::PrintDialog;
 use crate::printer_dialogs::ConfirmTapeDialog;
 use crate::printer_panel::{PanelAction, PrinterPanel};
@@ -24,8 +27,8 @@ use crate::settings::SettingsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View, template_cassette};
 use crate::toasts::{Level, Link};
 use crate::{
-    canvas, data_panel, field_drag, fields, inspector, print_dialog, printer_dialogs, products,
-    settings, theme, toolbar,
+    auto_layout, canvas, data_panel, field_drag, fields, inspector, print_dialog, printer_dialogs,
+    products, settings, theme, toolbar,
 };
 
 /// Start-up options.
@@ -60,6 +63,8 @@ pub struct StripsmithApp {
     pub mcp_prefs: McpPrefs,
     pub settings: SettingsState,
     pub outline: OutlineState,
+    /// Arrangement of the panels; persisted in the preferences.
+    pub panels: PanelLayout,
 }
 
 impl StripsmithApp {
@@ -119,7 +124,8 @@ impl StripsmithApp {
             mcp: McpHost::default(),
             mcp_prefs: options.prefs.mcp,
             settings: SettingsState::default(),
-            outline: OutlineState::new(options.prefs.outline),
+            outline: OutlineState::default(),
+            panels: options.prefs.panels,
         }
     }
 
@@ -228,10 +234,7 @@ impl StripsmithApp {
             recent: self.files.recent.clone(),
             printer: self.printers.selected.clone(),
             mcp: self.mcp_prefs.clone(),
-            outline: OutlinePrefs {
-                visible: self.outline.visible,
-                width: self.outline.width,
-            },
+            panels: self.panels.clone(),
         }
     }
 
@@ -335,6 +338,83 @@ impl StripsmithApp {
     }
 }
 
+/// Draws each panel's content into its dock tab.
+struct PanelViewer<'a> {
+    editor: &'a mut Editor,
+    outline: &'a mut OutlineState,
+    palette: theme::Palette,
+    /// Screen rectangle of the canvas, when its tab was drawn this pass.
+    canvas: Option<Rect>,
+}
+
+impl TabViewer for PanelViewer<'_> {
+    type Tab = PanelKind;
+
+    fn id(&mut self, tab: &mut PanelKind) -> Id {
+        Id::unique(("panel", *tab))
+    }
+
+    /// Returns the kind's icon and title; the canvas tab names the
+    /// template instead. egui_dock 0.23 hides a tab bar only with
+    /// `hidable_tab_bars`, which puts "Hide tab bar" in every tab's menu and
+    /// an unhide handle on the hidden leaf, so the canvas keeps its bar.
+    fn title(&mut self, tab: &mut PanelKind) -> WidgetText {
+        let kind = *tab;
+        let title = match kind {
+            PanelKind::Canvas => self.editor.display_name(),
+            _ => kind.title().to_owned(),
+        };
+        format!("{}  {title}", kind.icon()).into()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, tab: &mut PanelKind) {
+        match tab {
+            PanelKind::Canvas => {
+                self.canvas = Some(ui.max_rect());
+                canvas::show(ui, self.editor);
+            }
+            PanelKind::Layers => outline::show(ui, self.outline, self.editor),
+            PanelKind::Properties => inspector::show(ui, self.editor),
+            PanelKind::Data => data_panel::show(ui, self.editor),
+        }
+    }
+
+    fn is_closeable(&self, tab: &PanelKind) -> bool {
+        tab.is_closable()
+    }
+
+    fn allowed_in_windows(&self, tab: &mut PanelKind) -> bool {
+        tab.floats()
+    }
+
+    /// Keeps the margins of the former fixed panels; the canvas paints
+    /// its own background edge to edge.
+    fn tab_style_override(&self, tab: &PanelKind, global: &TabStyle) -> Option<TabStyle> {
+        let margin = match tab {
+            PanelKind::Canvas => Margin::ZERO,
+            PanelKind::Layers => Margin::symmetric(6, theme::PANEL_MARGIN),
+            PanelKind::Properties => Margin::same(theme::PANEL_MARGIN),
+            PanelKind::Data => Margin::symmetric(10, 0),
+        };
+        let mut style = global.clone();
+        style.tab_body.inner_margin = margin;
+        if *tab == PanelKind::Canvas {
+            style.tab_body.bg_fill = self.palette.canvas;
+        }
+        Some(style)
+    }
+
+    fn clear_background(&self, tab: &PanelKind) -> bool {
+        *tab != PanelKind::Canvas
+    }
+
+    /// Panels scroll inside themselves (outline, inspector, data table)
+    /// or not at all (canvas, which pans).
+    fn scroll_bars(&self, _tab: &PanelKind) -> [bool; 2] {
+        [false, false]
+    }
+}
+
 impl eframe::App for StripsmithApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -387,6 +467,7 @@ impl eframe::App for StripsmithApp {
                     &mut self.files,
                     &mut self.theme,
                     &mut self.printers,
+                    &mut self.panels,
                 );
                 if out.print {
                     self.open_print_dialog();
@@ -417,33 +498,29 @@ impl eframe::App for StripsmithApp {
             .exact_size(theme::ICON_BUTTON + 18.0)
             .resizable(false)
             .frame(bar)
-            .show(ui, |ui| {
-                toolbar::palette(ui, &mut self.editor, &mut self.outline.visible)
-            });
-        if self.outline.visible {
-            // The default applies until egui holds the panel's state, so the
-            // stored width restores it on start.
-            let panel = Panel::left("outline")
-                .default_size(self.outline.width)
-                .size_range(outline::WIDTH_RANGE)
-                .frame(bar.inner_margin(Margin::symmetric(6, theme::PANEL_MARGIN)))
-                .show(ui, |ui| {
-                    outline::show(ui, &mut self.outline, &mut self.editor)
-                });
-            self.outline.width = panel.response.rect.width();
-        }
-        Panel::right("inspector")
-            .default_size(inspector::WIDTH)
-            .size_range(240.0..=440.0)
-            .frame(bar.inner_margin(Margin::same(theme::PANEL_MARGIN)))
-            .show(ui, |ui| inspector::show(ui, &mut self.editor));
-        data_panel::show(ui, &mut self.editor);
-        let canvas_rect = egui::CentralPanel::no_frame()
-            .show(ui, |ui| {
-                canvas::show(ui, &mut self.editor);
-            })
+            .show(ui, |ui| toolbar::palette(ui, &mut self.editor));
+        let style = theme::dock_style(ui.style(), &p);
+        let mut viewer = PanelViewer {
+            editor: &mut self.editor,
+            outline: &mut self.outline,
+            palette: p,
+            canvas: None,
+        };
+        let dock_rect = egui::CentralPanel::no_frame()
+            .show(ui, |ui| self.panels.show(ui, style, &mut viewer))
             .response
             .rect;
+        // Toasts float over the canvas; while another tab covers it, over
+        // the whole dock.
+        let canvas_rect = viewer.canvas.unwrap_or(dock_rect);
+        // Panels mark the auto layout hover in any order relative to the
+        // canvas, so the preview is decided once all of them ran and shows
+        // on the next pass.
+        let shown = self.editor.canvas.layout_preview.clone();
+        auto_layout::update_preview(&ctx, &mut self.editor);
+        if self.editor.canvas.layout_preview != shown {
+            ctx.request_repaint();
+        }
 
         files::show_dialogs(&ctx, &mut self.editor, &mut self.files);
         fields::show_rename_prompt(&ctx, &mut self.editor);

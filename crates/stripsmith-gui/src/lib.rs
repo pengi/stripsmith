@@ -1,6 +1,7 @@
 //! Label editor of stripsmith on eframe/egui.
 //!
-//! Modules: [`app`] (panels, shortcuts, window), [`state`] (editor state
+//! Modules: [`app`] (window, shortcuts, panel contents), [`panels`]
+//! (dockable panel layout), [`state`] (editor state
 //! over the shared `Workspace`), [`theme`] (design tokens, icon buttons),
 //! [`toolbar`] (toolbar, palette, status bar), [`canvas`] (preview,
 //! overlays), [`interact`] (pointer and keyboard on the canvas),
@@ -44,6 +45,7 @@ pub mod live;
 pub mod mapping;
 pub mod mcp_host;
 pub mod outline;
+pub mod panels;
 pub mod prefs;
 pub mod print_dialog;
 pub mod printer_dialogs;

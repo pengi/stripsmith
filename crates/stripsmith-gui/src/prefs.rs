@@ -1,13 +1,13 @@
 //! UI preferences kept across sessions through eframe persistence: theme,
 //! zoom mode, recently used files, the selected printer, the MCP
-//! endpoint settings and the outline panel.
+//! endpoint settings and the panel layout.
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui::ThemePreference;
 use serde::{Deserialize, Serialize};
 
-use crate::outline;
+use crate::panels::PanelLayout;
 
 /// Storage key of [`Prefs`].
 pub const KEY: &str = "stripsmith-prefs";
@@ -104,26 +104,6 @@ impl McpPrefs {
     }
 }
 
-/// View settings of the outline panel. Preferences of older versions
-/// load with the defaults for the keys they lack.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OutlinePrefs {
-    /// Shows the panel.
-    pub visible: bool,
-    /// Width of the panel, points.
-    pub width: f32,
-}
-
-impl Default for OutlinePrefs {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            width: outline::DEFAULT_WIDTH,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -134,7 +114,10 @@ pub struct Prefs {
     /// Printer selected last; the configured default when absent.
     pub printer: Option<String>,
     pub mcp: McpPrefs,
-    pub outline: OutlinePrefs,
+    /// Arrangement of the panels. Preferences of older versions, which
+    /// stored the outline's visibility and width instead, load with the
+    /// default layout.
+    pub panels: PanelLayout,
 }
 
 /// Moves `path` to the front of `recent`, dropping the oldest entries
@@ -147,7 +130,10 @@ pub fn push_recent(recent: &mut Vec<PathBuf>, path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use eframe::Storage;
+
     use super::*;
+    use crate::panels::PanelKind;
 
     #[test]
     fn recent_list_moves_to_front_and_caps() {
@@ -186,17 +172,28 @@ mod tests {
     }
 
     #[test]
-    fn outline_shows_without_stored_setting() {
-        let p: Prefs = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
-        assert!(p.outline.visible);
-        let p: Prefs = serde_json::from_str(r#"{"outline":{"visible":false}}"#).unwrap();
-        assert_eq!(
-            p.outline,
-            OutlinePrefs {
-                visible: false,
-                width: outline::DEFAULT_WIDTH
-            }
-        );
+    fn old_prefs_load_the_default_layout() {
+        let p: Prefs =
+            serde_json::from_str(r#"{"theme":"dark","outline":{"visible":false,"width":250.0}}"#)
+                .unwrap();
+        assert_eq!(p.theme, ThemeChoice::Dark);
+        assert_eq!(p.panels, PanelLayout::default());
+    }
+
+    #[test]
+    fn broken_layout_loads_the_default_and_keeps_other_prefs() {
+        for panels in [
+            r#""{\"surfaces\":[]}""#,
+            r#""no json""#,
+            "42",
+            r#"{"a":[1]}"#,
+        ] {
+            let s = format!(r#"{{"theme":"light","panels":{panels},"printer":"p"}}"#);
+            let p: Prefs = serde_json::from_str(&s).unwrap();
+            assert_eq!(p.panels, PanelLayout::default(), "{panels}");
+            assert_eq!(p.theme, ThemeChoice::Light);
+            assert_eq!(p.printer.as_deref(), Some("p"));
+        }
     }
 
     #[test]
@@ -213,12 +210,50 @@ mod tests {
                 restrict_root: true,
                 root: Some(PathBuf::from("/labels")),
             },
-            outline: OutlinePrefs {
-                visible: false,
-                width: 250.0,
+            panels: {
+                let mut l = PanelLayout::default();
+                l.close(PanelKind::Data).unwrap();
+                l
             },
         };
         let s = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Prefs>(&s).unwrap(), p);
+        // eframe stores RON.
+        let mut storage = MemoryStorage::default();
+        eframe::set_value(&mut storage, KEY, &p);
+        assert_eq!(eframe::get_value::<Prefs>(&storage, KEY), Some(p));
+    }
+
+    #[test]
+    fn broken_layout_in_ron_keeps_other_prefs() {
+        let mut storage = MemoryStorage::default();
+        storage.set_string(
+            KEY,
+            r#"(theme: dark, panels: (surfaces: 1), recent: ["/a.strip"])"#.to_owned(),
+        );
+        let p = eframe::get_value::<Prefs>(&storage, KEY).unwrap();
+        assert_eq!(p.theme, ThemeChoice::Dark);
+        assert_eq!(p.recent, [PathBuf::from("/a.strip")]);
+        assert_eq!(p.panels, PanelLayout::default());
+    }
+
+    /// In-memory eframe storage, for the RON encoding of the preferences.
+    #[derive(Default)]
+    struct MemoryStorage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+
+        fn flush(&mut self) {}
     }
 }
