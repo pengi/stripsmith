@@ -3,10 +3,14 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
+use eframe::egui::mutex::RwLock;
 use eframe::egui::{self, Modifiers, PointerButton, Pos2, ThemePreference, Vec2, vec2};
-use egui_kittest::Harness;
+use eframe::egui_wgpu::{RenderState, Renderer, RendererOptions, wgpu};
 use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::wgpu::{WgpuTestRenderer, create_render_state, default_wgpu_setup};
+use egui_kittest::{Harness, LazyRenderer};
 use serde_json::json;
 use stripsmith_app::WorkspaceOptions;
 use stripsmith_gui::prefs::Prefs;
@@ -20,6 +24,65 @@ use stripsmith_model::{
 
 pub fn crates_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// GPU objects that every harness of the test process renders with.
+struct SharedGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    available_adapters: Vec<wgpu::Adapter>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    target_format: wgpu::TextureFormat,
+}
+
+/// Returns the GPU objects of this test process, created on first use with
+/// the adapter selection of egui_kittest's default renderer.
+///
+/// egui_kittest otherwise creates a wgpu instance per harness. Test threads
+/// that create Vulkan instances at the same time race inside the Vulkan
+/// loader (seen with libvulkan 1.3.275 and the NVIDIA ICD) and crash with
+/// SIGSEGV, so the process creates one instance only.
+fn shared_gpu() -> &'static SharedGpu {
+    static GPU: OnceLock<SharedGpu> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let RenderState {
+            instance,
+            adapter,
+            available_adapters,
+            device,
+            queue,
+            target_format,
+            renderer: _,
+        } = create_render_state(default_wgpu_setup(), RendererOptions::PREDICTABLE);
+        SharedGpu {
+            instance,
+            adapter,
+            available_adapters,
+            device,
+            queue,
+            target_format,
+        }
+    })
+}
+
+/// Returns a test renderer on the shared device. Each harness gets its own
+/// egui renderer, which holds the textures of its context.
+fn shared_renderer() -> WgpuTestRenderer {
+    let gpu = shared_gpu();
+    WgpuTestRenderer::from_render_state(RenderState {
+        instance: gpu.instance.clone(),
+        adapter: gpu.adapter.clone(),
+        available_adapters: gpu.available_adapters.clone(),
+        device: gpu.device.clone(),
+        queue: gpu.queue.clone(),
+        target_format: gpu.target_format,
+        renderer: Arc::new(RwLock::new(Renderer::new(
+            &gpu.device,
+            gpu.target_format,
+            RendererOptions::PREDICTABLE,
+        ))),
+    })
 }
 
 /// Returns the app with `path` open (`None`: a new document), fonts from
@@ -95,6 +158,9 @@ fn harness_opts(
         // frames to settle their column widths.
         .with_max_steps(12)
         .with_theme(harness_theme)
+        // Lazy like the default renderer: tests that never render do not
+        // touch the GPU.
+        .renderer(LazyRenderer::new(shared_renderer))
         .build_eframe(move |cc| StripsmithApp::new(&cc.egui_ctx, options));
     // The built-in catalogue without the user's `tapes.toml`, so tape
     // selectors show the same products on every machine.
