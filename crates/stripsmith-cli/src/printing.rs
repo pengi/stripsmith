@@ -85,10 +85,7 @@ pub fn printers(cmd: PrintersCmd) -> Result<(), AppError> {
             }
             let found = stripsmith_app::discover(Duration::from_secs_f64(timeout))?;
             for p in &found {
-                println!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    p.name, p.host, p.port, p.service, p.uri
-                );
+                println!("{}\t{}\t{}", p.name, p.host, p.uri);
             }
             if found.is_empty() {
                 eprintln!("[discover warning]: Missing printers: none answered within the timeout");

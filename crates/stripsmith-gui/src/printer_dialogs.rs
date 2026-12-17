@@ -384,10 +384,7 @@ fn add_dialog(ctx: &egui::Context, d: &mut AddPrinterDialog) -> bool {
                                     egui::Button::selectable(selected, &f.name)
                                         .shortcut_text(RichText::new(&f.uri).small()),
                                 )
-                                .on_hover_text(format!(
-                                    "{} ({}, port {})",
-                                    f.host, f.service, f.port
-                                ))
+                                .on_hover_text(&f.host)
                                 .clicked()
                             {
                                 d.pick(f);

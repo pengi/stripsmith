@@ -51,7 +51,7 @@ Add the printer once. The name is free; the address is the printer's host name o
 stripsmith printers add p750w tcp://<printer-address> --default
 ```
 
-Adding probes the printer and stores the model it reports; `--device <id>` sets the model instead, e.g. for a printer that is off. `stripsmith printers discover` browses mDNS for printers. Configured printers appear in the print dialog of the editor.
+Adding probes the printer and stores the model it reports; `--device <id>` sets the model instead, e.g. for a printer that is off. `stripsmith printers discover` browses mDNS for printers and prints one tab-separated line each: name, host, URI. Configured printers appear in the print dialog of the editor.
 
 Print one label per data row, then feed and cut:
 
