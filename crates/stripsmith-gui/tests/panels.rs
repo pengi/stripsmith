@@ -767,3 +767,33 @@ fn long_combo_value_keeps_the_width() {
     let width = weight.rect().width();
     assert!((width - 112.0).abs() < 0.5, "{width}");
 }
+
+/// Counts the family rows the open selector shows.
+fn visible_family_rows(h: &Harness<'_, StripsmithApp>) -> usize {
+    ["sans-serif", "serif", "monospace", "DejaVu Sans", "Inter"]
+        .iter()
+        .filter(|name| h.query_by_label(name).is_some())
+        .count()
+}
+
+#[test]
+fn font_list_grows_back_when_the_search_is_cleared() {
+    let mut h = harness_fonts(
+        Some(crates_dir().join("stripsmith-bundle/tests/fixtures/sample.strip")),
+        ThemePreference::Light,
+        vec![ui_fonts_dir()],
+    );
+    open_font_selector(&mut h);
+    let full = visible_family_rows(&h);
+    assert_eq!(full, 5, "all rows fit the list");
+
+    h.get_by_label_contains("Search fonts").type_text("inter");
+    h.run();
+    assert_eq!(visible_family_rows(&h), 1);
+
+    for _ in 0.."inter".len() {
+        h.key_press(egui::Key::Backspace);
+    }
+    h.run();
+    assert_eq!(visible_family_rows(&h), full, "list grows back");
+}

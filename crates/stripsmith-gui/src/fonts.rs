@@ -346,8 +346,12 @@ fn selector_popup(
     );
     let mut picked = None;
     let current_lower = current.family.to_lowercase();
+    // The popup area keeps its previous size, which caps the list's available
+    // height; an explicit height lets the list grow back after a search.
+    let list_height = (rows.len() as f32 * ROW_HEIGHT).min(LIST_HEIGHT);
     ScrollArea::vertical()
-        .max_height(LIST_HEIGHT)
+        .min_scrolled_height(list_height)
+        .max_height(list_height)
         .auto_shrink([false, true])
         .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
