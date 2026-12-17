@@ -12,6 +12,7 @@ use stripsmith_model::{Bounds, Severity, validate};
 use stripsmith_render::PreviewOptions;
 
 use crate::auto_layout::{self, Preview};
+use crate::canvas_text::{self, TextSession};
 use crate::data_panel::row_hash;
 use crate::field_drag::FieldDrag;
 use crate::interact::{self, Drag, DragKind, Handle};
@@ -69,10 +70,21 @@ impl PreviewCache {
     }
 }
 
+/// Pointer or keyboard interaction of the canvas in progress; at most one
+/// runs at a time.
+#[derive(Debug, Default)]
+pub(crate) enum Mode {
+    #[default]
+    Idle,
+    Drag(Drag),
+    /// The content of a text element is edited in a field on the canvas.
+    EditText(TextSession),
+}
+
 /// Interaction state of the canvas between frames.
 #[derive(Debug, Default)]
 pub struct CanvasState {
-    pub(crate) drag: Option<Drag>,
+    pub(crate) mode: Mode,
     /// Placement of the label in the last frame; tests and the toolbar's
     /// fit button read it.
     pub mapping: Option<Mapping>,
@@ -90,17 +102,87 @@ pub struct CanvasState {
 }
 
 impl CanvasState {
+    /// Returns the drag in progress.
+    pub(crate) fn drag(&self) -> Option<&Drag> {
+        match &self.mode {
+            Mode::Drag(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Starts `drag`, replacing the idle mode.
+    pub(crate) fn start_drag(&mut self, drag: Drag) {
+        self.mode = Mode::Drag(drag);
+    }
+
+    /// Removes the drag in progress and returns it; other modes stay.
+    pub(crate) fn take_drag(&mut self) -> Option<Drag> {
+        match std::mem::take(&mut self.mode) {
+            Mode::Drag(d) => Some(d),
+            other => {
+                self.mode = other;
+                None
+            }
+        }
+    }
+
+    /// Returns the text editing session in progress.
+    pub fn text(&self) -> Option<&TextSession> {
+        match &self.mode {
+            Mode::EditText(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn text_mut(&mut self) -> Option<&mut TextSession> {
+        match &mut self.mode {
+            Mode::EditText(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn start_text(&mut self, session: TextSession) {
+        self.mode = Mode::EditText(session);
+    }
+
+    /// Removes the text editing session in progress and returns it; other
+    /// modes stay.
+    pub(crate) fn take_text(&mut self) -> Option<TextSession> {
+        match std::mem::take(&mut self.mode) {
+            Mode::EditText(s) => Some(s),
+            other => {
+                self.mode = other;
+                None
+            }
+        }
+    }
+
+    /// Returns whether the content of a text element is edited on the
+    /// canvas.
+    pub fn is_editing_text(&self) -> bool {
+        matches!(self.mode, Mode::EditText(_))
+    }
+
     /// Returns whether a drag that changes bounds, creates an element or
     /// selects by rubber band is in progress.
     pub fn is_dragging(&self) -> bool {
-        self.drag
-            .as_ref()
+        self.drag()
             .is_some_and(|d| !matches!(d.kind, DragKind::Pan | DragKind::Blocked))
+    }
+
+    /// Returns whether the canvas shows a draft render instead of the
+    /// document's preview: during a drag that changes bounds and while
+    /// text is edited.
+    pub fn shows_draft(&self) -> bool {
+        self.is_editing_text()
+            || self
+                .drag()
+                .is_some_and(|d| matches!(d.kind, DragKind::Move | DragKind::Resize(_)))
     }
 
     /// Returns the snap guides of the drag in progress, mm.
     pub fn guides(&self) -> Option<&crate::snap::Guides> {
-        self.drag.as_ref().map(|d| &d.guides)
+        self.drag().map(|d| &d.guides)
     }
 }
 
@@ -204,6 +286,8 @@ pub fn fit_zoom(layout: &LabelLayout, rect: Rect) -> f32 {
 
 /// Shows the canvas in the remaining space of `ui`.
 pub fn show(ui: &mut Ui, editor: &mut Editor) {
+    // Before the preview refresh, so a commit shows in this frame.
+    canvas_text::before_input(ui, editor);
     refresh_preview(ui.ctx(), editor);
     let p = theme::current(ui);
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -251,7 +335,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     editor.canvas.mapping = Some(mapping);
 
     interact::pointer(ui, &response, &mapping, editor);
-    interact::keyboard(ui, editor);
+    interact::keyboard(ui, &response, editor);
     if let Some(drag) = response.dnd_release_payload::<FieldDrag>()
         && let Some(pos) = ui.ctx().pointer_latest_pos()
     {
@@ -259,6 +343,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     }
     paint_label(&painter, &mapping, editor, &p);
     paint_overlays(&painter, &mapping, editor, &p);
+    canvas_text::show(ui, &mapping, editor, rect);
     if !issue_tooltip(&response, &mapping, editor) {
         layout_hint(&response, &mapping, editor);
     }
@@ -267,7 +352,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
 /// Shows the issues of the topmost element with an error under the
 /// pointer as a tooltip. Returns whether it shows.
 fn issue_tooltip(response: &egui::Response, mapping: &Mapping, editor: &Editor) -> bool {
-    if editor.canvas.drag.is_some() {
+    if editor.canvas.drag().is_some() || editor.canvas.is_editing_text() {
         return false;
     }
     let Some(pos) = response.hover_pos() else {
@@ -297,7 +382,7 @@ fn issue_tooltip(response: &egui::Response, mapping: &Mapping, editor: &Editor) 
 /// auto-layout parent places it. Shows while hovering it selected and
 /// during a refused drag.
 fn layout_hint(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
-    let id = match editor.canvas.drag.as_ref() {
+    let id = match editor.canvas.drag() {
         Some(d) if d.kind == DragKind::Blocked => d.original.first().map(|(id, _)| id.clone()),
         Some(_) => None,
         None => response
@@ -316,14 +401,14 @@ fn layout_hint(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
     ));
 }
 
-/// Returns the box of element `id` as painted: during a drag with a live
-/// render, as the draft laid it out.
-fn painted_bounds(editor: &Editor, id: &str) -> Option<Bounds> {
+/// Returns the box of element `id` as painted: with a live render of a
+/// drag or a text edit, as the draft laid it out.
+pub(crate) fn painted_bounds(editor: &Editor, id: &str) -> Option<Bounds> {
     editor
         .live
         .resolved
         .as_ref()
-        .filter(|_| editor.canvas.is_dragging())
+        .filter(|_| editor.canvas.shows_draft())
         .and_then(|r| r.bounds(id))
         .or_else(|| editor.bounds(id))
 }
@@ -388,9 +473,10 @@ fn full_uv() -> Rect {
 }
 
 fn paint_label(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &theme::Palette) {
-    // A live draft render replaces the preview while a drag runs; its
-    // length may differ from the document's (automatic length).
-    if editor.canvas.is_dragging()
+    // A live draft render replaces the preview while a drag or a text
+    // edit runs; its length may differ from the document's (automatic
+    // length).
+    if editor.canvas.shows_draft()
         && let Some((tex, layout)) = &editor.live.texture
     {
         let img = Rect::from_min_size(mapping.origin, layout.size() * mapping.scale);
@@ -440,8 +526,7 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
     let template = editor.template();
     let drag = editor
         .canvas
-        .drag
-        .as_ref()
+        .drag()
         .filter(|d| !matches!(d.kind, DragKind::Pan | DragKind::Blocked));
     let moving: Vec<&str> = drag
         .map(|d| d.original.iter().map(|(id, _)| id.as_str()).collect())
@@ -497,7 +582,9 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
             {
                 bounds_stroke(painter, mapping.bounds_rect(&f), Stroke::new(1.0, p.accent));
             }
-            paint_selection(painter, mapping, editor, accent, true);
+            // Handles would start a resize that ends the text edit.
+            let handles = !editor.canvas.is_editing_text();
+            paint_selection(painter, mapping, editor, accent, handles);
             layout_overlay::paint(painter, mapping, editor, p);
             auto_layout::paint(painter, mapping, editor, p);
         }
@@ -553,7 +640,7 @@ fn paint_selection(
         }
     }
     for id in &editor.selection {
-        if let Some(f) = editor.bounds(id) {
+        if let Some(f) = painted_bounds(editor, id) {
             bounds_stroke(painter, mapping.bounds_rect(&f), accent);
         }
     }

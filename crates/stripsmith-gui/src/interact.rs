@@ -6,15 +6,18 @@
 //! ([`click_target`]): the first click on nested content selects the
 //! top-level frame, the next the frame's child under the pointer, and
 //! clicks on the content of a selected element's siblings select those
-//! siblings. A double-click goes one level down ([`double_click_target`]).
+//! siblings. A double-click goes one level down ([`double_click_target`]);
+//! on a text it already selected it opens the text field
+//! ([`crate::canvas_text`]), as Enter does with one text selected.
 //! Shift adds to or removes from the selection by the same rule; Ctrl (Cmd
 //! on macOS) selects the deepest element under the pointer. Alt keeps its
 //! meaning in drags (no snapping, creation from the centre).
 
-use eframe::egui::{self, CursorIcon, Event, Key, PointerButton, Pos2, Rect, Ui, pos2};
+use eframe::egui::{self, CursorIcon, Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, pos2};
 use stripsmith_model::{Bounds, Command, LineDirection, SizeRule, floor_mm};
 
 use crate::actions::{self, EditAction};
+use crate::canvas_text;
 use crate::clipboard;
 use crate::field_drag;
 use crate::live;
@@ -251,18 +254,25 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
     });
     let space = space && !ui.ctx().egui_wants_keyboard_input();
 
+    // Pointer use on the canvas is a click outside the text field.
+    if response.drag_started() || response.clicked() || response.secondary_clicked() {
+        canvas_text::commit(editor);
+    }
+
     if response.drag_started_by(PointerButton::Middle)
         || (response.drag_started_by(PointerButton::Primary) && space)
     {
-        editor.canvas.drag = Some(Drag::new(DragKind::Pan, press_origin.unwrap_or_default()));
+        let drag = Drag::new(DragKind::Pan, press_origin.unwrap_or_default());
+        editor.canvas.start_drag(drag);
     } else if response.drag_started_by(PointerButton::Primary) {
         let origin = press_origin
             .or_else(|| response.interact_pointer_pos())
             .unwrap_or_default();
-        editor.canvas.drag = Some(start_drag(mapping, editor, origin, shift, alt, deep));
+        let drag = start_drag(mapping, editor, origin, shift, alt, deep);
+        editor.canvas.start_drag(drag);
     }
 
-    if let Some(mut drag) = editor.canvas.drag.take() {
+    if let Some(mut drag) = editor.canvas.take_drag() {
         if escape {
             if drag.kind == DragKind::Marquee {
                 editor.selection = drag.base_selection;
@@ -281,7 +291,7 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
         if response.drag_stopped() {
             finish_drag(drag, mapping, editor);
         } else {
-            editor.canvas.drag = Some(drag);
+            editor.canvas.start_drag(drag);
         }
     }
 
@@ -299,8 +309,13 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
                         Some((p, b)) if p < pass => b,
                         _ => editor.selection.clone(),
                     };
-                    let target = double_click_target(editor.template(), &base, &hit);
+                    let t = editor.template();
+                    let target = double_click_target(t, &base, &hit);
+                    let edit = opens_text_field(t, &base, &target);
                     editor.select(&target, false);
+                    if edit {
+                        canvas_text::open(ui.ctx(), editor, &target);
+                    }
                 }
                 Some(hit) => {
                     editor.canvas.click_base = Some((pass, editor.selection.clone()));
@@ -334,7 +349,7 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
     editor.canvas.hover_target = response
         .hover_pos()
         .filter(|_| {
-            editor.tool == Tool::Select && editor.canvas.drag.is_none() && !any_down && !space
+            editor.tool == Tool::Select && editor.canvas.drag().is_none() && !any_down && !space
         })
         .and_then(|pos| element_at(mapping, editor, pos))
         .map(|hit| {
@@ -347,6 +362,15 @@ pub fn pointer(ui: &Ui, response: &egui::Response, mapping: &Mapping, editor: &m
         .filter(|id| !editor.is_selected(id));
 
     cursor_feedback(ui, response, mapping, editor, space);
+}
+
+/// Returns whether a double-click that selects `target`, from the
+/// selection `base` before its first click, opens the text field: on a
+/// text that was selected already, or on a top-level text the first
+/// click selected. A double-click that enters a frame only selects.
+fn opens_text_field(t: &stripsmith_model::Template, base: &[String], target: &str) -> bool {
+    let top_level = t.location(target).is_ok_and(|l| l.parent.is_none());
+    canvas_text::is_text(t, target) && (top_level || base.iter().any(|s| s == target))
 }
 
 /// Returns whether `hit` or one of its frames is selected.
@@ -366,7 +390,7 @@ fn cursor_feedback(
     let Some(pos) = response.hover_pos() else {
         return;
     };
-    let icon = match editor.canvas.drag.as_ref().map(|d| d.kind) {
+    let icon = match editor.canvas.drag().map(|d| d.kind) {
         Some(DragKind::Pan) => Some(CursorIcon::Grabbing),
         Some(DragKind::Resize(h)) => Some(h.cursor()),
         Some(DragKind::Move) => Some(CursorIcon::Move),
@@ -701,9 +725,25 @@ pub fn drop_field(ui: &Ui, mapping: &Mapping, editor: &mut Editor, pos: Pos2, fi
 }
 
 /// Handles the canvas keyboard shortcuts: nudge, delete, rotate, z-order,
-/// duplicate, clipboard, select all and Escape.
-pub fn keyboard(ui: &Ui, editor: &mut Editor) {
-    if ui.ctx().egui_wants_keyboard_input() || editor.canvas.is_dragging() {
+/// duplicate, clipboard, select all, Escape, and Enter, which opens the
+/// text field of the one selected text while the pointer is on the
+/// canvas.
+pub fn keyboard(ui: &Ui, response: &egui::Response, editor: &mut Editor) {
+    if ui.ctx().egui_wants_keyboard_input()
+        || editor.canvas.is_dragging()
+        || editor.canvas.is_editing_text()
+    {
+        return;
+    }
+    if (response.hovered() || response.has_focus())
+        && let [id] = editor.selection.as_slice()
+        && canvas_text::is_text(editor.template(), id)
+        && ui.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(Modifiers::NONE, Key::Enter))
+        })
+    {
+        let id = id.clone();
+        canvas_text::open(ui.ctx(), editor, &id);
         return;
     }
     let events = ui.input(|i| i.events.clone());

@@ -456,16 +456,27 @@ impl Editor {
         self.apply_ids(commands).is_some()
     }
 
+    /// Applies commands like [`Editor::apply`] as one undo step labelled
+    /// `label` in the undo and redo menus.
+    pub fn apply_labelled(&mut self, label: &str, commands: Vec<Command>) -> bool {
+        self.apply_with(Some(label), commands).is_some()
+    }
+
     /// Applies commands as one undo step like [`Editor::apply`]; returns
     /// the ids of elements the commands added, `None` on failure or
     /// without commands. Layout-derived values the commands leave out
     /// come from the layout of the shown data row, so elements keep the
     /// place the canvas shows.
     pub fn apply_ids(&mut self, commands: Vec<Command>) -> Option<Vec<String>> {
+        self.apply_with(None, commands)
+    }
+
+    fn apply_with(&mut self, label: Option<&str>, commands: Vec<Command>) -> Option<Vec<String>> {
         if commands.is_empty() {
             return None;
         }
         let options = ApplyOptions {
+            label: label.map(str::to_owned),
             row: Some(self.data.selected_data()),
             ..ApplyOptions::default()
         };
@@ -482,9 +493,10 @@ impl Editor {
         }
     }
 
-    /// Applies inspector edits still in progress, so saving, undo and
-    /// document switches see them.
+    /// Applies inspector and canvas text edits still in progress, so
+    /// saving, undo and document switches see them.
     pub fn commit_pending(&mut self) {
+        crate::canvas_text::commit(self);
         for cmd in self.inspector.take_all() {
             self.apply(vec![cmd]);
         }

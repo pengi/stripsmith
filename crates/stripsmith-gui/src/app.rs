@@ -27,8 +27,8 @@ use crate::settings::SettingsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View, template_cassette};
 use crate::toasts::{Level, Link};
 use crate::{
-    auto_layout, canvas, data_panel, field_drag, fields, fonts, inspector, print_dialog,
-    printer_dialogs, products, settings, template_panels, theme, toolbar,
+    auto_layout, canvas, canvas_text, data_panel, field_drag, fields, fonts, inspector,
+    print_dialog, printer_dialogs, products, settings, template_panels, theme, toolbar,
 };
 
 /// Start-up options.
@@ -281,7 +281,10 @@ impl StripsmithApp {
             files::request(ctx, &mut self.editor, &mut self.files, Action::New);
         }
         // Text fields keep their own undo.
-        if ctx.egui_wants_keyboard_input() || self.editor.canvas.is_dragging() {
+        if ctx.egui_wants_keyboard_input()
+            || self.editor.canvas.is_dragging()
+            || self.editor.canvas.is_editing_text()
+        {
             return;
         }
         let (redo, undo) = ctx.input_mut(|i| {
@@ -520,6 +523,11 @@ impl eframe::App for StripsmithApp {
         // Toasts float over the canvas; while another tab covers it, over
         // the whole dock.
         let canvas_rect = viewer.canvas.unwrap_or(dock_rect);
+        // A text field on a canvas that was not drawn this pass cannot
+        // keep focus; its session ends like a click elsewhere.
+        if viewer.canvas.is_none() {
+            canvas_text::commit(&mut self.editor);
+        }
         // After every panel: an edit buffered in a panel that was not
         // drawn this pass ends here.
         inspector::finish_pass(&mut self.editor);

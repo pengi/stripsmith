@@ -31,6 +31,7 @@ pub mod actions;
 pub mod app;
 pub mod auto_layout;
 pub mod canvas;
+pub mod canvas_text;
 pub mod clipboard;
 pub mod data_panel;
 pub mod field_drag;

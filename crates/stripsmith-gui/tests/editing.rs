@@ -1,6 +1,6 @@
 //! Editing tests on egui_kittest: element creation from the palette,
-//! inspector edits, snapping, rubber band, arrange actions, clipboard and
-//! field renames.
+//! inspector edits, snapping, rubber band, arrange actions, clipboard,
+//! field renames and text editing on the canvas.
 
 mod common;
 
@@ -12,7 +12,7 @@ use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::tools::Tool;
 use stripsmith_model::{
     Arrangement, Bounds, Command, Element, ElementKind, FrameProps, LineDirection, MaterialType,
-    Point, Rotation, Stroke, Symbology, WhenMissing,
+    Point, Rotation, Stroke, Symbology, TextProps, WhenMissing,
 };
 
 fn element_ids(h: &Harness<'_, StripsmithApp>) -> Vec<String> {
@@ -580,4 +580,310 @@ fn resolution_dropdown_sets_dpi() {
         last.contains("SetMedia") && last.contains("resolution: 180"),
         "{last}"
     );
+}
+
+/// Returns a new 12 mm document with top-level text `text-1` "Hello" at
+/// (5, 1) and frame `group-1` at (30, 1) holding text `text-2` "Inner".
+fn texts() -> Harness<'static, StripsmithApp> {
+    let mut h = harness_with(None, ThemePreference::Light);
+    let text = |id: &str, b: [f64; 4], content: &str| {
+        free(
+            id,
+            b,
+            ElementKind::Text(TextProps {
+                content: content.into(),
+                ..TextProps::default()
+            }),
+        )
+    };
+    let editor = &mut h.state_mut().editor;
+    assert!(editor.apply(vec![
+        set_length(60.0),
+        Command::InsertElement {
+            parent: None,
+            index: None,
+            element: Element::Free(text("text-1", [5.0, 1.0, 20.0, 6.0], "Hello")),
+        },
+        Command::InsertElement {
+            parent: None,
+            index: None,
+            element: Element::Free(group(
+                "group-1",
+                [30.0, 1.0, 20.0, 6.0],
+                vec![text("text-2", [1.0, 1.0, 15.0, 4.0], "Inner")],
+            )),
+        },
+    ]));
+    editor.view.fit_pending = true;
+    h.run();
+    h
+}
+
+/// Clicks twice at `pos` within egui's double-click delay.
+fn double_click(h: &mut Harness<'_, StripsmithApp>, pos: egui::Pos2) {
+    // A harness step advances the clock by a second.
+    h.ctx
+        .options_mut(|o| o.input_options.max_double_click_delay = 1.5);
+    h.hover_at(pos);
+    h.run();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        h.step();
+    }
+    h.run();
+    h.ctx
+        .options_mut(|o| o.input_options.max_double_click_delay = 0.3);
+}
+
+/// Returns the id and typed text of the canvas text session.
+fn session(h: &Harness<'_, StripsmithApp>) -> Option<(String, String)> {
+    h.state()
+        .editor
+        .canvas
+        .text()
+        .map(|s| (s.id.clone(), s.text.clone()))
+}
+
+fn content(h: &Harness<'_, StripsmithApp>, id: &str) -> String {
+    match &h.state().editor.template().node(id).unwrap().kind {
+        ElementKind::Text(t) => t.content.clone(),
+        _ => panic!("text element {id}"),
+    }
+}
+
+fn type_text(h: &mut Harness<'_, StripsmithApp>, text: &str) {
+    h.event(egui::Event::Text(text.into()));
+    h.run();
+}
+
+fn undo_label(h: &Harness<'_, StripsmithApp>) -> Option<String> {
+    h.state().editor.info().undo_label
+}
+
+/// Selects text-1 with a click and opens its field with a double-click.
+fn edit_hello(h: &mut Harness<'_, StripsmithApp>) {
+    let pos = center_of(h, "text-1");
+    click(h, pos, Modifiers::NONE);
+    assert_eq!(h.state().editor.selection, ["text-1"]);
+    double_click(h, pos);
+    let shown = content(h, "text-1");
+    assert_eq!(session(h), Some(("text-1".into(), shown)));
+}
+
+#[test]
+fn double_click_on_selected_text_edits_it_on_the_canvas() {
+    let mut h = texts();
+    edit_hello(&mut h);
+    let field = h.get_by_label(stripsmith_gui::canvas_text::FIELD_LABEL);
+    assert!(field.accesskit_node().is_focused());
+    // The field sits below the element's box.
+    let mapping = h.state().editor.canvas.mapping.unwrap();
+    let below = mapping.bounds_rect(&bounds_of(&h, "text-1")).bottom();
+    let field_top = field.rect().min.y;
+    assert!(field_top >= below, "{field_top} vs {below}");
+
+    let steps = undo_len(&h);
+    // The live gate compares the measured render time with LIVE_LIMIT_MS,
+    // on either side of it in debug builds; pin the measurement.
+    h.state_mut().editor.preview.render_ms = Some(0.0);
+    // All text is selected on open; typing replaces it.
+    type_text(&mut h, "World");
+    assert_eq!(session(&h), Some(("text-1".into(), "World".into())));
+    assert!(
+        h.state().editor.live.is_showing(),
+        "live render of typed text"
+    );
+    assert_eq!(content(&h, "text-1"), "Hello");
+    assert_eq!(undo_len(&h), steps);
+
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(session(&h), None);
+    assert_eq!(content(&h, "text-1"), "World");
+    assert_eq!(undo_len(&h), steps + 1);
+    assert_eq!(undo_label(&h).as_deref(), Some("Edit text"));
+    assert!(!h.state().editor.live.is_showing());
+    // Enter ended the session only; it did not open it again.
+    assert_eq!(h.state().editor.selection, ["text-1"]);
+}
+
+#[test]
+fn shift_enter_inserts_a_line_break() {
+    let mut h = texts();
+    edit_hello(&mut h);
+    type_text(&mut h, "a");
+    h.key_press_modifiers(Modifiers::SHIFT, egui::Key::Enter);
+    h.run();
+    type_text(&mut h, "b");
+    assert_eq!(session(&h), Some(("text-1".into(), "a\nb".into())));
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(content(&h, "text-1"), "a\nb");
+}
+
+#[test]
+fn escape_restores_the_text_without_an_undo_step() {
+    let mut h = texts();
+    let steps = undo_len(&h);
+    edit_hello(&mut h);
+    type_text(&mut h, "Gone");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert_eq!(session(&h), None);
+    assert_eq!(content(&h, "text-1"), "Hello");
+    assert_eq!(undo_len(&h), steps);
+    // The canvas did not also read Esc as "clear selection".
+    assert_eq!(h.state().editor.selection, ["text-1"]);
+}
+
+#[test]
+fn canvas_keys_do_not_act_while_editing() {
+    let mut h = texts();
+    let steps = undo_len(&h);
+    edit_hello(&mut h);
+    let before = bounds_of(&h, "text-1");
+    for key in [egui::Key::Delete, egui::Key::ArrowRight, egui::Key::R] {
+        h.key_press(key);
+        h.run();
+    }
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+    h.run();
+    assert!(session(&h).is_some());
+    assert_eq!(bounds_of(&h, "text-1"), before);
+    assert_eq!(undo_len(&h), steps);
+}
+
+#[test]
+fn click_outside_the_field_commits() {
+    let mut h = texts();
+    edit_hello(&mut h);
+    type_text(&mut h, "Clicked");
+    let mapping = h.state().editor.canvas.mapping.unwrap();
+    let empty = mapping.image_rect().right_bottom() + vec2(20.0, 20.0);
+    click(&mut h, empty, Modifiers::NONE);
+    assert_eq!(session(&h), None);
+    assert_eq!(content(&h, "text-1"), "Clicked");
+    assert_eq!(undo_label(&h).as_deref(), Some("Edit text"));
+}
+
+#[test]
+fn double_click_on_a_frame_child_selects_it_without_editing() {
+    let mut h = texts();
+    let inner = center_of(&h, "text-2");
+    // From nothing, the double-click goes one level into the frame.
+    double_click(&mut h, inner);
+    assert_eq!(h.state().editor.selection, ["text-2"]);
+    assert_eq!(session(&h), None);
+    // On the selected child it edits.
+    double_click(&mut h, inner);
+    assert_eq!(session(&h), Some(("text-2".into(), "Inner".into())));
+}
+
+#[test]
+fn double_click_on_unselected_top_level_text_edits_it() {
+    let mut h = texts();
+    let pos = center_of(&h, "text-1");
+    double_click(&mut h, pos);
+    assert_eq!(h.state().editor.selection, ["text-1"]);
+    assert_eq!(session(&h), Some(("text-1".into(), "Hello".into())));
+}
+
+#[test]
+fn enter_opens_the_field_of_the_selected_text() {
+    let mut h = texts();
+    let pos = center_of(&h, "text-1");
+    click(&mut h, pos, Modifiers::NONE);
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(session(&h), Some(("text-1".into(), "Hello".into())));
+    // Unchanged text commits nothing.
+    let steps = undo_len(&h);
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(session(&h), None);
+    assert_eq!(undo_len(&h), steps);
+
+    // Not with a frame selected.
+    let frame = center_of(&h, "group-1");
+    click(&mut h, frame, Modifiers::NONE);
+    assert_eq!(h.state().editor.selection, ["group-1"]);
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(session(&h), None);
+}
+
+#[test]
+fn outside_change_ends_the_session() {
+    let mut h = texts();
+    edit_hello(&mut h);
+    type_text(&mut h, "Typed");
+    // Another client (MCP) moves the element: the typed text commits.
+    let steps = undo_len(&h);
+    {
+        let e = &h.state().editor;
+        let mut ws = e.ws();
+        ws.apply(
+            &e.doc,
+            vec![Command::SetPosition {
+                id: "text-1".into(),
+                position: Point::new(6.0, 1.0),
+            }],
+        )
+        .unwrap();
+    }
+    h.run();
+    assert_eq!(session(&h), None);
+    assert_eq!(content(&h, "text-1"), "Typed");
+    assert_eq!(position_of(&h, "text-1"), Point::new(6.0, 1.0));
+    assert_eq!(undo_len(&h), steps + 2);
+
+    // Another client removes the element: the session ends without a
+    // command or an error.
+    edit_hello(&mut h);
+    type_text(&mut h, "Lost");
+    {
+        let e = &h.state().editor;
+        let mut ws = e.ws();
+        ws.apply(
+            &e.doc,
+            vec![Command::RemoveElement {
+                id: "text-1".into(),
+            }],
+        )
+        .unwrap();
+    }
+    let steps = undo_len(&h);
+    h.run();
+    assert_eq!(session(&h), None);
+    assert_eq!(undo_len(&h), steps);
+    assert!(h.state().editor.template().node("text-1").is_none());
+}
+
+#[test]
+fn double_click_while_editing_commits_and_opens_again() {
+    let mut h = texts();
+    edit_hello(&mut h);
+    type_text(&mut h, "One");
+    let pos = center_of(&h, "text-1");
+    double_click(&mut h, pos);
+    assert_eq!(content(&h, "text-1"), "One");
+    // The new session stays open, its field focused.
+    h.run();
+    assert_eq!(session(&h), Some(("text-1".into(), "One".into())));
+    assert!(
+        h.get_by_label(stripsmith_gui::canvas_text::FIELD_LABEL)
+            .accesskit_node()
+            .is_focused()
+    );
+    type_text(&mut h, "Two");
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(content(&h, "text-1"), "Two");
 }
