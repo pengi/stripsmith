@@ -94,6 +94,10 @@ fn other_rgb(name: &str) -> Option<[u8; 3]> {
     })
 }
 
+/// Surface assumed behind clear tape when deciding code inversion: 50 %
+/// grey, so light inks invert and dark inks do not.
+const CLEAR_BACKING: [u8; 3] = [128, 128, 128];
+
 /// Ink colour the preview draws when the cassette's ink has no colour.
 const DEFAULT_INK: [u8; 3] = [24, 24, 24];
 
@@ -112,12 +116,10 @@ fn luminance(rgb: [u8; 3]) -> f64 {
 
 /// Returns whether QR codes and barcodes print inverted on `material`:
 /// ink around light modules, so the code reads dark on light as scanners
-/// expect. True when the tape is darker than its ink; clear tape shows the
-/// surface behind it and never inverts.
+/// expect. True when the tape is darker than its ink. Clear tape counts as
+/// [`CLEAR_BACKING`], since the surface behind it is unknown.
 pub(crate) fn inverts_codes(material: &Material) -> bool {
-    let Some(tape) = color_rgb(&material.color) else {
-        return false;
-    };
+    let tape = color_rgb(&material.color).unwrap_or(CLEAR_BACKING);
     let ink = color_rgb(&material.text_color).unwrap_or(DEFAULT_INK);
     luminance(tape) < luminance(ink)
 }
@@ -300,6 +302,8 @@ mod tests {
             (Color::White, Color::Red),
             (Color::Gold, Color::Navy),
             (Color::Gold, Color::Other("wine red".into())),
+            (Color::White, Color::Clear),
+            (Color::Gold, Color::MatteClear),
         ];
         for (ink, tape) in inverted {
             assert!(
@@ -310,7 +314,7 @@ mod tests {
         let normal = [
             (Color::Black, Color::White),
             (Color::Black, Color::Clear),
-            (Color::White, Color::Clear),
+            (Color::Blue, Color::MatteClear),
             (Color::Blue, Color::White),
             (Color::Black, Color::Yellow),
         ];
