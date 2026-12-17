@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use cosmic_text::{Attrs, Buffer, Color, Family, Metrics, Shaping, Style, Weight, Wrap};
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, LayoutRun, Metrics, Shaping, Style, SwashCache,
+    Weight, Wrap,
+};
 use stripsmith_model::{AlignH, AlignV, FontRef};
 
 use crate::fonts::{FontStore, ResolvedFont};
@@ -55,10 +58,21 @@ pub(crate) struct TextOutcome {
 }
 
 struct Measure {
-    width: f32,
+    /// Advance width of the longest line.
+    advance: f32,
+    /// How far ink reaches left of the aligned line start and right of the
+    /// aligned line end, over all lines; zero or more.
+    overhang: (f32, f32),
     height: f32,
     ascent_px: f32,
     pitch: f32,
+}
+
+impl Measure {
+    /// Returns the width that holds every line's ink at any alignment.
+    fn width(&self) -> f32 {
+        self.overhang.0 + self.advance + self.overhang.1
+    }
 }
 
 struct Shaper {
@@ -76,11 +90,16 @@ impl Shaper {
         self.buffer
             .set_metrics(Metrics::new(px.max(0.01), pitch.max(0.01)));
         self.buffer.shape_until_scroll(&mut store.system, false);
-        let mut width: f32 = 0.0;
+        let mut advance: f32 = 0.0;
+        let mut overhang = (0.0_f32, 0.0_f32);
         let mut faces = BTreeSet::new();
         for run in self.buffer.layout_runs() {
-            width = width.max(run.line_w);
+            advance = advance.max(run.line_w);
             faces.extend(run.glyphs.iter().map(|g| g.font_id));
+            if let Some((left, right)) = line_ink(&mut store.system, &mut store.swash, &run) {
+                overhang.0 = overhang.0.max(-left);
+                overhang.1 = overhang.1.max(right - run.line_w);
+            }
         }
         if faces.is_empty() {
             faces.insert(self.fallback_face);
@@ -96,7 +115,8 @@ impl Shaper {
         // advance by the pitch.
         let height = (self.lines.saturating_sub(1) as f32) * pitch + (asc + desc) * px;
         Measure {
-            width,
+            advance,
+            overhang,
             height,
             ascent_px: asc * px,
             pitch,
@@ -104,15 +124,46 @@ impl Shaper {
     }
 }
 
+/// Returns the columns a line's glyphs ink, from the first inked column to
+/// one past the last, relative to the line's pen origin; `None` for lines
+/// without ink.
+///
+/// Script exit strokes, italics and negative side bearings put ink outside
+/// the advance, so the advance alone does not bound what is drawn. A line
+/// drawn from a whole-pixel origin inks exactly these columns; from a
+/// fractional origin, subpixel positioning moves them by under a pixel.
+fn line_ink(
+    system: &mut FontSystem,
+    swash: &mut SwashCache,
+    run: &LayoutRun<'_>,
+) -> Option<(f32, f32)> {
+    run.glyphs
+        .iter()
+        .filter(|g| g.glyph_id != 0)
+        .filter_map(|g| {
+            let physical = g.physical((0.0, 0.0), 1.0);
+            let placement = swash
+                .get_image(system, physical.cache_key)
+                .as_ref()?
+                .placement;
+            (placement.width > 0).then(|| {
+                let left = physical.x + placement.left;
+                (left as f32, (left + placement.width as i32) as f32)
+            })
+        })
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
 fn fits(m: &Measure, b: &BoxPx) -> bool {
-    m.width <= b.w + FIT_EPS_PX && m.height <= b.h + FIT_EPS_PX
+    m.width() <= b.w + FIT_EPS_PX && m.height <= b.h + FIT_EPS_PX
 }
 
 /// Extent of a text block at a fixed size, laid out as [`draw_text`] lays
 /// it out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TextExtent {
-    /// Advance width of the longest line in pixels.
+    /// Width in pixels that holds the ink of every line, including ink
+    /// outside the glyph advances.
     pub width_px: f32,
     /// From the first line's full ascent to the last line's full descent.
     pub height_px: f32,
@@ -179,7 +230,7 @@ pub(crate) fn measure_text(store: &mut FontStore, spec: &TextSpec<'_>) -> Option
     let (mut shaper, _) = shaper(store, spec)?;
     let m = shaper.measure(store, pt);
     Some(TextExtent {
-        width_px: m.width,
+        width_px: m.width(),
         height_px: m.height,
         ascent_px: m.ascent_px,
     })
@@ -190,6 +241,18 @@ pub(crate) fn draw_text(
     store: &mut FontStore,
     cov: &mut Coverage,
     area: BoxPx,
+    spec: &TextSpec<'_>,
+) -> TextOutcome {
+    draw_text_clipped(store, cov, area, area, spec)
+}
+
+/// Shapes `spec`, lays it out in `area` and draws it into `cov`, clipped to
+/// `clip`.
+fn draw_text_clipped(
+    store: &mut FontStore,
+    cov: &mut Coverage,
+    area: BoxPx,
+    clip: BoxPx,
     spec: &TextSpec<'_>,
 ) -> TextOutcome {
     let mut out = TextOutcome::default();
@@ -212,25 +275,30 @@ pub(crate) fn draw_text(
     out.size_pt = size_pt;
     let m = shaper.measure(store, size_pt);
     if !spec.content.trim().is_empty() {
-        out.overflow_px = (m.width - area.w, m.height - area.h);
+        out.overflow_px = (m.width() - area.w, m.height - area.h);
     }
 
     let top = block_top(spec.align_v, area.h, m.height);
     let clip = (
-        area.x.floor() as i64,
-        area.y.floor() as i64,
-        (area.x + area.w).ceil() as i64,
-        (area.y + area.h).ceil() as i64,
+        clip.x.floor() as i64,
+        clip.y.floor() as i64,
+        (clip.x + clip.w).ceil() as i64,
+        (clip.y + clip.h).ceil() as i64,
     );
     let mut fallback = BTreeSet::new();
     let mut missing = BTreeSet::new();
     let FontStore { system, swash, .. } = store;
+    // Lines align inside the box less the overhangs, so ink outside the
+    // advances stays inside the box.
+    let (left, right) = m.overhang;
+    let inner_w = area.w - left - right;
     for run in shaper.buffer.layout_runs() {
-        let dx = match spec.align_h {
-            AlignH::Left => 0.0,
-            AlignH::Center => (area.w - run.line_w) / 2.0,
-            AlignH::Right => area.w - run.line_w,
-        };
+        let dx = left
+            + match spec.align_h {
+                AlignH::Left => 0.0,
+                AlignH::Center => (inner_w - run.line_w) / 2.0,
+                AlignH::Right => inner_w - run.line_w,
+            };
         let baseline = (area.y + top + m.ascent_px + run.line_i as f32 * m.pitch).round();
         for glyph in run.glyphs {
             if glyph.glyph_id == 0 {
@@ -329,13 +397,19 @@ pub(crate) fn draw_sample(
     buffer.set_size(None, None);
     buffer.set_text(line, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(&mut store.system, false);
-    let line_w = buffer
-        .layout_runs()
-        .map(|r| r.line_w)
-        .fold(0.0_f32, f32::max);
+    let (mut line_w, mut ink) = (0.0_f32, (0.0_f32, 0.0_f32));
+    for run in buffer.layout_runs() {
+        line_w = line_w.max(run.line_w);
+        if let Some(span) = line_ink(&mut store.system, &mut store.swash, &run) {
+            ink = (ink.0.min(span.0), ink.1.max(span.1));
+        }
+    }
+    // Ink left of the pen origin shifts the line right; ink past the
+    // advance widens the image.
+    let origin = 1.0 - ink.0;
     let (asc, desc) = store.em_metrics(resolved.face);
     // One pixel of padding keeps antialiased edges inside the image.
-    let width = ((line_w.ceil() as usize) + 2).clamp(1, MAX_SAMPLE_WIDTH);
+    let width = ((line_w.max(ink.1) - ink.0).ceil() as usize + 2).clamp(1, MAX_SAMPLE_WIDTH);
     let height = ((asc + desc) * size_px).ceil() as usize + 2;
     let baseline = (asc * size_px).round() + 1.0;
     let mut alpha = vec![0_u8; width * height];
@@ -345,7 +419,7 @@ pub(crate) fn draw_sample(
             if glyph.glyph_id == 0 {
                 continue;
             }
-            let physical = glyph.physical((1.0, baseline), 1.0);
+            let physical = glyph.physical((origin, baseline), 1.0);
             swash.with_pixels(system, physical.cache_key, Color(0xFF00_0000), |x, y, c| {
                 let (px, py) = (physical.x + x, physical.y + y);
                 if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
@@ -529,5 +603,142 @@ mod tests {
             &spec("Wide text", &font, SizeRule::Fixed(20.0)),
         );
         assert!(out.overflow_px.0 > 0.0 && out.overflow_px.1 > 0.0);
+    }
+
+    /// Draws `spec` in a box `w` x `h` pixels and compares it with the
+    /// same layout shifted by whole pixels into a larger buffer and drawn
+    /// unclipped: the box must hold all of that ink.
+    fn assert_ink_inside(store: &mut FontStore, s: &TextSpec<'_>, w: usize, h: usize) {
+        const PAD: usize = 8;
+        let area = |x: usize| BoxPx {
+            x: x as f32,
+            y: 0.0,
+            w: w as f32,
+            h: h as f32,
+        };
+        let mut clipped = Coverage::new(w, h);
+        draw_text(store, &mut clipped, area(0), s);
+        let full_w = w + 2 * PAD;
+        let mut full = Coverage::new(full_w, h);
+        let everything = BoxPx {
+            x: 0.0,
+            y: 0.0,
+            w: full_w as f32,
+            h: h as f32,
+        };
+        draw_text_clipped(store, &mut full, area(PAD), everything, s);
+        for y in 0..h {
+            for x in 0..full_w {
+                let shown = x
+                    .checked_sub(PAD)
+                    .filter(|x| *x < w)
+                    .map_or(0, |x| clipped.get(x, y));
+                assert_eq!(
+                    shown,
+                    full.get(x, y),
+                    "{:?} {:?} at ({x}, {y}) of {w} x {h} shifted by {PAD}",
+                    s.content,
+                    s.align_h
+                );
+            }
+        }
+        assert!((0..h).any(|y| (0..w).any(|x| clipped.is_ink(x, y))));
+    }
+
+    #[test]
+    fn overhanging_glyphs_widen_extent() {
+        let mut store = store();
+        let font = FontRef::default();
+        // DejaVu Sans `J` descends left of its origin and `f` hooks past
+        // its advance.
+        let ink = |store: &mut FontStore, content: &str| {
+            let s = spec(content, &font, SizeRule::Fixed(40.0));
+            let (mut shaper, _) = shaper(store, &s).unwrap();
+            let m = shaper.measure(store, 40.0);
+            (
+                m.overhang,
+                m.advance,
+                measure_text(store, &s).unwrap().width_px,
+            )
+        };
+        let (overhang, advance, width) = ink(&mut store, "J");
+        assert!(overhang.0 >= 1.0 && overhang.1 == 0.0, "{overhang:?}");
+        assert_eq!(width, overhang.0 + advance);
+        let (overhang, advance, width) = ink(&mut store, "f");
+        assert!(overhang.0 == 0.0 && overhang.1 >= 1.0, "{overhang:?}");
+        assert_eq!(width, advance + overhang.1);
+        let (overhang, advance, width) = ink(&mut store, "Ab");
+        assert_eq!(overhang, (0.0, 0.0));
+        assert_eq!(width, advance);
+    }
+
+    #[test]
+    fn hug_width_holds_overhanging_ink() {
+        let mut store = store();
+        let font = FontRef::default();
+        for content in ["Jf", "f", "J", "fJ\nof", "Hello"] {
+            for tenths in (80..=320).step_by(37) {
+                for align_h in [AlignH::Left, AlignH::Center, AlignH::Right] {
+                    let s = TextSpec {
+                        align_h,
+                        ..spec(content, &font, SizeRule::Fixed(f64::from(tenths) / 10.0))
+                    };
+                    let extent = measure_text(&mut store, &s).unwrap();
+                    let w = extent.width_px.ceil() as usize;
+                    let h = extent.height_px.ceil() as usize;
+                    assert_ink_inside(&mut store, &s, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_overhanging_ink_stays_in_box() {
+        let mut store = store();
+        let font = FontRef::default();
+        for content in ["Jf", "lines of\nJ"] {
+            for align_h in [AlignH::Left, AlignH::Center, AlignH::Right] {
+                let s = TextSpec {
+                    align_h,
+                    ..spec(content, &font, SizeRule::Fixed(18.0))
+                };
+                for w in [181, 197, 224] {
+                    assert_ink_inside(&mut store, &s, w, 120);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_keeps_overhanging_ink_inside() {
+        let mut store = store();
+        let font = FontRef::default();
+        for align_h in [AlignH::Left, AlignH::Center, AlignH::Right] {
+            let s = TextSpec {
+                align_h,
+                ..spec("Jaff", &font, SizeRule::Fit(72.0))
+            };
+            let mut cov = Coverage::new(97, 60);
+            let area = BoxPx {
+                x: 0.0,
+                y: 0.0,
+                w: 97.0,
+                h: 60.0,
+            };
+            let out = draw_text(&mut store, &mut cov, area, &s);
+            assert!(out.overflow_px.0 <= FIT_EPS_PX, "{:?}", out.overflow_px);
+            assert_ink_inside(&mut store, &s, 97, 60);
+        }
+    }
+
+    #[test]
+    fn sample_holds_overhanging_ink() {
+        let mut store = store();
+        let font = FontRef::default();
+        let s = draw_sample(&mut store, &font, "Jf", 40.0).unwrap();
+        let column = |x: usize| (0..s.height).any(|y| s.alpha[y * s.width + x] > 0);
+        // The one-pixel padding stays blank on both sides.
+        assert!(!column(0) && !column(s.width - 1));
+        assert!(column(1) && column(s.width - 2));
     }
 }
