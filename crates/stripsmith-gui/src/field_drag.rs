@@ -85,7 +85,7 @@ pub fn add_text(editor: &mut Editor, field: &str, x: f64, y: f64, ph: f64) {
 fn measure(editor: &Editor, element: &FreeChild) -> Option<Bounds> {
     let mut draft = editor.template().clone();
     draft.elements.push(element.clone());
-    let data = editor.data.selected_data();
+    let data = editor.shown_data();
     // The scene holds the resolved boxes; nothing needs rasterizing.
     let label = editor
         .ws()

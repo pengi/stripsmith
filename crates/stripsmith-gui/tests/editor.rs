@@ -197,7 +197,18 @@ fn frame_skips_a_held_workspace() {
     let start = center_of(&h, "text-1");
     let row = |name: &str| -> Row { serde_json::from_value(json!({ "name": name })).unwrap() };
 
+    // Rows typed in before the lock: the canvas shows row 2, the data
+    // panel measures and draws both.
+    let editor = &mut h.state_mut().editor;
+    editor.set_rows(vec![row("Ada"), row("Grace Hopper")]);
+    editor.show_row(1);
+
     let mut ws = lock_ws(&workspace);
+    ws.edit_rows(&doc, |r| {
+        r.append(vec![row("Alan Turing")]);
+        Ok(())
+    })
+    .unwrap();
     ws.apply(
         &doc,
         vec![Command::RenameTemplate {
@@ -207,12 +218,7 @@ fn frame_skips_a_held_workspace() {
     .unwrap();
     h.step();
     assert_eq!(h.state().editor.template().name, "Name tag");
-    // New rows: the canvas shows row 2, the data panel measures and draws
-    // both.
-    let editor = &mut h.state_mut().editor;
-    editor.data.set_rows(vec![row("Ada"), row("Grace Hopper")]);
-    editor.data.selected = 1;
-    h.step();
+    assert_eq!(h.state().editor.rows().count(), 2);
     // A drag of the text queues its drafts; it selects the text, which
     // the workspace learns later.
     h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
@@ -231,9 +237,10 @@ fn frame_skips_a_held_workspace() {
     wait_previews(&mut h);
     let editor = &h.state().editor;
     assert_eq!(editor.template().name, "Renamed");
+    assert_eq!(editor.rows().count(), 3);
     assert!(editor.live.is_showing(), "draft of the drag");
     assert_eq!(editor.preview.data(), Some(&row("Grace Hopper")));
-    let lengths: Vec<_> = (0..2).map(|i| editor.data.length(i).cloned()).collect();
+    let lengths: Vec<_> = (0..3).map(|i| editor.row_length(i).cloned()).collect();
     assert!(
         lengths
             .iter()
@@ -255,6 +262,6 @@ fn frame_skips_a_held_workspace() {
     assert!(h.state().print.open);
     drop(ws);
     wait_previews(&mut h);
-    h.get_by_label_contains("2 labels, ");
-    assert!(h.query_by_label_contains("2 labels, 0 mm").is_none());
+    h.get_by_label_contains("3 labels, ");
+    assert!(h.query_by_label_contains("3 labels, 0 mm").is_none());
 }

@@ -49,6 +49,11 @@ pub enum AppError {
     /// The document changed since the client read it; nothing applied.
     #[error("[conflict error]: Expected revision {expected}, document at revision {actual}")]
     Conflict { expected: u64, actual: u64 },
+    /// The data rows changed since the client read them; nothing applied.
+    #[error(
+        "[conflict error]: Expected data rows revision {expected}, actual {actual}: read data rows first"
+    )]
+    RowsConflict { expected: u64, actual: u64 },
     /// The printer reports a model the printer tables lack; nothing was
     /// sent. [`AppError::issue_url`] links to a support request.
     #[error("[printer error]: {0}")]

@@ -114,7 +114,7 @@ fn app_with_rows_themed(rows: usize, theme: ThemePreference) -> Harness<'static,
     let data: Vec<Row> = (1..=rows)
         .map(|i| serde_json::from_value(json!({ "x": format!("L{i}") })).unwrap())
         .collect();
-    editor.data.set_rows(data);
+    editor.set_rows(data);
     wait_for(&mut h, "first status", |a| a.printers.status.is_some());
     h
 }
@@ -453,7 +453,7 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
 
     // The library refuses as well when the check runs on stale status.
     let editor = &h.state().editor;
-    let rows = vec![(1, editor.data.rows[0].clone())];
+    let rows = vec![(1, editor.rows().rows()[0].clone())];
     let snapshot = editor.ws().print_snapshot(&editor.doc, rows).unwrap();
     let mode = JobMode::Tape {
         half_cut: true,

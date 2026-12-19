@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stripsmith_app::{
     AppError, ApplyOptions, DocId, DocumentInfo, ElementBounds, ElementFacts, Issue, LayoutFacts,
-    ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row, ValidateOutcome, default_dpi,
+    ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row, ValidateOutcome, Workspace,
+    default_dpi, import_rows, read_rows,
 };
 use stripsmith_model::{
     Cassette, Command, Media, PageOutput, PageSize, TapeProduct, Template, WhenMissing,
@@ -90,6 +91,16 @@ pub struct DocParams {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+pub struct ShowParams {
+    /// Document id from list_documents.
+    doc: String,
+    /// Closes the window's document although its data rows hold values.
+    /// Default false: the call is refused then.
+    #[serde(default)]
+    discard_data_rows: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub struct ListTemplatesParams {
     /// Directory to list; not recursive.
     dir: String,
@@ -164,8 +175,8 @@ pub struct PreviewParams {
     /// Document id from list_documents, or `editor` for the document in
     /// the editor window.
     doc: String,
-    /// Values for the template's fields, `{field: value}`. Fields without
-    /// a value use their default.
+    /// Values for the template's fields, `{field: value}`, e.g. a row of
+    /// get_data_rows. Fields without a value use their default.
     data: Option<Map<String, Value>>,
     /// Preview pixels per printer dot, above 0 and at most 32. Default 4
     /// for tape; for a page the scale that renders its long side at 2000
@@ -194,8 +205,8 @@ pub struct ValidateParams {
     /// Document id from list_documents, or `editor` for the document in
     /// the editor window.
     doc: String,
-    /// Data rows, one label each, `[{field: value}]`. Without rows, one
-    /// row of field defaults is checked.
+    /// Data rows, one label each, `[{field: value}]`, e.g. those of
+    /// get_data_rows. Without rows, one row of field defaults is checked.
     data: Option<Vec<Row>>,
     /// Loaded tape cassette to check the template against: `size` in mm
     /// and `material` (`type`, `color`, `text_color`).
@@ -207,9 +218,113 @@ pub struct MeasureParams {
     /// Document id from list_documents, or `editor` for the document in
     /// the editor window.
     doc: String,
-    /// Data rows, one label each, `[{field: value}]`. Without rows, one
-    /// row of field defaults.
+    /// Data rows, one label each, `[{field: value}]`, e.g. those of
+    /// get_data_rows. Without rows, one row of field defaults.
     rows: Option<Vec<Row>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SetRowsParams {
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
+    doc: String,
+    /// Rows to set, `[{field: value}]`, one label each; keys are the names
+    /// of the template's fields. Give either `rows` or `path`, not both.
+    rows: Option<Vec<Row>>,
+    /// Local `.csv` (header row: field names) or `.json` file (array of
+    /// objects) to read the rows from. Give either `rows` or `path`, not
+    /// both.
+    path: Option<String>,
+    /// `replace` (default) replaces all rows; `append` adds the rows at the
+    /// end (rows without any value are placeholders and go).
+    mode: Option<RowsMode>,
+    /// 1-based number, in the resulting rows, of the row the editor shows
+    /// on the label. Default: the first row after `replace`, unchanged
+    /// after `append`.
+    shown_row: Option<usize>,
+    /// Refuses the change unless the rows are at this revision (from
+    /// get_data_rows or the last change). Required to replace rows that
+    /// hold any value: rows have no undo.
+    expected_revision: Option<u64>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RowsMode {
+    #[default]
+    Replace,
+    Append,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ShowRowParams {
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
+    doc: String,
+    /// 1-based number of the row to show.
+    row: usize,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SaveRowsParams {
+    /// Document id from list_documents, or `editor` for the document in
+    /// the editor window.
+    doc: String,
+    /// Target `.csv` file; an existing file is overwritten.
+    path: String,
+}
+
+/// State of a document's data rows.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct RowsState {
+    doc: DocId,
+    /// Revision of the rows, separate from the template's; pass as
+    /// `expected_revision` to set_data_rows. Increases on every change,
+    /// also when another row is shown.
+    revision: u64,
+    /// Number of rows, at least 1.
+    row_count: usize,
+    /// 1-based number of the row the editor shows on the label.
+    shown_row: usize,
+}
+
+impl RowsState {
+    fn of(ws: &Workspace, doc: DocId) -> Res<Self> {
+        let rows = ws.rows(&doc)?;
+        Ok(Self {
+            revision: rows.revision(),
+            row_count: rows.count(),
+            shown_row: rows.shown() + 1,
+            doc,
+        })
+    }
+}
+
+/// Output of `get_data_rows`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct RowsRead {
+    #[serde(flatten)]
+    state: RowsState,
+    /// Names of the template's fields: the columns rows can hold.
+    fields: Vec<String>,
+    /// Values per row, `{field: value}`; a field without value is absent
+    /// and takes its default.
+    rows: Vec<Row>,
+}
+
+/// Output of `set_data_rows`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct RowsSet {
+    #[serde(flatten)]
+    state: RowsState,
+    /// Columns of the given rows that name no template field; dropped.
+    ignored: Vec<String>,
+}
+
+/// Returns the index of the 1-based row number `row`.
+fn row_index(row: usize) -> Res<usize> {
+    row.checked_sub(1)
+        .ok_or_else(|| ToolError::Mcp("Invalid data row 0, expected 1 or above".to_owned()))
 }
 
 /// Output of `measure_labels`.
@@ -612,7 +727,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Close label document",
-        description = "Closes a document and discards unsaved changes. Refuses the document in the editor window.",
+        description = "Closes a document and discards unsaved changes and its data rows. Refuses the document in the editor window.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -681,6 +796,140 @@ impl StripsmithServer {
                 selection: (ws.editor() == Some(&id)).then(|| ws.editor_selection().to_vec()),
                 doc: id,
             })
+        })())
+    }
+
+    #[tool(
+        title = "Read data rows",
+        description = "Returns the data rows of a document: one label is printed per row. For the `editor` document these are the rows of the Data panel, which the user sees and edits and the print dialog prints. Returns `rows` ([{field: value}]; a field without value is absent), the template's `fields` (the possible keys), `row_count`, `shown_row` (1-based; the row shown on the label) and the `revision` of the rows for set_data_rows. Rows are session data beside the template, not saved with it. render_preview, validate, measure_labels and the print tools do not read them: pass these rows in the call.",
+        output_schema = schema_for_output::<RowsRead>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    fn get_data_rows(&self, Parameters(p): Parameters<DocParams>) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let ws = self.lock();
+            let id = ws.resolve(&Self::doc_id(&p.doc))?;
+            let fields = &ws.template(&id)?.fields;
+            Ok(RowsRead {
+                fields: fields.iter().map(|f| f.name.clone()).collect(),
+                rows: ws.field_rows(&id)?,
+                state: RowsState::of(&ws, id)?,
+            })
+        })())
+    }
+
+    #[tool(
+        title = "Set data rows",
+        description = "Replaces the data rows of a document, or adds rows with `mode` `append`, from `rows` or a CSV/JSON file at `path` (exactly one of them). For the `editor` document the rows appear in the Data panel at once: this is how to add names or other data to the open label. Keys are field names (`fields` of get_data_rows); other columns are dropped and returned as `ignored`, and rows without any value for a field are refused when columns were dropped. Rows have no undo: replacing rows that hold any value needs `expected_revision` from get_data_rows and is refused when the rows changed since; `append` needs none. An error changes nothing. Does not change the template. Returns `revision`, `row_count`, `shown_row` and `ignored`.",
+        output_schema = schema_for_output::<RowsSet>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn set_data_rows(&self, Parameters(p): Parameters<SetRowsParams>) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let rows = match (p.rows, &p.path) {
+                (Some(rows), None) => rows,
+                (None, Some(path)) => read_rows(&confine(self.root().as_deref(), path)?)?,
+                _ => {
+                    return Err(ToolError::Mcp(
+                        "Invalid arguments: give either `rows` or `path`".to_owned(),
+                    ));
+                }
+            };
+            let mode = p.mode.unwrap_or_default();
+            let shown = p.shown_row.map(row_index).transpose()?;
+            let mut ws = self.lock();
+            let id = ws.resolve(&Self::doc_id(&p.doc))?;
+            let current = ws.rows(&id)?;
+            match p.expected_revision {
+                Some(expected) => current.check_revision(expected)?,
+                None if mode == RowsMode::Replace && current.has_values() => {
+                    return Err(ToolError::Mcp(
+                        "Missing `expected_revision`: data rows hold values, read them with get_data_rows first"
+                            .to_owned(),
+                    ));
+                }
+                None => {}
+            }
+            let fields = &ws.template(&id)?.fields;
+            let imported = import_rows(fields, rows)?;
+            // Blank rows from misspelled field names would wipe the user's.
+            if !imported.ignored.is_empty() && imported.rows.iter().all(Row::is_empty) {
+                let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                return Err(ToolError::Mcp(format!(
+                    "Unknown columns `{}`, expected template fields `{}`",
+                    imported.ignored.join("`, `"),
+                    names.join("`, `")
+                )));
+            }
+            ws.edit_rows(&id, |r| {
+                match mode {
+                    RowsMode::Replace => r.replace(imported.rows),
+                    RowsMode::Append => r.append(imported.rows),
+                }
+                shown.map_or(Ok(()), |i| r.show(i))
+            })?;
+            Ok(RowsSet {
+                state: RowsState::of(&ws, id)?,
+                ignored: imported.ignored,
+            })
+        })())
+    }
+
+    #[tool(
+        title = "Show data row",
+        description = "Shows another data row of a document on the label, as a click on the row in the editor's Data panel does. Changes no values. Returns `revision`, `row_count` and `shown_row`.",
+        output_schema = schema_for_output::<RowsState>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn show_data_row(&self, Parameters(p): Parameters<ShowRowParams>) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let row = row_index(p.row)?;
+            let mut ws = self.lock();
+            let id = ws.resolve(&Self::doc_id(&p.doc))?;
+            ws.edit_rows(&id, |r| r.show(row))?;
+            RowsState::of(&ws, id)
+        })())
+    }
+
+    #[tool(
+        title = "Save data rows",
+        description = "Saves the data rows of a document as a CSV file with one column per template field, like \"Save data\" in the editor; an existing file is overwritten. The template is saved separately with save_template. Returns the path written and `row_count`.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn save_data_rows(&self, Parameters(p): Parameters<SaveRowsParams>) -> CallToolResult {
+        reply((|| -> Res<_> {
+            let path = confine(self.root().as_deref(), &p.path)?;
+            if !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+            {
+                return Err(ToolError::Mcp(format!(
+                    "Invalid path `{}`, expected `.csv`",
+                    p.path
+                )));
+            }
+            let id = Self::doc_id(&p.doc);
+            let ws = self.lock();
+            ws.save_rows(&id, &path)?;
+            Ok(json!({
+                "path": path.display().to_string(),
+                "row_count": ws.rows(&id)?.count(),
+            }))
         })())
     }
 
@@ -865,7 +1114,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "Render label preview",
-        description = "Renders the label (for page media, the sheet) as a PNG image (image content) and returns its `length` in mm, pixel size (`width_px`, `height_px`), the look drawn (`mode`: `dots` shows printer dots as printed, `smooth` shows antialiased coverage at the preview scale and is the fast one for large pages; request one with `mode`, default `auto`), render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields. Look at the image after edits.",
+        description = "Renders the label (for page media, the sheet) as a PNG image (image content) and returns its `length` in mm, pixel size (`width_px`, `height_px`), the look drawn (`mode`: `dots` shows printer dots as printed, `smooth` shows antialiased coverage at the preview scale and is the fast one for large pages; request one with `mode`, default `auto`), render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields; the document's own data rows take no part (see get_data_rows). Look at the image after edits.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {
@@ -960,7 +1209,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 impl StripsmithServer {
     #[tool(
         title = "Show document in editor window",
-        description = "Moves the document into the user's editor window, e.g. after new_template or open_template; it becomes the `editor` document. Refused while the window's document has unsaved changes: ask the user to save or discard them. The previous (saved) document closes. Returns the document now shown (`editor`) and the closed one (`closed`).",
+        description = "Moves the document into the user's editor window, e.g. after new_template or open_template; it becomes the `editor` document. Refused while the window's document has unsaved changes: ask the user to save or discard them. The previous (saved) document closes, and its data rows go with it: refused while they hold values unless `discard_data_rows` is true; keep them with save_data_rows first or ask the user. The window shows the data rows of the new document. Returns the document now shown (`editor`) and the closed one (`closed`).",
         output_schema = schema_for_output::<Shown>(),
         annotations(
             read_only_hint = false,
@@ -969,11 +1218,20 @@ impl StripsmithServer {
             open_world_hint = false
         )
     )]
-    fn show_in_editor(&self, Parameters(p): Parameters<DocParams>) -> CallToolResult {
+    fn show_in_editor(&self, Parameters(p): Parameters<ShowParams>) -> CallToolResult {
         reply_structured((|| -> Res<_> {
             let mut ws = self.lock();
             let previous = ws.editor().cloned();
             let target = ws.resolve(&Self::doc_id(&p.doc))?;
+            if let Some(prev) = previous.as_ref().filter(|prev| **prev != target)
+                && !p.discard_data_rows
+                && ws.rows(prev)?.has_values()
+            {
+                return Err(ToolError::Mcp(
+                    "Editor document has data rows: save them with save_data_rows, then pass `discard_data_rows`"
+                        .to_owned(),
+                ));
+            }
             ws.show_in_editor(&target)?;
             let closed = previous.filter(|prev| *prev != target);
             Ok(Shown {

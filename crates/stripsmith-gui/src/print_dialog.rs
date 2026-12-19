@@ -20,7 +20,7 @@ use stripsmith_app::{
 use stripsmith_model::{PageOutput, Severity, Template, page_display_name};
 use stripsmith_printer::error::Mm;
 
-use crate::data_panel::{bound_data, missing_fields, row_hash};
+use crate::data_panel::{missing_fields, row_hash};
 use crate::files::{dialog_frame, primary_button, secondary_button};
 use crate::preview::{PreviewImage, Region};
 use crate::preview_worker::{Job, Reply, SceneKey, Slot};
@@ -242,10 +242,10 @@ impl PrintDialog {
 
     /// Returns the (1-based number, index) of the rows the job prints.
     pub fn row_indices(&self, editor: &Editor) -> Vec<usize> {
-        let n = editor.data.rows.len();
+        let n = editor.rows().count();
         match self.rows {
             RowChoice::All => (0..n).collect(),
-            RowChoice::Selected => vec![editor.data.selected.min(n.saturating_sub(1))],
+            RowChoice::Selected => vec![editor.rows().shown()],
             RowChoice::Range => {
                 let from = self.from.max(1);
                 let to = self.to.min(n);
@@ -434,7 +434,7 @@ fn start_job(
     let rows: Vec<(usize, Row)> = d
         .row_indices(editor)
         .into_iter()
-        .map(|i| (i + 1, bound_data(&editor.data.rows[i])))
+        .map(|i| (i + 1, editor.rows().rows()[i].clone()))
         .collect();
     let snapshot = editor.ws().print_snapshot(&editor.doc, rows);
     let snapshot = match snapshot {
@@ -468,7 +468,7 @@ fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, in
     let rows: Vec<Row> = indices
         .iter()
         .take(limit)
-        .map(|i| bound_data(&editor.data.rows[*i]))
+        .map(|i| editor.rows().rows()[*i].clone())
         .collect();
     let info = editor.info();
     let key = (info.id, info.revision, rows.iter().map(row_hash).collect());
@@ -717,7 +717,7 @@ fn missing_values(template: &Template, editor: &Editor, indices: &[usize]) -> Ve
     indices
         .iter()
         .flat_map(|i| {
-            missing_fields(template, &editor.data.rows[*i])
+            missing_fields(template, &editor.rows().rows()[*i])
                 .into_iter()
                 .map(move |f| format!("[data error]: Missing value `{f}` (row {})", i + 1))
         })
@@ -812,7 +812,7 @@ fn show_page(
     }
     let refused = matches!(check, PaperCheck::Refused { .. });
     let missing = missing_values(&template, editor, indices);
-    let rows_total = editor.data.rows.len();
+    let rows_total = editor.rows().count();
     let mut close = false;
     let mut print = false;
     let modal = Modal::new(Id::unique("print-dialog"))
@@ -825,7 +825,7 @@ fn show_page(
             egui::Grid::new("print-grid")
                 .num_columns(2)
                 .spacing([14.0, 10.0])
-                .show(ui, |ui| rows_row(ui, d, editor.data.selected, rows_total));
+                .show(ui, |ui| rows_row(ui, d, editor.rows().shown(), rows_total));
 
             ui.add_space(8.0);
             let n = indices.len();
@@ -975,7 +975,7 @@ pub fn show(
     let refused =
         check_error.is_some() || check.as_ref().is_some_and(|c| c.refused(d.allow_mismatch));
     let missing = missing_values(&template, editor, &indices);
-    let rows_total = editor.data.rows.len();
+    let rows_total = editor.rows().count();
     let mut close = false;
     let mut print = false;
     let modal = Modal::new(Id::unique("print-dialog")).frame(dialog_frame(ctx)).show(ctx, |ui| {
@@ -988,7 +988,7 @@ pub fn show(
             .num_columns(2)
             .spacing([14.0, 10.0])
             .show(ui, |ui| {
-                rows_row(ui, d, editor.data.selected, rows_total);
+                rows_row(ui, d, editor.rows().shown(), rows_total);
 
                 ui.label(RichText::new("Cut").color(p.text_weak));
                 ui.vertical(|ui| {

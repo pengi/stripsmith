@@ -141,7 +141,7 @@ impl StripsmithApp {
     pub fn open_print_dialog(&mut self) {
         self.editor.commit_pending();
         self.print
-            .show_dialog(self.printers.session_open(), self.editor.data.rows.len());
+            .show_dialog(self.printers.session_open(), self.editor.rows().count());
         self.printers.refresh();
     }
 

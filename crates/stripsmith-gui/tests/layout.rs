@@ -108,9 +108,7 @@ fn case_f(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
     });
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(commands));
-    editor
-        .data
-        .set_rows(vec![row("Lab 3", "Cabinet A", "Shelf 12, top")]);
+    editor.set_rows(vec![row("Lab 3", "Cabinet A", "Shelf 12, top")]);
     editor.view.fit_pending = true;
     h.run();
     h
@@ -539,7 +537,7 @@ fn shows_current_length(h: &Harness<'_, StripsmithApp>, text: &str) -> bool {
 #[test]
 fn resolved_length_follows_the_shown_row() {
     let mut h = case_f(ThemePreference::Light);
-    h.state_mut().editor.data.set_rows(vec![
+    h.state_mut().editor.set_rows(vec![
         row("Lab 3", "Cabinet A", "Shelf 12, top"),
         row("Store", "R2", "S1"),
     ]);
@@ -555,7 +553,7 @@ fn resolved_length_follows_the_shown_row() {
     let mapping = h.state().editor.canvas.mapping.unwrap();
     assert_eq!(mapping.layout.length_mm, long);
 
-    h.state_mut().editor.data.selected = 1;
+    h.state_mut().editor.show_row(1);
     h.run();
     let short = length(&h);
     assert!(short < long - 10.0, "{short} vs {long}");

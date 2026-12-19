@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, json};
 use stripsmith_app::{
-    AppError, ApplyOptions, DocId, ModeRequest, PreviewMode, PreviewRequest, PreviewScale,
-    Workspace, WorkspaceOptions, auto_mode,
+    AppError, ApplyOptions, DocId, ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row,
+    Workspace, WorkspaceOptions, auto_mode, import_rows, read_rows,
 };
 use stripsmith_model::{
-    AutoLayout, Cassette, Color, Command, ElementKind, FontRef, FontSize, FrameProps, LineLayout,
-    Point, Size, SizeRule, TextProps, WhenMissing,
+    AutoLayout, Cassette, Color, Command, ElementKind, Field, FontRef, FontSize, FrameProps,
+    LineLayout, Point, Size, SizeRule, TextProps, WhenMissing,
 };
 use stripsmith_model::{Media, PageMedia, PageOutput};
 use stripsmith_render::PreviewOptions;
@@ -1240,4 +1240,138 @@ fn preview_scale_limits_apply_to_both_units() {
         .unwrap_err();
     // Within the scale limit, an image over the raster limit still fails.
     assert!(err.to_string().contains("Invalid raster size"), "{err}");
+}
+
+fn data_row(v: serde_json::Value) -> Row {
+    serde_json::from_value(v).unwrap()
+}
+
+/// Returns a workspace with a saved document of the fields `name`
+/// (default) and `dept`.
+fn with_fields(dir: &TempDir) -> (Workspace, DocId) {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, 180, "rows").unwrap();
+    let add = |name: &str, when_missing: WhenMissing| Command::AddField {
+        field: Field {
+            when_missing,
+            ..Field::new(name)
+        },
+        index: None,
+    };
+    ws.apply(
+        &id,
+        vec![
+            add("name", WhenMissing::Default("Ada".into())),
+            add("dept", WhenMissing::Empty),
+        ],
+    )
+    .unwrap();
+    ws.save(&id, Some(&dir.path().join("rows.strip"))).unwrap();
+    (ws, id)
+}
+
+#[test]
+fn data_rows_are_session_data_of_the_document() {
+    let dir = TempDir::new().unwrap();
+    let (mut ws, id) = with_fields(&dir);
+    let info = ws.list().remove(0);
+    let rows = vec![
+        data_row(json!({"name": "Grace", "dept": "Navy"})),
+        data_row(json!({"name": "Alan"})),
+    ];
+    ws.edit_rows(&id, |r| {
+        r.replace(rows.clone());
+        r.show(1)
+    })
+    .unwrap();
+    assert_eq!(ws.rows(&id).unwrap().rows(), rows);
+    assert_eq!(ws.rows(&id).unwrap().shown(), 1);
+    assert_eq!(ws.list(), [info], "no dirty flag, revision or undo step");
+
+    // A failing edit changes nothing, also not its first steps.
+    let before = ws.rows(&id).unwrap().revision();
+    ws.edit_rows(&id, |r| {
+        r.replace(Vec::new());
+        r.show(7)
+    })
+    .unwrap_err();
+    assert_eq!(ws.rows(&id).unwrap().rows(), rows);
+    assert_eq!(ws.rows(&id).unwrap().revision(), before);
+
+    // Each document has rows of its own; the file holds none.
+    let path = dir.path().join("rows.strip");
+    ws.save(&id, None).unwrap();
+    let other = ws.open(&path).unwrap();
+    assert_eq!(ws.rows(&other).unwrap().rows(), [Row::new()]);
+    assert_eq!(ws.rows(&id).unwrap().count(), 2);
+    ws.close(&id).unwrap();
+    assert!(ws.rows(&id).is_err());
+}
+
+#[test]
+fn field_renames_move_data_row_values() {
+    let dir = TempDir::new().unwrap();
+    let (mut ws, id) = with_fields(&dir);
+    ws.edit_rows(&id, |r| {
+        r.replace(vec![data_row(json!({"name": "Grace", "dept": "Navy"}))]);
+        Ok(())
+    })
+    .unwrap();
+    ws.apply(
+        &id,
+        vec![Command::UpdateField {
+            name: "dept".into(),
+            properties: serde_json::from_value(json!({"name": "team"})).unwrap(),
+        }],
+    )
+    .unwrap();
+    let renamed = [data_row(json!({"name": "Grace", "team": "Navy"}))];
+    let original = [data_row(json!({"name": "Grace", "dept": "Navy"}))];
+    assert_eq!(ws.rows(&id).unwrap().rows(), renamed);
+    ws.undo(&id).unwrap();
+    assert_eq!(ws.rows(&id).unwrap().rows(), original);
+    ws.redo(&id).unwrap();
+    assert_eq!(ws.rows(&id).unwrap().rows(), renamed);
+
+    // Values of a removed field leave the listing and return with undo.
+    let revision = ws.rows(&id).unwrap().revision();
+    ws.apply(
+        &id,
+        vec![Command::RemoveField {
+            name: "team".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        ws.field_rows(&id).unwrap(),
+        [data_row(json!({"name": "Grace"}))]
+    );
+    ws.undo(&id).unwrap();
+    assert_eq!(ws.field_rows(&id).unwrap(), renamed);
+    assert_eq!(ws.rows(&id).unwrap().revision(), revision);
+}
+
+#[test]
+fn data_rows_import_and_save_as_csv() {
+    let dir = TempDir::new().unwrap();
+    let (mut ws, id) = with_fields(&dir);
+    let source = dir.path().join("in.csv");
+    std::fs::write(&source, "dept,unused,name\nNavy,x,Grace\n,y,\n").unwrap();
+    let imported = import_rows(
+        &ws.template(&id).unwrap().fields,
+        read_rows(&source).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(imported.ignored, ["unused"]);
+    ws.edit_rows(&id, |r| {
+        r.replace(imported.rows);
+        Ok(())
+    })
+    .unwrap();
+    let out = dir.path().join("out.csv");
+    ws.save_rows(&id, &out).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "name,dept\nGrace,Navy\n,\n"
+    );
 }

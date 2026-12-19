@@ -41,7 +41,7 @@ fn empty_with_fields(theme: ThemePreference) -> Harness<'static, StripsmithApp> 
     }
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(commands));
-    editor.data.set_rows(vec![
+    editor.set_rows(vec![
         row("Lab 3", "Cabinet A", "Shelf 12, top"),
         row("Store", "R2", "S1"),
         row("Workshop basement", "Cabinet 14", "Shelf 3"),
@@ -206,9 +206,9 @@ fn workflow_from_empty_template_to_auto_layout() {
 
     // The length follows each data row.
     h.run();
-    let data = &h.state().editor.data;
-    let lengths: Vec<f64> = (0..data.rows.len())
-        .map(|i| *data.length(i).unwrap().as_ref().unwrap())
+    let editor = &h.state().editor;
+    let lengths: Vec<f64> = (0..editor.rows().count())
+        .map(|i| *editor.row_length(i).unwrap().as_ref().unwrap())
         .collect();
     assert_eq!(lengths.len(), 3);
     assert!(
@@ -228,7 +228,6 @@ fn workflow_from_empty_template_to_auto_layout() {
     // One row: the status bar shows its length only.
     h.state_mut()
         .editor
-        .data
         .set_rows(vec![row("Store", "R2", "S1")]);
     h.run();
     assert!(h.query_by_label_contains("mm over").is_none());

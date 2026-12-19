@@ -178,7 +178,7 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, commands: &[Command]) ->
             doc: editor.doc.clone(),
             draft: number,
             template: Box::new(template),
-            data: editor.data.selected_data(),
+            data: editor.shown_data(),
             region,
         },
     );

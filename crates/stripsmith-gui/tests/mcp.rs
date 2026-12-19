@@ -158,6 +158,48 @@ fn ai_edits_arrive_in_the_editor() {
     std::thread::sleep(Duration::from_millis(50));
 }
 
+/// The user's request "add three names to the data set": the rows land in
+/// the Data panel, and the user's edits read back over MCP.
+#[test]
+fn ai_sets_the_data_rows_of_the_panel() {
+    let mut h = harness(ThemePreference::Light);
+    let url = start(&mut h, false);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = rt.block_on(connect(&url));
+    let set = rt.block_on(call(
+        &client,
+        "set_data_rows",
+        json!({"doc": "editor", "shown_row": 2, "rows": [
+            {"name": "Tomtenissen"}, {"name": "Pepparkaksgumman"}, {"name": "Lussekatten Lisa"}
+        ]}),
+    ));
+    assert_eq!(set["row_count"], 3);
+    wait_for(&mut h, "AI rows in the panel", |a| {
+        a.editor.rows().count() == 3
+    });
+    h.run();
+    h.get_by_label("3 rows");
+    h.get_by_label("Preview of row 3");
+    let editor = &mut h.state_mut().editor;
+    assert_eq!(editor.preview.data().unwrap()["name"], "Pepparkaksgumman");
+    assert!(!editor.is_dirty());
+
+    // The user removes a row; the revision the client holds is stale.
+    editor.remove_row();
+    let read = rt.block_on(call(&client, "get_data_rows", json!({"doc": "editor"})));
+    assert_eq!(
+        read["rows"],
+        json!([{"name": "Tomtenissen"}, {"name": "Lussekatten Lisa"}])
+    );
+    assert_eq!(read["shown_row"], 2);
+    assert_ne!(read["revision"], set["revision"]);
+    rt.block_on(async { client.cancel().await.unwrap() });
+
+    h.state_mut().mcp_prefs.enabled = false;
+    h.step();
+    std::thread::sleep(Duration::from_millis(50));
+}
+
 #[test]
 fn copy_setup_command_confirms_with_toast() {
     let mut h = harness_with(None, ThemePreference::Light);

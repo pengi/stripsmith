@@ -86,8 +86,9 @@ pub struct PrintParams {
     /// Document id from list_documents, or `editor` for the document in
     /// the editor window.
     doc: String,
-    /// Data rows, one label each, `[{field: value}]`. Without rows, one
-    /// label with field defaults.
+    /// Data rows, one label each, `[{field: value}]`; for the document's
+    /// own rows pass those of get_data_rows. Without rows, one label with
+    /// field defaults.
     rows: Option<Vec<Row>>,
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,
@@ -116,7 +117,8 @@ pub struct AutoParams {
     /// Document id from list_documents, or `editor` for the document in
     /// the editor window.
     doc: String,
-    /// Data rows, one label each. Without rows, one label with defaults.
+    /// Data rows, one label each; for the document's own rows pass those
+    /// of get_data_rows. Without rows, one label with defaults.
     rows: Option<Vec<Row>>,
     /// Printer name or URI; see `printer_status`.
     printer: Option<String>,

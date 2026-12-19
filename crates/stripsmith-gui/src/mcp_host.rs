@@ -6,16 +6,19 @@
 //! change, or turning the endpoint off and on, restarts it; printing, the
 //! default printer and the root folder are [`SharedOptions`] the running
 //! server reads per call, so AI sessions survive those changes. Tool calls
-//! lock the workspace per call; a watcher task polls the workspace
-//! revisions every [`WATCH_INTERVAL`] (with `try_lock`, so it never waits
-//! behind the UI) and wakes the UI on a change.
+//! lock the workspace per call; a watcher task polls the revisions of the
+//! documents and their data rows every [`WATCH_INTERVAL`] (with
+//! `try_lock`, so it never waits behind the UI) and wakes the UI on a
+//! change.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::egui;
+use stripsmith_app::{DataRows, DocId, Workspace};
 use stripsmith_mcp::{ServerOptions, SharedOptions, SharedWorkspace, http_url, serve_http};
 use tokio::sync::oneshot;
 
@@ -272,21 +275,27 @@ fn serve(
     rt.shutdown_timeout(SHUTDOWN_TIMEOUT);
 }
 
-/// Wakes the UI when a document changes. `try_lock` skips a tick while
-/// the UI or a tool call holds the workspace.
+/// State of one open document the watcher compares: id, revision, dirty
+/// flag, path and revision of the data rows.
+type Seen = (DocId, u64, bool, Option<PathBuf>, Option<u64>);
+
+fn seen(ws: &Workspace) -> Vec<Seen> {
+    ws.list()
+        .into_iter()
+        .map(|d| {
+            let rows = ws.rows(&d.id).ok().map(DataRows::revision);
+            (d.id, d.revision, d.dirty, d.path, rows)
+        })
+        .collect()
+}
+
+/// Wakes the UI when a document or its data rows change. `try_lock` skips
+/// a tick while the UI or a tool call holds the workspace.
 async fn watch(ws: SharedWorkspace, ctx: egui::Context) {
     let mut last = None;
     loop {
         tokio::time::sleep(WATCH_INTERVAL).await;
-        let seen = match ws.try_lock() {
-            Ok(w) => Some(
-                w.list()
-                    .iter()
-                    .map(|d| (d.id.clone(), d.revision, d.dirty, d.path.clone()))
-                    .collect::<Vec<_>>(),
-            ),
-            Err(_) => None,
-        };
+        let seen = ws.try_lock().ok().map(|w| seen(&w));
         if let Some(seen) = seen {
             if last.as_ref().is_some_and(|l| *l != seen) {
                 ctx.request_repaint();
@@ -306,6 +315,37 @@ mod tests {
             setup_command(&url_for(7413)),
             "claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp"
         );
+    }
+
+    /// A change of the data rows alone repaints a window without input.
+    #[test]
+    fn watcher_wakes_the_ui_on_data_rows() {
+        let mut ws = Workspace::new(stripsmith_app::WorkspaceOptions {
+            system_fonts: false,
+            font_dirs: Vec::new(),
+        })
+        .unwrap();
+        let doc = ws.new_document(12.0, 180, "t").unwrap();
+        let ws: SharedWorkspace = Arc::new(Mutex::new(ws));
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = tx.send(());
+        });
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let watcher = rt.spawn(watch(ws.clone(), ctx));
+        assert!(rx.recv_timeout(3 * WATCH_INTERVAL).is_err(), "no change");
+        ws.lock()
+            .unwrap()
+            .edit_rows(&doc, |r| r.set_cell(0, "name", "Ada"))
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("repaint after a change of the rows");
+        watcher.abort();
     }
 
     #[test]

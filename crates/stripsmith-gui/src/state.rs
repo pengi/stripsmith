@@ -4,7 +4,7 @@
 //!
 //! The workspace is shared with the MCP endpoint (`Arc<Mutex<_>>`). The
 //! editor locks it per operation and never across a frame; it keeps a copy
-//! of the document's template and summary, refreshed by
+//! of the document's template, summary and data rows, refreshed by
 //! [`Editor::refresh`] after its own changes and by [`Editor::poll`] at
 //! the start of each frame, which picks up changes made by other clients,
 //! including a switch of the editor document
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use stripsmith_app::{ApplyOptions, DocId, DocumentInfo, Workspace};
+use stripsmith_app::{ApplyOptions, DataRows, DocId, DocumentInfo, Row, Workspace, field_renames};
 use stripsmith_mcp::SharedWorkspace;
 use stripsmith_model::{Bounds, Cassette, Command, DeviceProfile, Point, TapeMedia, Template};
 
@@ -236,6 +236,7 @@ struct DocCache {
     /// Embedded font files and their sizes in bytes. Embedding changes no
     /// revision, so every refresh compares them.
     embedded_fonts: Vec<(String, usize)>,
+    rows: DataRows,
 }
 
 impl DocCache {
@@ -253,6 +254,7 @@ impl DocCache {
                 .clone(),
             profile: ws.profile(doc).ok(),
             embedded_fonts: embedded_fonts(ws, doc),
+            rows: ws.rows(doc).expect("editor document stays open").clone(),
         }
     }
 }
@@ -268,23 +270,6 @@ fn embedded_fonts(ws: &Workspace, doc: &DocId) -> Vec<(String, usize)> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// Returns the fields renamed between two versions of a template: same
-/// position, a name that left and a name that is new. Renames from the
-/// inspector, undo, redo and other clients all show this way.
-pub fn field_renames(before: &Template, after: &Template) -> Vec<(String, String)> {
-    if before.fields.len() != after.fields.len() {
-        return Vec::new();
-    }
-    let has = |t: &Template, n: &str| t.fields.iter().any(|f| f.name == n);
-    before
-        .fields
-        .iter()
-        .zip(&after.fields)
-        .filter(|(a, b)| a.name != b.name && !has(after, &a.name) && !has(before, &b.name))
-        .map(|(a, b)| (a.name.clone(), b.name.clone()))
-        .collect()
 }
 
 /// Asks for an image file; tests replace the native dialog.
@@ -320,7 +305,7 @@ pub struct Editor {
     pub fonts: FontsState,
     /// Tape catalogue of the product picker.
     pub products: ProductsState,
-    /// Data rows of the data panel; session data, not in the template.
+    /// View state of the data panel; the rows are in [`Editor::rows`].
     pub data: DataState,
     /// Background renderer of the canvas, drag, thumbnail and print
     /// previews.
@@ -371,9 +356,9 @@ impl Editor {
         lock_ws(&self.workspace)
     }
 
-    /// Re-reads the document's summary and, when its revision changed, its
-    /// template. Follows a switch of the workspace's editor document by
-    /// another client. Returns whether anything changed.
+    /// Re-reads the document's summary and, when their revision changed,
+    /// its template and data rows. Follows a switch of the workspace's
+    /// editor document by another client. Returns whether anything changed.
     pub fn refresh(&mut self) -> bool {
         let workspace = self.workspace.clone();
         self.refresh_from(lock_ws(&workspace))
@@ -405,14 +390,17 @@ impl Editor {
             return false;
         };
         let embedded = embedded_fonts(&ws, &self.doc);
-        if info == self.cache.info && embedded == self.cache.embedded_fonts {
+        let rows_changed = ws
+            .rows(&self.doc)
+            .is_ok_and(|r| r.revision() != self.cache.rows.revision());
+        if info == self.cache.info && embedded == self.cache.embedded_fonts && !rows_changed {
             return false;
         }
         if info.revision != self.cache.info.revision {
             let cache = DocCache::read(&ws, &self.doc);
             drop(ws);
-            for (old, new) in field_renames(&self.cache.template, &cache.template) {
-                self.data.rename_column(&old, &new);
+            self.data.rows_changed(&self.cache.rows, &cache.rows);
+            for (old, new) in field_renames(&self.cache.template.fields, &cache.template.fields) {
                 self.inspector.field_row.follow_rename(&old, &new);
             }
             self.cache = cache;
@@ -421,8 +409,43 @@ impl Editor {
         } else {
             self.cache.info = info;
             self.cache.embedded_fonts = embedded;
+            if rows_changed && let Ok(rows) = ws.rows(&self.doc) {
+                let rows = rows.clone();
+                drop(ws);
+                // Rows of another client did not come from the loaded file.
+                self.data.ignored.clear();
+                self.take_rows(rows);
+            }
         }
         true
+    }
+
+    fn take_rows(&mut self, rows: DataRows) {
+        self.data.rows_changed(&self.cache.rows, &rows);
+        self.cache.rows = rows;
+    }
+
+    /// Returns the document's data rows as of the last refresh.
+    pub fn rows(&self) -> &DataRows {
+        &self.cache.rows
+    }
+
+    /// Returns the values of the shown data row.
+    pub fn shown_data(&self) -> Row {
+        self.rows().shown_row().clone()
+    }
+
+    /// Applies a user edit of the data rows to the workspace and re-reads
+    /// them; a failure shows as an error toast and changes nothing.
+    pub fn edit_rows(&mut self, edit: impl FnOnce(&mut DataRows) -> stripsmith_app::Result<()>) {
+        let result = self.ws().edit_rows(&self.doc, |rows| {
+            edit(rows)?;
+            Ok(rows.clone())
+        });
+        match result {
+            Ok(rows) => self.take_rows(rows),
+            Err(e) => self.report(e),
+        }
     }
 
     /// Returns the template as of the last [`Editor::refresh`].
@@ -489,7 +512,7 @@ impl Editor {
         }
         let options = ApplyOptions {
             label: label.map(str::to_owned),
-            row: Some(self.data.selected_data()),
+            row: Some(self.shown_data()),
             ..ApplyOptions::default()
         };
         let result = self.ws().apply_with(&self.doc, commands, options);
@@ -541,8 +564,8 @@ impl Editor {
         self.toasts.push(Level::Error, error.to_string());
     }
 
-    /// Replaces the open document with `doc` and resets selection, view
-    /// and data rows.
+    /// Replaces the open document with `doc` and resets selection and
+    /// view; the previous document's data rows go with it.
     pub fn switch_to(&mut self, doc: DocId) {
         let old = self.doc.clone();
         let cache = {
@@ -556,14 +579,15 @@ impl Editor {
             DocCache::read(&ws, &doc)
         };
         self.adopt(doc, cache);
-        self.data.reset();
     }
 
     /// Shows `doc`, already the workspace's editor document, and resets
-    /// selection, view and edits in progress. Data rows stay.
+    /// selection, view and edits in progress. The data panel shows the
+    /// rows of `doc`.
     fn adopt(&mut self, doc: DocId, cache: DocCache) {
         self.doc = doc;
         self.cache = cache;
+        self.data.reset();
         self.selection.clear();
         // Registering the editor document cleared the workspace's copy.
         self.published.clear();

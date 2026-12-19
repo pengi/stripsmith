@@ -17,6 +17,7 @@ use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::data_panel::DataDialog;
 use stripsmith_gui::panels::PanelKind;
 use stripsmith_gui::products::ProductsState;
+use stripsmith_gui::state::lock_ws;
 use stripsmith_gui::toasts::Level;
 use stripsmith_model::{
     Cassette, Color, Command, ElementKind, EnforceMaterial, Field, FontRef, Material, MaterialType,
@@ -580,22 +581,21 @@ fn data_panel_imports_rows_and_previews_selection() {
         "{:?}",
         editor.toasts.errors()
     );
-    assert_eq!(editor.data.rows.len(), 3);
+    assert_eq!(editor.rows().count(), 3);
     assert_eq!(editor.data.ignored, ["unused"]);
-    assert_eq!(editor.data.selected, 0);
+    assert_eq!(editor.rows().shown(), 0);
     let first: Row =
         serde_json::from_value(json!({"name": "Grace Hopper", "dept": "Navy"})).unwrap();
     assert_eq!(editor.preview.data(), Some(&first));
 
     // The empty required cell of row 3 is flagged.
-    let t = editor.template().clone();
-    assert_eq!(editor.data.missing(&t), [(2, "dept".to_owned())]);
+    assert_eq!(editor.missing_values(), [(2, "dept".to_owned())]);
     h.get_by_label_contains("1 missing value");
 
     h.get_by_role_and_label(Role::Button, "Row 2").click();
     h.run();
     let editor = &h.state().editor;
-    assert_eq!(editor.data.selected, 1);
+    assert_eq!(editor.rows().shown(), 1);
     let second: Row =
         serde_json::from_value(json!({"name": "Alan Turing", "dept": "Bletchley"})).unwrap();
     assert_eq!(editor.preview.data(), Some(&second), "canvas renders row 2");
@@ -605,7 +605,7 @@ fn data_panel_imports_rows_and_previews_selection() {
     h.get_by_label("Preview of row 3").click();
     h.run();
     let editor = &h.state().editor;
-    assert_eq!(editor.data.selected, 2);
+    assert_eq!(editor.rows().shown(), 2);
     let err = editor.preview.error().unwrap_or_default();
     assert!(err.contains("dept"), "{err}");
     // Rows are session data: the template stays unchanged.
@@ -621,11 +621,11 @@ fn data_panel_edits_and_saves_csv() {
         Box::new(move |d| (d == DataDialog::Save).then(|| target.clone()));
     h.get_by_label("Add row").click();
     h.run();
-    assert_eq!(h.state().editor.data.rows.len(), 4);
-    assert_eq!(h.state().editor.data.selected, 1, "inserted after row 1");
+    assert_eq!(h.state().editor.rows().count(), 4);
+    assert_eq!(h.state().editor.rows().shown(), 1, "inserted after row 1");
     h.get_by_label("Remove row").click();
     h.run();
-    assert_eq!(h.state().editor.data.rows.len(), 3);
+    assert_eq!(h.state().editor.rows().count(), 3);
     h.get_by_label_contains("Save data").click();
     h.run();
     let text = std::fs::read_to_string(&out).unwrap();
@@ -639,6 +639,110 @@ fn data_panel_edits_and_saves_csv() {
     assert!(!rows[2].contains_key("name"));
 }
 
+/// Returns the cell that holds `value` in the row labelled `row` of the
+/// data table.
+fn cell<'a>(
+    h: &'a Harness<'_, StripsmithApp>,
+    row: &'a str,
+    value: &'a str,
+) -> egui_kittest::Node<'a> {
+    h.get_all_by_role_and_label(Role::TextInput, row)
+        .find(|n| n.accesskit_node().value().unwrap_or_default() == value)
+        .unwrap_or_else(|| panic!("cell `{value}` of `{row}`"))
+}
+
+#[test]
+fn typed_cells_reach_the_workspace() {
+    let mut h = three_rows();
+    let dirty = h.state().editor.is_dirty();
+    let revision = h.state().editor.info().revision;
+    cell(&h, "Row 2", "Bletchley").click();
+    h.run();
+    assert_eq!(h.state().editor.rows().shown(), 1, "focus shows the row");
+    h.key_press(egui::Key::End);
+    for c in [" ", "P", "a", "r", "k"] {
+        h.event(egui::Event::Text(c.to_owned()));
+        h.step();
+    }
+    h.run();
+    assert!(cell(&h, "Row 2", "Bletchley Park").is_focused());
+    let editor = &h.state().editor;
+    {
+        let ws = editor.ws();
+        let rows = ws.rows(&editor.doc).unwrap();
+        assert_eq!(rows.rows()[1]["dept"], "Bletchley Park");
+        assert_eq!((rows.count(), rows.shown()), (3, 1));
+    }
+    assert_eq!(editor.preview.data().unwrap()["dept"], "Bletchley Park");
+    assert_eq!(editor.is_dirty(), dirty);
+    assert_eq!(editor.info().revision, revision);
+
+    // Another client adds a row while the cell has the keyboard.
+    let workspace = editor.workspace.clone();
+    let doc = editor.doc.clone();
+    lock_ws(&workspace)
+        .edit_rows(&doc, |r| {
+            r.append(vec![
+                serde_json::from_value(json!({"name": "Ada"})).unwrap(),
+            ]);
+            Ok(())
+        })
+        .unwrap();
+    h.event(egui::Event::Text("!".to_owned()));
+    h.run();
+    assert!(cell(&h, "Row 2", "Bletchley Park!").is_focused());
+    assert_eq!(h.state().editor.rows().count(), 4);
+}
+
+/// Rows another client sets show in the panel, on the canvas and in the
+/// lengths without user input.
+#[test]
+fn outside_row_changes_show_in_the_window() {
+    let mut h = three_rows();
+    let workspace = h.state().editor.workspace.clone();
+    let doc = h.state().editor.doc.clone();
+    let before: Vec<_> = (0..2)
+        .map(|i| h.state().editor.row_length(i).cloned())
+        .collect();
+    assert!(
+        before.iter().all(|l| matches!(l, Some(Ok(_)))),
+        "{before:?}"
+    );
+    lock_ws(&workspace)
+        .edit_rows(&doc, |r| {
+            r.replace(vec![
+                serde_json::from_value(json!({"name": "Tomtenissen", "dept": "Nordpolen"}))
+                    .unwrap(),
+                serde_json::from_value(json!({"name": "Lussekatten Lisa", "dept": "Köket"}))
+                    .unwrap(),
+            ]);
+            r.show(1)
+        })
+        .unwrap();
+    h.run();
+    h.get_by_label("2 rows");
+    cell(&h, "Row 1", "Tomtenissen");
+    cell(&h, "Row 2", "Lussekatten Lisa");
+    assert!(h.query_by_label("Preview of row 3").is_none());
+    let editor = &h.state().editor;
+    assert_eq!(editor.preview.data().unwrap()["name"], "Lussekatten Lisa");
+    assert!(editor.data.ignored.is_empty(), "not from the loaded file");
+    assert!((0..2).all(|i| matches!(editor.row_length(i), Some(Ok(_)))));
+
+    // A rename by another client moves the column's values.
+    lock_ws(&workspace)
+        .apply(
+            &doc,
+            vec![Command::UpdateField {
+                name: "dept".into(),
+                properties: serde_json::from_value(json!({"name": "team"})).unwrap(),
+            }],
+        )
+        .unwrap();
+    h.run();
+    assert_eq!(h.state().editor.rows().rows()[1]["team"], "Köket");
+}
+
 #[test]
 fn field_rename_renames_data_column() {
     let mut h = three_rows();
@@ -648,11 +752,11 @@ fn field_rename_renames_data_column() {
     };
     let editor = &mut h.state_mut().editor;
     assert!(editor.apply(vec![rename("dept", "team")]));
-    assert_eq!(editor.data.rows[0]["team"], "Navy");
-    assert!(!editor.data.rows[0].contains_key("dept"));
+    assert_eq!(editor.rows().rows()[0]["team"], "Navy");
+    assert!(!editor.rows().rows()[0].contains_key("dept"));
     editor.undo();
-    assert_eq!(editor.data.rows[1]["dept"], "Bletchley");
-    assert!(!editor.data.rows[1].contains_key("team"));
+    assert_eq!(editor.rows().rows()[1]["dept"], "Bletchley");
+    assert!(!editor.rows().rows()[1].contains_key("team"));
 }
 
 #[test]

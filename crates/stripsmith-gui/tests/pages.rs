@@ -526,7 +526,7 @@ fn page_printer_status_and_print_dialog() {
         .iter()
         .map(|x| serde_json::from_value(json!({ "x": x })).unwrap())
         .collect();
-    editor.data.set_rows(rows);
+    editor.set_rows(rows);
     wait_for(&mut h, "page status", |a| {
         a.printers.page_report().is_some()
     });

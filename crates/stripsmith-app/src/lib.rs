@@ -8,7 +8,8 @@
 //!   [`page_print`]). Operations return structured outcomes; warnings and
 //!   template issues are data ([`Warning`], [`Issue`]).
 //! - Documents: [`Workspace`] holds open templates with undo history,
-//!   resources and a shared renderer for interactive front ends; commands
+//!   resources, data rows ([`rows`]) and a shared renderer for interactive
+//!   front ends; commands
 //!   that leave out layout-derived values get them from the laid-out
 //!   label ([`complete`]).
 //! - Tape products: built-in catalogue plus `tapes.toml` ([`tapes`]).
@@ -31,6 +32,7 @@ pub mod model;
 pub mod page_print;
 pub mod preview;
 pub mod printing;
+pub mod rows;
 pub mod state;
 pub mod tapes;
 pub mod target;
@@ -68,6 +70,7 @@ pub use printing::{
     job_warnings, loaded_tape, print, printer_tape, start, state_name, status, tape_check,
     tape_set, tape_show,
 };
+pub use rows::{DataRows, ImportedRows, field_renames, import_rows};
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
 pub use stripsmith_render::{
     BarcodeFacts, ElementBounds, ElementFacts, FactsKind, LabelScene, MeasuredLabel, PreviewMode,

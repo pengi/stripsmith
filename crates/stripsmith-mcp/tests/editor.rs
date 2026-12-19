@@ -273,6 +273,7 @@ async fn tools_have_titles_and_structured_output() {
         structured,
         [
             "apply_commands",
+            "get_data_rows",
             "get_template",
             "list_documents",
             "list_fonts",
@@ -281,6 +282,8 @@ async fn tools_have_titles_and_structured_output() {
             "measure_labels",
             "new_template",
             "open_template",
+            "set_data_rows",
+            "show_data_row",
             "show_in_editor",
             "validate"
         ]
@@ -322,6 +325,9 @@ async fn tools_have_titles_and_structured_output() {
         ("list_fonts", json!({"search": "dejavu"})),
         ("list_tape_products", json!({"search": "TZe-241"})),
         ("validate", json!({"doc": "editor"})),
+        ("get_data_rows", json!({"doc": "editor"})),
+        ("set_data_rows", json!({"doc": "editor", "rows": []})),
+        ("show_data_row", json!({"doc": "editor", "row": 1})),
     ] {
         structured(name, args).await;
     }
@@ -352,5 +358,303 @@ async fn tools_have_titles_and_structured_output() {
     let info: Value = serde_json::from_str(&text(&preview)).unwrap();
     assert!(info["layout"].is_object());
     assert_eq!(info["elements"], json!([]));
+    h.stop().await;
+}
+
+/// Adds the fields `name` (required) and `dept` to the editor document.
+async fn add_fields(h: &Host) {
+    h.ok(
+        "apply_commands",
+        json!({"doc": "editor", "commands": [
+            {"op": "add_field", "field": {"name": "name", "when_missing": "required"}},
+            {"op": "add_field", "field": {"name": "dept"}}
+        ]}),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_rows_read_set_append_and_show() {
+    let h = host(with_editor()).await;
+    add_fields(&h).await;
+    let read = h.ok("get_data_rows", json!({"doc": "editor"})).await;
+    assert_eq!(
+        read,
+        json!({"doc": h.doc.as_str(), "revision": 0, "row_count": 1, "shown_row": 1,
+               "fields": ["name", "dept"], "rows": [{}]})
+    );
+
+    // Empty rows hold nothing to lose: no revision needed, and appending
+    // leaves no blank row first.
+    let set = h
+        .ok(
+            "set_data_rows",
+            json!({"doc": "editor", "mode": "append",
+                   "rows": [{"name": "Tomtenissen", "Namn": "x"}, {"name": 7, "dept": ""}]}),
+        )
+        .await;
+    assert_eq!(
+        set,
+        json!({"doc": h.doc.as_str(), "revision": 1, "row_count": 2, "shown_row": 1,
+               "ignored": ["Namn"]})
+    );
+    let set = h
+        .ok(
+            "set_data_rows",
+            json!({"doc": h.doc.as_str(), "mode": "append", "shown_row": 3,
+                   "rows": [{"name": "Lussekatten Lisa"}]}),
+        )
+        .await;
+    assert_eq!(
+        (&set["row_count"], &set["shown_row"]),
+        (&json!(3), &json!(3))
+    );
+    assert_eq!(set["ignored"], json!([]));
+    let shown = h
+        .ok("show_data_row", json!({"doc": "editor", "row": 2}))
+        .await;
+    assert_eq!(shown["shown_row"], 2);
+    let read = h.ok("get_data_rows", json!({"doc": "editor"})).await;
+    assert_eq!(
+        read["rows"],
+        json!([{"name": "Tomtenissen"}, {"name": "7"}, {"name": "Lussekatten Lisa"}])
+    );
+    assert_eq!(read["revision"], shown["revision"]);
+
+    // Rows are session data of one document.
+    let info = h.editor_info().await;
+    assert_eq!(info["revision"], 1);
+    assert_eq!(info["undo_label"], "AI edit");
+    let other = h.ok("new_template", json!({"size": 9})).await;
+    let read = h.ok("get_data_rows", json!({"doc": other["doc"]})).await;
+    assert_eq!(read["rows"], json!([{}]));
+
+    // Rendering takes rows per call, never the document's.
+    let r = h.call("render_preview", json!({"doc": "editor"})).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    let out = h
+        .ok(
+            "measure_labels",
+            json!({"doc": "editor", "rows": read["rows"]}),
+        )
+        .await;
+    assert_eq!(out["labels"].as_array().unwrap().len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_data_rows_refusals_change_nothing() {
+    let h = host(with_editor()).await;
+    add_fields(&h).await;
+    h.ok(
+        "set_data_rows",
+        json!({"doc": "editor", "rows": [{"name": "Ada"}]}),
+    )
+    .await;
+    let before = h.ok("get_data_rows", json!({"doc": "editor"})).await;
+    let rows = json!([{"name": "Bob"}]);
+    let stale = "[conflict error]: Expected data rows revision 0, actual 1: read data rows first";
+    let source = "[mcp error]: Invalid arguments: give either `rows` or `path`";
+    for (args, expected) in [
+        (
+            json!({"doc": "editor", "rows": rows}),
+            "[mcp error]: Missing `expected_revision`: data rows hold values, read them with get_data_rows first",
+        ),
+        (
+            json!({"doc": "editor", "rows": rows, "expected_revision": 0}),
+            stale,
+        ),
+        (
+            json!({"doc": "editor", "rows": rows, "expected_revision": 0, "mode": "append"}),
+            stale,
+        ),
+        (json!({"doc": "editor", "expected_revision": 1}), source),
+        (
+            json!({"doc": "editor", "rows": rows, "path": "a.csv", "expected_revision": 1}),
+            source,
+        ),
+        (
+            json!({"doc": "editor", "rows": rows, "expected_revision": 1, "shown_row": 2}),
+            "[workspace error]: Unknown data row 2, expected 1 to 1",
+        ),
+        (
+            json!({"doc": "editor", "rows": rows, "expected_revision": 1, "shown_row": 0}),
+            "[mcp error]: Invalid data row 0, expected 1 or above",
+        ),
+        (
+            json!({"doc": "editor", "rows": [{"name": ["Bob"]}], "expected_revision": 1}),
+            "[data error]: Invalid value for `name` in row 1, expected scalar",
+        ),
+        (
+            json!({"doc": "editor", "rows": [{"Namn": "Bob", "x": "1"}], "expected_revision": 1}),
+            "[mcp error]: Unknown columns `Namn`, `x`, expected template fields `name`, `dept`",
+        ),
+    ] {
+        assert_eq!(h.err("set_data_rows", args).await, expected);
+    }
+    let msg = h
+        .err("show_data_row", json!({"doc": "editor", "row": 2}))
+        .await;
+    assert_eq!(
+        msg,
+        "[workspace error]: Unknown data row 2, expected 1 to 1"
+    );
+    assert_eq!(
+        h.ok("get_data_rows", json!({"doc": "editor"})).await,
+        before
+    );
+
+    let set = h
+        .ok(
+            "set_data_rows",
+            json!({"doc": "editor", "rows": rows, "expected_revision": 1}),
+        )
+        .await;
+    assert_eq!(set["revision"], 2);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_rows_files_stay_below_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let h = host(ServerOptions {
+        root: Some(root.path().to_owned()),
+        ..with_editor()
+    })
+    .await;
+    add_fields(&h).await;
+    let csv = "dept,unused,name\nNavy,x,Grace\n";
+    std::fs::write(root.path().join("in.csv"), csv).unwrap();
+    std::fs::write(outside.path().join("in.csv"), csv).unwrap();
+
+    let set = h
+        .ok("set_data_rows", json!({"doc": "editor", "path": "in.csv"}))
+        .await;
+    assert_eq!(set["ignored"], json!(["unused"]));
+    let saved = h
+        .ok(
+            "save_data_rows",
+            json!({"doc": "editor", "path": "out.csv"}),
+        )
+        .await;
+    let out = root.path().canonicalize().unwrap().join("out.csv");
+    assert_eq!(
+        saved,
+        json!({"path": out.display().to_string(), "row_count": 1})
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "name,dept\nGrace,Navy\n"
+    );
+
+    let before = h.ok("get_data_rows", json!({"doc": "editor"})).await;
+    for bad in [
+        outside.path().join("in.csv").display().to_string(),
+        "../in.csv".to_owned(),
+    ] {
+        let expected = format!("[mcp error]: Invalid path `{bad}`: outside root");
+        let args = json!({"doc": "editor", "path": bad, "expected_revision": before["revision"]});
+        assert_eq!(h.err("set_data_rows", args).await, expected);
+        let args = json!({"doc": "editor", "path": bad});
+        assert_eq!(h.err("save_data_rows", args).await, expected);
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.path().join("in.csv")).unwrap(),
+        csv
+    );
+    let msg = h
+        .err(
+            "save_data_rows",
+            json!({"doc": "editor", "path": "a.strip"}),
+        )
+        .await;
+    assert_eq!(msg, "[mcp error]: Invalid path `a.strip`, expected `.csv`");
+    assert!(!root.path().join("a.strip").exists());
+    assert_eq!(
+        h.ok("get_data_rows", json!({"doc": "editor"})).await,
+        before
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn show_in_editor_keeps_data_rows_with_values() {
+    let h = host(with_editor()).await;
+    add_fields(&h).await;
+    h.ok(
+        "set_data_rows",
+        json!({"doc": "editor", "rows": [{"name": "Ada"}]}),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.strip").display().to_string();
+    h.ok("save_template", json!({"doc": "editor", "path": path}))
+        .await;
+    let new = h.ok("new_template", json!({"size": 9})).await["doc"].clone();
+
+    assert_eq!(
+        h.err("show_in_editor", json!({"doc": new})).await,
+        "[mcp error]: Editor document has data rows: save them with save_data_rows, then pass `discard_data_rows`"
+    );
+    let read = h.ok("get_data_rows", json!({"doc": "editor"})).await;
+    assert_eq!(read["rows"], json!([{"name": "Ada"}]));
+    h.ok("show_in_editor", json!({"doc": "editor"})).await;
+
+    let shown = h
+        .ok(
+            "show_in_editor",
+            json!({"doc": new, "discard_data_rows": true}),
+        )
+        .await;
+    assert_eq!(shown["editor"], new);
+    h.stop().await;
+}
+
+/// Clients reject a result without a property its schema requires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_row_tools_describe_their_effect() {
+    let h = host(with_editor()).await;
+    let tools = h.tools().await;
+    let tool = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+    for (name, read_only, destructive, idempotent) in [
+        ("get_data_rows", Some(true), None, Some(true)),
+        ("set_data_rows", Some(false), Some(true), Some(false)),
+        ("show_data_row", Some(false), Some(false), Some(true)),
+        ("save_data_rows", Some(false), Some(true), Some(true)),
+    ] {
+        let ann = tool(name).annotations.as_ref().unwrap();
+        assert_eq!(
+            (
+                ann.read_only_hint,
+                ann.destructive_hint,
+                ann.idempotent_hint
+            ),
+            (read_only, destructive, idempotent),
+            "{name}"
+        );
+    }
+    for (name, args) in [
+        ("get_data_rows", json!({"doc": "editor"})),
+        ("set_data_rows", json!({"doc": "editor", "rows": [{}]})),
+        ("show_data_row", json!({"doc": "editor", "row": 1})),
+    ] {
+        let schema = tool(name).output_schema.as_ref().unwrap();
+        let result = h.ok(name, args).await;
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        required.sort_unstable();
+        let returned: Vec<&String> = result.as_object().unwrap().keys().collect();
+        assert_eq!(returned, required, "{name}");
+        for key in returned {
+            assert!(schema["properties"].get(key).is_some(), "{name}: {key}");
+        }
+    }
+    let input = &tool("set_data_rows").input_schema;
+    assert_eq!(input.get("required"), Some(&json!(["doc"])));
     h.stop().await;
 }

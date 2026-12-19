@@ -3,9 +3,13 @@
 //! export and a batch preview strip. A column header dragged onto the
 //! label adds a text bound to its field ([`crate::field_drag`]).
 //!
-//! Rows are session data, not part of the template. An empty cell counts
-//! as no value, so the field's default applies; the canvas renders the
-//! selected row.
+//! Rows are session data of the document in the shared workspace
+//! ([`DataRows`]), not part of the template, so MCP clients read and change
+//! the rows this panel shows. An empty cell counts as no value, so the
+//! field's default applies; the canvas renders the shown row.
+//!
+//! The panel draws the editor's copy of the rows ([`Editor::rows`]) and
+//! writes each user edit to the workspace at once ([`Editor::edit_rows`]).
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -17,7 +21,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as icon;
 use serde_json::Value;
-use stripsmith_app::{DocId, Row, read_rows, write_csv};
+use stripsmith_app::{DataRows, DocId, Row, import_rows, read_rows};
 use stripsmith_model::{Template, WhenMissing};
 
 use crate::field_drag::FieldDrag;
@@ -115,12 +119,9 @@ pub fn length_range<'a>(
     Some((min, max, ok.len()))
 }
 
-/// Rows of field values and the panel's view state.
+/// View state of the panel; the rows are the document's
+/// ([`Editor::rows`]).
 pub struct DataState {
-    /// Field values per row; never empty.
-    pub rows: Vec<Row>,
-    /// Index of the row the canvas shows.
-    pub selected: usize,
     pub picker: DataPicker,
     /// Columns of the last loaded file that name no template field.
     pub ignored: Vec<String>,
@@ -134,8 +135,6 @@ pub struct DataState {
 impl Default for DataState {
     fn default() -> Self {
         Self {
-            rows: vec![Row::new()],
-            selected: 0,
             picker: Box::new(pick_dialog),
             ignored: Vec::new(),
             thumbs: HashMap::new(),
@@ -154,18 +153,10 @@ pub fn cell(row: &Row, field: &str) -> String {
     }
 }
 
-/// Returns `row` without empty values, so field defaults apply to them.
-pub fn bound_data(row: &Row) -> Row {
-    row.iter()
-        .filter(|(_, v)| !matches!(v, Value::Null) && v.as_str() != Some(""))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
-}
-
 /// Returns a hash of the values `row` binds, for cache keys.
 pub fn row_hash(row: &Row) -> u64 {
     let mut h = DefaultHasher::new();
-    for (k, v) in bound_data(row) {
+    for (k, v) in row {
         k.hash(&mut h);
         v.to_string().hash(&mut h);
     }
@@ -208,19 +199,19 @@ pub fn refresh_lengths(editor: &mut Editor) {
         }
     }
     let info = editor.info();
-    let key = (info.id, info.revision, rows_hash(&editor.data.rows));
+    let key = (info.id, info.revision, rows_hash(editor.rows().rows()));
     let measured = editor
         .data
         .lengths
         .as_ref()
         .filter(|l| (&l.of.0, l.of.1) == (&key.0, key.1));
     let mut todo: Vec<(u64, Row)> = Vec::new();
-    for row in &editor.data.rows {
+    for row in editor.rows().rows() {
         let h = row_hash(row);
         if !measured.is_some_and(|l| l.by_row.contains_key(&h))
             && !todo.iter().any(|(t, _)| *t == h)
         {
-            todo.push((h, bound_data(row)));
+            todo.push((h, row.clone()));
         }
     }
     if todo.is_empty() || editor.data.measuring.as_ref() == Some(&key) {
@@ -248,21 +239,34 @@ pub fn missing_fields<'a>(t: &'a Template, row: &Row) -> Vec<&'a str> {
 }
 
 impl DataState {
-    /// Returns the selected row's values to bind.
-    pub fn selected_data(&self) -> Row {
-        self.rows
-            .get(self.selected)
-            .map(bound_data)
-            .unwrap_or_default()
+    /// Drops the thumbnails after a change from `old` to `new` rows. A
+    /// change of one row keeps them: its old image shows until the new
+    /// one arrives, the others stay valid.
+    pub(crate) fn rows_changed(&mut self, old: &DataRows, new: &DataRows) {
+        let (old, new) = (old.rows(), new.rows());
+        if old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() > 1 {
+            self.thumbs.clear();
+        }
     }
 
+    /// Forgets what belongs to the rows of the previous document.
+    pub(crate) fn reset(&mut self) {
+        self.ignored.clear();
+        self.thumbs.clear();
+        self.lengths = None;
+        self.measuring = None;
+    }
+}
+
+impl Editor {
     /// Returns (row index, field) of every missing required value.
-    pub fn missing(&self, t: &Template) -> Vec<(usize, String)> {
-        self.rows
+    pub fn missing_values(&self) -> Vec<(usize, String)> {
+        self.rows()
+            .rows()
             .iter()
             .enumerate()
             .flat_map(|(i, row)| {
-                missing_fields(t, row)
+                missing_fields(self.template(), row)
                     .into_iter()
                     .map(move |f| (i, f.to_owned()))
             })
@@ -271,63 +275,59 @@ impl DataState {
 
     /// Returns the last measured length of row `i`; `None` before its
     /// first measurement.
-    pub fn length(&self, i: usize) -> Option<&Result<f64, String>> {
-        let row = self.rows.get(i)?;
-        self.lengths.as_ref()?.by_row.get(&row_hash(row))
+    pub fn row_length(&self, i: usize) -> Option<&Result<f64, String>> {
+        let row = self.rows().rows().get(i)?;
+        self.data.lengths.as_ref()?.by_row.get(&row_hash(row))
     }
 
     /// Returns the shortest and longest length over the rows and the
     /// number of rows measured; `None` when no row measured.
     pub fn length_range(&self) -> Option<(f64, f64, usize)> {
-        length_range((0..self.rows.len()).filter_map(|i| self.length(i)))
+        length_range((0..self.rows().count()).filter_map(|i| self.row_length(i)))
     }
 
-    /// Replaces the rows; no rows leave one empty row.
+    /// Replaces the rows and shows the first; no rows leave one empty row.
     pub fn set_rows(&mut self, rows: Vec<Row>) {
-        self.rows = if rows.is_empty() {
-            vec![Row::new()]
-        } else {
-            rows
-        };
-        self.selected = 0;
-        self.thumbs.clear();
+        self.edit_rows(|r| {
+            r.replace(rows);
+            Ok(())
+        });
     }
 
-    /// Appends an empty row after the selected one and selects it.
+    /// Adds an empty row after the shown one and shows it.
     pub fn add_row(&mut self) {
-        let at = (self.selected + 1).min(self.rows.len());
-        self.rows.insert(at, Row::new());
-        self.selected = at;
-        self.thumbs.clear();
+        self.edit_rows(|r| r.insert(r.shown() + 1, Row::new()));
     }
 
-    /// Removes the selected row; the last row stays, emptied.
+    /// Removes the shown row; the last row stays, emptied.
     pub fn remove_row(&mut self) {
-        if self.rows.len() <= 1 {
-            self.rows = vec![Row::new()];
-        } else {
-            self.rows.remove(self.selected);
-        }
-        self.selected = self.selected.min(self.rows.len() - 1);
-        self.thumbs.clear();
+        let shown = self.rows().shown();
+        self.edit_row(shown, |r| r.remove(shown));
     }
 
-    /// Moves the values of column `old` to `new` after a field rename.
-    pub fn rename_column(&mut self, old: &str, new: &str) {
-        for row in &mut self.rows {
-            if !row.contains_key(new)
-                && let Some(v) = row.remove(old)
-            {
-                row.insert(new.to_owned(), v);
+    /// Shows row `i` on the canvas.
+    pub fn show_row(&mut self, i: usize) {
+        if i != self.rows().shown() {
+            self.edit_row(i, |r| r.show(i));
+        }
+    }
+
+    /// Applies a user edit of row `i`, unless another client replaced the
+    /// row since the window last showed it: the edit was meant for the
+    /// values on screen.
+    fn edit_row(
+        &mut self,
+        i: usize,
+        edit: impl FnOnce(&mut DataRows) -> stripsmith_app::Result<()>,
+    ) {
+        let seen = self.rows().rows().get(i).cloned();
+        self.edit_rows(|r| {
+            if r.rows().get(i) == seen.as_ref() {
+                edit(r)
+            } else {
+                Ok(())
             }
-        }
-        self.thumbs.clear();
-    }
-
-    /// Resets to one empty row for a newly opened document.
-    pub fn reset(&mut self) {
-        self.set_rows(Vec::new());
-        self.ignored.clear();
+        });
     }
 }
 
@@ -350,49 +350,20 @@ pub fn pick_dialog(dialog: DataDialog) -> Option<PathBuf> {
 /// keys are field names; empty values are absent, so defaults apply
 /// (`read_rows`).
 pub fn load(editor: &mut Editor, path: &Path) {
-    match read_rows(path) {
-        Ok(rows) => {
-            let fields: Vec<String> = editor
-                .template()
-                .fields
-                .iter()
-                .map(|f| f.name.clone())
-                .collect();
-            let mut ignored: Vec<String> = Vec::new();
-            for row in &rows {
-                for k in row.keys() {
-                    if !fields.contains(k) && !ignored.contains(k) {
-                        ignored.push(k.clone());
-                    }
-                }
-            }
-            let rows = rows
-                .iter()
-                .map(|row| {
-                    let mut row = bound_data(row);
-                    row.retain(|k, _| fields.contains(k));
-                    row
-                })
-                .collect();
-            editor.data.set_rows(rows);
-            editor.data.ignored = ignored;
+    let imported = read_rows(path).and_then(|rows| import_rows(&editor.template().fields, rows));
+    match imported {
+        Ok(imported) => {
+            editor.set_rows(imported.rows);
+            editor.data.ignored = imported.ignored;
         }
         Err(e) => editor.report(e),
     }
 }
 
-/// Saves the rows as CSV with one column per template field. Empty cells
-/// stay empty; reading the file back (GUI or CLI) applies the field
-/// defaults to them.
+/// Saves the rows as CSV; see `Workspace::save_rows`.
 pub fn save(editor: &mut Editor, path: &Path) {
-    let columns: Vec<String> = editor
-        .template()
-        .fields
-        .iter()
-        .map(|f| f.name.clone())
-        .collect();
-    let rows: Vec<Row> = editor.data.rows.iter().map(bound_data).collect();
-    if let Err(e) = write_csv(path, &columns, &rows) {
+    let saved = editor.ws().save_rows(&editor.doc, path);
+    if let Err(e) = saved {
         editor.report(e);
     }
 }
@@ -406,7 +377,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
 
 fn header(ui: &mut Ui, editor: &mut Editor) {
     let p = theme::current(ui);
-    let missing = editor.data.missing(editor.template()).len();
+    let missing = editor.missing_values().len();
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), HEADER_HEIGHT), Sense::hover());
     let mut child = ui.new_child(
@@ -416,7 +387,7 @@ fn header(ui: &mut Ui, editor: &mut Editor) {
     );
     let ui = &mut child;
     ui.spacing_mut().item_spacing.x = 4.0;
-    let n = editor.data.rows.len();
+    let n = editor.rows().count();
     ui.label(
         RichText::new(format!("{n} row{}", if n == 1 { "" } else { "s" }))
             .small()
@@ -463,10 +434,10 @@ fn header(ui: &mut Ui, editor: &mut Editor) {
         }
         theme::toolbar_separator(ui);
         if ui.add(IconButton::new(icon::MINUS, "Remove row")).clicked() {
-            editor.data.remove_row();
+            editor.remove_row();
         }
         if ui.add(IconButton::new(icon::PLUS, "Add row")).clicked() {
-            editor.data.add_row();
+            editor.add_row();
         }
     });
 }
@@ -503,6 +474,10 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
         ui.label(RichText::new("No fields. Add fields in the Fields panel.").color(p.text_weak));
         return;
     }
+    let rows = editor.rows();
+    // Applied after the table, which draws the editor's copy of the rows.
+    let mut show: Option<usize> = None;
+    let mut edits: Vec<(usize, &str, String)> = Vec::new();
     ScrollArea::both()
         .id_salt("data-table")
         .auto_shrink([false, false])
@@ -559,9 +534,8 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                     )
                     .on_hover_text(hover);
                     ui.end_row();
-                    let data = &mut editor.data;
-                    for i in 0..data.rows.len() {
-                        let selected = data.selected == i;
+                    for (i, row) in rows.rows().iter().enumerate() {
+                        let selected = rows.shown() == i;
                         let label = ui
                             .add_sized(
                                 [28.0, 24.0],
@@ -578,10 +552,10 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                             )
                         });
                         if label.clicked() {
-                            data.selected = i;
+                            show = Some(i);
                         }
                         for f in &fields {
-                            let mut value = cell(&data.rows[i], &f.name);
+                            let mut value = cell(row, &f.name);
                             let missing =
                                 f.when_missing == WhenMissing::Required && value.trim().is_empty();
                             let mut edit = TextEdit::singleline(&mut value)
@@ -607,18 +581,13 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                                     .on_hover_text(format!("Missing required value `{}`", f.name));
                             }
                             if r.gained_focus() || r.clicked() {
-                                data.selected = i;
+                                show = Some(i);
                             }
                             if r.changed() {
-                                let row = &mut data.rows[i];
-                                if value.is_empty() {
-                                    row.remove(&f.name);
-                                } else {
-                                    row.insert(f.name.clone(), Value::String(value));
-                                }
+                                edits.push((i, &f.name, value));
                             }
                         }
-                        let length = data.length(i);
+                        let length = editor.row_length(i);
                         if pages {
                             page_cell(ui, i + 1, length, &p);
                         } else {
@@ -628,6 +597,12 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                     }
                 });
         });
+    for (i, field, value) in edits {
+        editor.edit_row(i, |r| r.set_cell(i, field, &value));
+    }
+    if let Some(i) = show {
+        editor.show_row(i);
+    }
 }
 
 /// Width of the length column, points.
@@ -682,7 +657,7 @@ fn page_cell(ui: &mut Ui, page: usize, length: Option<&Result<f64, String>>, p: 
 /// per document revision and row content.
 fn batch_strip(ui: &mut Ui, editor: &mut Editor) {
     let p = theme::current(ui);
-    let n = editor.data.rows.len();
+    let n = editor.rows().count();
     let info = editor.info();
     ScrollArea::horizontal()
         .id_salt("batch-strip")
@@ -700,11 +675,11 @@ fn batch_strip(ui: &mut Ui, editor: &mut Editor) {
                 let key = (
                     info.id.clone(),
                     info.revision,
-                    row_hash(&editor.data.rows[i]),
+                    row_hash(&editor.rows().rows()[i]),
                 );
                 let area = thumb_area(cell);
                 ensure_thumb(ui.ctx(), editor, i, key, area.size());
-                let selected = editor.data.selected == i;
+                let selected = editor.rows().shown() == i;
                 let response = ui.interact(cell, ui.scope_id().with(("thumb", i)), Sense::click());
                 response.widget_info(|| {
                     WidgetInfo::selected(
@@ -726,7 +701,7 @@ fn batch_strip(ui: &mut Ui, editor: &mut Editor) {
                     None => response.on_hover_text(format!("Row {}", i + 1)),
                 };
                 if response.clicked() {
-                    editor.data.selected = i;
+                    editor.show_row(i);
                 }
             }
         });
@@ -770,7 +745,7 @@ fn ensure_thumb(
         Job::Document {
             doc: key.0,
             revision: key.1,
-            data: bound_data(&editor.data.rows[i]),
+            data: editor.rows().rows()[i].clone(),
             region: Some(Region::Fit {
                 size: area * ctx.pixels_per_point(),
             }),
@@ -880,7 +855,7 @@ fn paint_thumb(
             );
         }
     }
-    let missing = !missing_fields(editor.template(), &editor.data.rows[i]).is_empty();
+    let missing = !missing_fields(editor.template(), &editor.rows().rows()[i]).is_empty();
     let caption = if missing {
         format!("{}  Row {}", icon::WARNING, i + 1)
     } else {
@@ -907,8 +882,6 @@ mod tests {
         name.when_missing = WhenMissing::Default("Ada".into());
         t.fields = vec![name, Field::new("dept")];
         let mut row = Row::new();
-        row.insert("name".into(), Value::String(String::new()));
-        assert!(bound_data(&row).is_empty());
         assert_eq!(missing_fields(&t, &row), ["dept"]);
         row.insert("dept".into(), Value::String("R&D".into()));
         assert!(missing_fields(&t, &row).is_empty());
@@ -924,12 +897,5 @@ mod tests {
             crate::toolbar::length_range(47.43, 47.4, 2),
             "47.4 mm over 2 rows"
         );
-
-        let mut data = DataState::default();
-        data.add_row();
-        assert_eq!((data.rows.len(), data.selected), (2, 1));
-        data.remove_row();
-        data.remove_row();
-        assert_eq!(data.rows.len(), 1);
     }
 }

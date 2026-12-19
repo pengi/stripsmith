@@ -325,7 +325,7 @@ fn receive(ctx: &egui::Context, editor: &mut Editor) {
 /// that is the last request.
 fn request(ctx: &egui::Context, editor: &mut Editor, view: Option<(Look, Rect)>) {
     let info = editor.info();
-    let data = editor.data.selected_data();
+    let data = editor.shown_data();
     let request = Request {
         key: (info.id.clone(), info.revision, row_hash(&data)),
         view,

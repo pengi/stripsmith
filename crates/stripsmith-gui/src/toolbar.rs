@@ -341,7 +341,7 @@ pub fn status(
                 icon::FILE_TEXT,
                 printer_panel::page_text(page)
             )));
-            let n = editor.data.rows.len().max(1);
+            let n = editor.rows().count();
             ui.label(weak(format!(
                 "{}  {n} page{}",
                 icon::STACK,
@@ -358,8 +358,8 @@ pub fn status(
                 editor.label_length_mm()
             )))
             .on_hover_text("Label length with the shown data row");
-            if editor.data.rows.len() > 1
-                && let Some((min, max, n)) = editor.data.length_range()
+            if editor.rows().count() > 1
+                && let Some((min, max, n)) = editor.length_range()
             {
                 ui.label(weak(length_range(min, max, n)))
                     .on_hover_text("Shortest and longest label over the data rows");

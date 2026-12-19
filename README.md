@@ -85,7 +85,7 @@ To let an AI assistant work on the label open in the editor, turn on the MCP end
 claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp
 ```
 
-Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md). The tools cover page media and page printers as well: `new_template` with `page_size`, `list_page_sizes`, and `printer_status`, `print_labels` and `print_auto` on `ipp://` printers.
+Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md). The assistant also reads and changes the rows of the editor's Data panel (`get_data_rows`, `set_data_rows`, `show_data_row`, `save_data_rows`); a change shows in the window at once. The tools cover page media and page printers as well: `new_template` with `page_size`, `list_page_sizes`, and `printer_status`, `print_labels` and `print_auto` on `ipp://` printers.
 
 ## Dynamic layout
 

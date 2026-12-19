@@ -51,8 +51,8 @@ pub struct ServerOptions {
     pub allow_print: bool,
     /// Printer name or URI used when a print tool gets none.
     pub printer: Option<String>,
-    /// Confines the file paths of open, save, list and asset tools to this
-    /// directory.
+    /// Confines the file paths of open, save, list, asset and data row
+    /// tools to this directory.
     pub root: Option<PathBuf>,
     /// A host editor window shows the workspace's editor document
     /// ([`Workspace::editor`]).
@@ -74,9 +74,18 @@ every command); call render_preview to look at the result and fix issues; \
 save_template writes it. Elements are text, barcode, qr, image, frame and \
 line; a frame is a box with optional outline (`stroke` {`width`}) and \
 fill, drawn as a rectangle, and the only element that holds children; text can use `{{ field }}` placeholders filled from `data`. \
-Templates hold layout and fields only: data rows come with each call \
-(`data`, `rows`) or from CSV/JSON files the user keeps. This is by design; \
-do not suggest storing rows in a template. \
+Data rows: each open document has data rows beside its template, one label \
+per row. Those of the `editor` document are the rows of the editor's Data \
+panel: the user sees a change live, and the print dialog prints them. A \
+request to add names, rows or data to the open document means \
+set_data_rows (`mode` `append` adds, `replace` needs `expected_revision` \
+from get_data_rows when the rows hold values); show_data_row picks the row \
+shown on the label. Rows are session data, not saved in the template: the \
+user keeps them as CSV/JSON files (save_data_rows writes a CSV, \
+set_data_rows `path` reads one). This is by design; do not suggest storing \
+rows in a template. Rendering and print tools take rows per call (`data`, \
+`rows`) and never read the document's: pass the rows of get_data_rows to \
+them. \
 list_tape_products gives the tape of a cassette by order code (e.g. TZe-241). \
 Page media (`media.type` `page`: `width`, `height`, `margins`, `resolution` \
 in mm and dots per inch, `output` `vector` or `raster`) designs for ordinary \

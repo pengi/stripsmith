@@ -27,7 +27,7 @@ use stripsmith_render::{
 
 use crate::check::{ValidateOutcome, check_template_rows};
 use crate::complete::{complete_commands, layout_row};
-use crate::data::Row;
+use crate::data::{Row, write_csv};
 use crate::error::{AppError, Failure, Result};
 use crate::issue::Issue;
 use crate::load::{
@@ -35,6 +35,7 @@ use crate::load::{
 };
 use crate::preview::{PreviewRequest, draw_preview};
 use crate::printing::{self, PrintInput, PrintOptions, PrintOutcome};
+use crate::rows::{DataRows, field_renames};
 use crate::state::write_atomic;
 
 /// Document id that names the editor document; see [`Workspace::editor`].
@@ -72,7 +73,7 @@ impl From<String> for DocId {
     }
 }
 
-/// Template under edit with its bundle content.
+/// Template under edit with its bundle content and data rows.
 #[derive(Debug, Clone)]
 pub struct OpenDocument {
     /// Template with undo/redo history.
@@ -85,6 +86,8 @@ pub struct OpenDocument {
     /// Bundle entries outside `assets/` and `fonts/` (e.g. `scripts/`);
     /// written back unchanged.
     pub extra: BTreeMap<String, Vec<u8>>,
+    /// Data rows of the session; never saved with the template.
+    pub rows: DataRows,
     /// Assets or fonts changed since the last save. These changes are not
     /// part of the undo history.
     resources_dirty: bool,
@@ -97,6 +100,7 @@ impl OpenDocument {
             resources: MemoryResources::default(),
             path: None,
             extra: BTreeMap::new(),
+            rows: DataRows::default(),
             resources_dirty: false,
         }
     }
@@ -109,6 +113,17 @@ impl OpenDocument {
     /// save.
     pub fn is_dirty(&self) -> bool {
         self.document.is_dirty() || self.resources_dirty
+    }
+
+    /// Runs `change` on the document and moves the values of the data rows
+    /// along with renamed fields.
+    fn change<T>(&mut self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
+        let before = self.document.template.fields.clone();
+        let out = change(&mut self.document)?;
+        for (old, new) in field_renames(&before, &self.document.template.fields) {
+            self.rows.rename_column(&old, &new);
+        }
+        Ok(out)
     }
 
     /// Returns asset paths the template references but the document lacks.
@@ -580,9 +595,9 @@ impl Workspace {
         .ok()
     }
 
-    /// Closes a document; unsaved changes are discarded. Front ends ask the
-    /// user first (see [`OpenDocument::is_dirty`]). Refuses the editor
-    /// document.
+    /// Closes a document; unsaved changes and data rows are discarded.
+    /// Front ends ask the user first (see [`OpenDocument::is_dirty`]).
+    /// Refuses the editor document.
     pub fn close(&mut self, id: &DocId) -> Result<OpenDocument> {
         let idx = self.index(id)?;
         let id = &self.docs[idx].0;
@@ -651,6 +666,59 @@ impl Workspace {
         Ok(self.document(id)?.document.revision())
     }
 
+    /// Returns the data rows of a document.
+    pub fn rows(&self, id: &DocId) -> Result<&DataRows> {
+        Ok(&self.document(id)?.rows)
+    }
+
+    /// Changes the data rows of a document with `edit`. On error nothing
+    /// changes. The template, its revision, the dirty flag and the undo
+    /// history stay as they are.
+    pub fn edit_rows<T>(
+        &mut self,
+        id: &DocId,
+        edit: impl FnOnce(&mut DataRows) -> Result<T>,
+    ) -> Result<T> {
+        let idx = self.index(id)?;
+        let mut rows = self.docs[idx].1.rows.clone();
+        let out = edit(&mut rows)?;
+        self.docs[idx].1.rows = rows;
+        Ok(out)
+    }
+
+    /// Returns the data rows with the values of the template's fields only.
+    /// The document keeps the values of a removed field, which undo brings
+    /// back.
+    pub fn field_rows(&self, id: &DocId) -> Result<Vec<Row>> {
+        let doc = self.document(id)?;
+        let fields = &doc.template().fields;
+        Ok(doc
+            .rows
+            .rows()
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .filter(|(k, _)| fields.iter().any(|f| f.name == **k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// Saves the data rows as CSV with one column per template field. Empty
+    /// cells stay empty; reading the file back applies the field defaults
+    /// to them.
+    pub fn save_rows(&self, id: &DocId, path: &Path) -> Result<()> {
+        let doc = self.document(id)?;
+        let columns: Vec<String> = doc
+            .template()
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        write_csv(path, &columns, doc.rows.rows())
+    }
+
     /// Lists open documents in the order they were opened.
     pub fn list(&self) -> Vec<DocumentInfo> {
         self.docs
@@ -713,7 +781,7 @@ impl Workspace {
             _ => Some(Command::Batch { commands }),
         };
         if let Some(cmd) = cmd {
-            doc.document.execute_labelled(cmd, options.label)?;
+            doc.change(|d| Ok(d.execute_labelled(cmd, options.label)?))?;
         }
         let template = &doc.document.template;
         // Roots of new subtrees only: a duplicated frame reports its copy,
@@ -789,13 +857,13 @@ impl Workspace {
     /// Reverts the last undo step. Returns `false` when there is none.
     pub fn undo(&mut self, id: &DocId) -> Result<bool> {
         let idx = self.index(id)?;
-        Ok(self.docs[idx].1.document.undo()?)
+        self.docs[idx].1.change(|d| Ok(d.undo()?))
     }
 
     /// Re-applies the last undone step. Returns `false` when there is none.
     pub fn redo(&mut self, id: &DocId) -> Result<bool> {
         let idx = self.index(id)?;
-        Ok(self.docs[idx].1.document.redo()?)
+        self.docs[idx].1.change(|d| Ok(d.redo()?))
     }
 
     /// Stores an image asset; `bundle_path` starts with `assets/`. Replaces

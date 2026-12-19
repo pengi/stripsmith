@@ -84,23 +84,27 @@ fn read_json(path: &Path) -> Result<Vec<Row>, AppError> {
                     path.display()
                 )));
             };
-            let mut row = Row::new();
-            for (k, v) in obj {
-                let text = match v {
-                    Value::Null => continue,
-                    Value::String(s) if s.is_empty() => continue,
-                    Value::String(s) => s,
-                    Value::Number(_) | Value::Bool(_) => v.to_string(),
-                    Value::Array(_) | Value::Object(_) => {
-                        return Err(AppError::Data(format!(
-                            "Invalid value for `{k}` in row {}, expected scalar",
-                            i + 1
-                        )));
-                    }
-                };
-                row.insert(k, Value::String(text));
-            }
-            Ok(row)
+            text_row(i + 1, obj)
+        })
+        .collect()
+}
+
+/// Returns whether `v` counts as no value, so the field's default applies.
+pub(crate) fn is_empty_value(v: &Value) -> bool {
+    v.is_null() || v.as_str() == Some("")
+}
+
+/// Returns `row`, number `number` of its source, with numbers and booleans
+/// as text and without empty values. Fails on arrays and objects.
+pub(crate) fn text_row(number: usize, row: Row) -> Result<Row, AppError> {
+    row.into_iter()
+        .filter(|(_, v)| !is_empty_value(v))
+        .map(|(k, v)| match v {
+            Value::String(_) => Ok((k, v)),
+            Value::Number(_) | Value::Bool(_) => Ok((k, Value::String(v.to_string()))),
+            _ => Err(AppError::Data(format!(
+                "Invalid value for `{k}` in row {number}, expected scalar"
+            ))),
         })
         .collect()
 }

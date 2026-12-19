@@ -9,11 +9,12 @@ use eframe::egui::{self, ThemePreference};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
-use stripsmith_app::{ApplyOptions, FactsKind};
+use stripsmith_app::{ApplyOptions, FactsKind, Row};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::state::lock_ws;
 use stripsmith_model::{
-    BarcodeProps, Command, ElementKind, ModuleSize, QrProps, Size, SizeRule, Symbology, Template,
+    BarcodeProps, Command, ElementKind, Field, ModuleSize, QrProps, Size, SizeRule, Symbology,
+    Template,
 };
 
 /// Returns the accesskit node of the combo box labelled `label`.
@@ -64,21 +65,33 @@ fn invalid_ean(h: &mut Harness<'_, StripsmithApp>) {
 }
 
 #[test]
-fn ai_switch_shows_new_document_and_keeps_data_rows() {
+fn ai_switch_shows_new_document_with_its_data_rows() {
     let mut h = harness(ThemePreference::Light);
     select(&mut h, "qr-1");
     let rows = vec![
         [("name".to_owned(), json!("Ada"))].into_iter().collect(),
         [("name".to_owned(), json!("Bob"))].into_iter().collect(),
     ];
-    h.state_mut().editor.data.set_rows(rows);
+    h.state_mut().editor.set_rows(rows);
     let old = h.state().editor.doc.clone();
     let ws = h.state().editor.workspace.clone();
     let path = crates_dir().join("stripsmith-bundle/tests/fixtures/sample.strip");
+    let dir = tempfile::tempdir().unwrap();
     // An AI client opens a file and moves it into the window.
     let new = {
         let mut ws = lock_ws(&ws);
         let id = ws.new_document(9.0, 180, "Other").unwrap();
+        ws.apply(
+            &id,
+            vec![Command::AddField {
+                field: Field::new("item"),
+                index: None,
+            }],
+        )
+        .unwrap();
+        ws.save(&id, Some(&dir.path().join("other.strip"))).unwrap();
+        ws.edit_rows(&id, |r| r.set_cell(0, "item", "Salt"))
+            .unwrap();
         ws.show_in_editor(&id).unwrap();
         id
     };
@@ -88,8 +101,10 @@ fn ai_switch_shows_new_document_and_keeps_data_rows() {
     assert_ne!(app.editor.doc, old);
     assert_eq!(app.editor.template().name, "Other");
     assert!(app.editor.selection.is_empty());
-    assert_eq!(app.editor.data.rows.len(), 2, "data rows stay");
-    assert!(app.title().starts_with("Other"), "{}", app.title());
+    assert_eq!(app.editor.rows().count(), 1, "rows of the new document");
+    assert_eq!(app.editor.rows().shown_row()["item"], "Salt");
+    assert_eq!(app.editor.preview.data().unwrap()["item"], "Salt");
+    assert!(app.title().starts_with("other.strip"), "{}", app.title());
     assert!(lock_ws(&ws).document(&old).is_err(), "old document closed");
 
     // A saved document's path reaches the recent list and the title.
@@ -101,6 +116,7 @@ fn ai_switch_shows_new_document_and_keeps_data_rows() {
     };
     h.run();
     assert_eq!(h.state().editor.doc, opened);
+    assert_eq!(h.state().editor.rows().rows(), [Row::new()]);
     assert_eq!(h.state().files.recent.first(), Some(&path));
     assert!(h.state().title().starts_with("sample.strip"));
 }

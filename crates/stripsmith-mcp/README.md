@@ -44,7 +44,7 @@ Options:
 | --- | --- |
 | `--allow-print` | Offers the printer tools. Without it the server can design and preview but not spend tape. |
 | `--printer NAME\|URI` | Default printer of the printer tools. |
-| `--root DIR` | Confines the paths of `open_template`, `save_template`, `list_templates` and `add_asset` to `DIR`; relative paths start there. |
+| `--root DIR` | Confines the paths of `open_template`, `save_template`, `list_templates`, `add_asset`, `set_data_rows` and `save_data_rows` to `DIR`; relative paths start there. |
 
 Units are mm. x runs along the tape, y across it, from the top-left of the printable area. An element in a free parent (the top level, a frame without `layout`) has a `position`; every element has a `size`.
 
@@ -89,9 +89,35 @@ document is at another revision. `undo {doc}`,
 Editor window: a host with an editor window (the GUI, `ServerOptions
 { host_editor: true }`) shows one document, listed with `pinned: true` and
 the user's `selection`; the id `editor` names it in every tool.
-`show_in_editor {doc}` (only with `host_editor`) moves a document into the
-window; it is refused while the window's document has unsaved changes, and
-the previous document closes.
+`show_in_editor {doc, discard_data_rows?}` (only with `host_editor`) moves a
+document into the window, and the previous document closes together with
+its data rows. It is refused while the window's document has unsaved
+changes, or data rows with values unless `discard_data_rows` is true.
+
+Data rows: each open document has data rows beside its template, one label
+per row. The rows of the `editor` document are those of the editor's Data
+panel: the user sees a change at once, and the print dialog prints them.
+Rows are session data: they are not saved with the template, do not mark
+the document as changed and have no undo.
+
+- `get_data_rows {doc}` returns `rows` (`[{field: value}]`; a field without
+  value is absent), the template's `fields`, `row_count`, `shown_row`
+  (1-based; the row shown on the label) and the `revision` of the rows,
+  which is separate from the template's and increases on every change, also
+  when another row is shown.
+- `set_data_rows {doc, rows? | path?, mode?, shown_row?, expected_revision?}`
+  takes the rows from `rows` or from a CSV or JSON file (exactly one).
+  `mode` `replace` (default) replaces all rows, `append` adds rows at the
+  end; rows without any value are placeholders, which appended rows
+  replace. Columns that name no template field are dropped and returned as
+  `ignored`; the call is refused when that leaves no value at all. Replacing rows that hold a value requires `expected_revision`;
+  a missing or differing revision is refused, and an error changes nothing.
+- `show_data_row {doc, row}` shows another row on the label.
+- `save_data_rows {doc, path}` writes a `.csv` file with one column per
+  template field.
+
+`render_preview`, `validate`, `measure_labels` and the print tools take rows
+per call and do not read the document's rows; pass those of `get_data_rows`.
 
 Assets and fonts: `add_asset {doc, bundle_path, file}`, `list_fonts {search?}`,
 `embed_fonts {doc}`.
@@ -128,8 +154,8 @@ printable area), or `error` for a row that cannot render. Hugged text and
 QR codes, and auto-layout frames, change bounds and length per row.
 
 Every tool has a `title`. `open_template`, `new_template`,
-`get_template`, `apply_commands`, `show_in_editor`, `list_documents`,
-`list_fonts`, `list_tape_products`, `list_page_sizes`, `validate` and `measure_labels` declare an
+`get_template`, `apply_commands`, `show_in_editor`, `get_data_rows`,
+`set_data_rows`, `show_data_row`, `list_documents`, `list_fonts`, `list_tape_products`, `list_page_sizes`, `validate` and `measure_labels` declare an
 `outputSchema` and return `structuredContent` besides the JSON text.
 `render_preview` returns content only: some clients show only `structuredContent` when present, which would
 drop the image.
