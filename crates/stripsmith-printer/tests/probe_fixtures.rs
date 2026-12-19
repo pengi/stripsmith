@@ -13,7 +13,7 @@ fn ipp_recorded_reply() {
     assert_eq!(resp.version, (1, 1));
     // successful-ok-ignored-or-substituted-attributes: the printer lacks
     // printer-state-message (RFC 8011 section B.1.2.2).
-    assert_eq!(resp.status_code, 1);
+    assert_eq!(resp.code, 1);
     let st = ipp::status_from_response(&resp).unwrap();
     assert_eq!(st.state, PrinterState::Idle);
     assert!(st.reasons.is_empty());
@@ -78,7 +78,7 @@ fn oversized_ipp_body_is_rejected() {
     let e = ipp::decode_response(&b).unwrap_err();
     assert!(
         e.to_string()
-            .starts_with("[probe error]: Invalid IPP response: "),
+            .starts_with("[ipp error]: Invalid IPP message: "),
         "{e}"
     );
 }

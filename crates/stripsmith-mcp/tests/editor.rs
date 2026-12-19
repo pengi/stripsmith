@@ -276,6 +276,7 @@ async fn tools_have_titles_and_structured_output() {
             "get_template",
             "list_documents",
             "list_fonts",
+            "list_page_sizes",
             "list_tape_products",
             "measure_labels",
             "new_template",

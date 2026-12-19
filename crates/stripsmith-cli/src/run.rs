@@ -4,8 +4,9 @@ use std::path::Path;
 
 use serde_json::Value;
 use stripsmith_app::{
-    AppError, Issue, check_template, default_dpi, has_errors, load_template, new_template,
-    parse_sets, profile_for, read_font_dirs, read_rows, renderer, row_tag, select_rows,
+    AppError, DesignTarget, Issue, check_template, default_dpi, default_preview_scale,
+    design_target, has_errors, load_template, new_template, parse_sets, read_font_dirs, read_rows,
+    renderer, row_tag, select_rows,
 };
 use stripsmith_bundle::Bundle;
 use stripsmith_model::{
@@ -56,8 +57,12 @@ fn preview(
     no_system_fonts: bool,
     font_dirs: &[std::path::PathBuf],
 ) -> Result<(), AppError> {
-    if args.scale == 0 {
-        return Err(AppError::usage("Invalid --scale 0, expected at least 1"));
+    if let Some(scale) = args.scale
+        && !(scale.is_finite() && scale > 0.0)
+    {
+        return Err(AppError::usage(format!(
+            "Invalid --scale {scale}, expected above 0"
+        )));
     }
     let sets = parse_sets(&args.set)?;
     let rows = args.input.data.as_deref().map(read_rows).transpose()?;
@@ -74,16 +79,23 @@ fn preview(
         )));
     }
     let loaded = load_template(&args.input.template, font_dirs)?;
-    let profile = profile_for(&loaded.template, args.input.device.as_deref())?;
+    let target = design_target(&loaded.template, args.input.device.as_deref())?;
     let mut renderer = renderer(no_system_fonts);
     let opts = PreviewOptions {
-        scale: args.scale as f32,
+        scale: args
+            .scale
+            .unwrap_or_else(|| default_preview_scale(&loaded.template.media)),
         show_printable_area: args.overlays,
         show_margins: args.overlays,
         show_bounds: args.overlays,
     };
     for (n, row) in &rows {
-        let label = renderer.render(&loaded.template, row, &profile, &loaded.resources)?;
+        let label = renderer.render(
+            &loaded.template,
+            row,
+            target.render_target(),
+            &loaded.resources,
+        )?;
         for issue in &label.issues {
             eprintln!(
                 "{}",
@@ -110,7 +122,10 @@ fn validate_cmd(
     let rows = args.input.data.as_deref().map(read_rows).transpose()?;
     let rows = select_rows(rows, None, &[])?;
     let loaded = load_template(&args.input.template, font_dirs)?;
-    let profile = profile_for(&loaded.template, args.input.device.as_deref())?;
+    let target = design_target(&loaded.template, args.input.device.as_deref())?;
+    if matches!(target, DesignTarget::Page { .. }) && args.tape_width.is_some() {
+        return Err(AppError::usage("Unsupported --tape-width for page media"));
+    }
     let tape = args
         .tape_width
         .map(|size| -> Result<Cassette, AppError> {
@@ -143,7 +158,7 @@ fn validate_cmd(
     let issues = check_template(
         &mut renderer,
         &loaded.template,
-        &profile,
+        &target,
         &loaded.resources,
         &loaded.missing_assets,
         &rows,

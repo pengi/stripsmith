@@ -2,7 +2,7 @@
 
 # stripsmith
 
-Designs and prints labels on Brother P-touch label printers. Supports the P-touch raster models listed in [docs/supported_devices.md](docs/supported_devices.md), tested on the PT-P750W over Wi-Fi. Templates carry a `media` object (tape size, resolution, material, margins and length), not a printer model. Only Brother P-touch tape in horizontal orientation renders and prints today; the format also describes labels, vertical orientation and other printer systems, which parse and save but report as unsupported. Printers are reached over the network only.
+Designs and prints labels on Brother P-touch label printers. Supports the P-touch raster models listed in [docs/supported_devices.md](docs/supported_devices.md), tested on the PT-P750W over Wi-Fi. Templates carry a `media` object (tape size, resolution, material, margins and length), not a printer model. Brother P-touch tape in horizontal orientation and `page` media on ordinary page printers (over IPP, including CUPS queues; see [Page printers](#page-printers)) render and print today; the format also describes labels, vertical orientation and other printer systems, which parse and save but report as unsupported. Printers are reached over the network only.
 
 ![The stripsmith editor with the asset-tag example: the auto-layout frame selected, its Position & size table and Auto layout section in the inspector, and three data rows with previews of different lengths](docs/screenshots/editor.png)
 
@@ -51,7 +51,25 @@ Add the printer once. The name is free; the address is the printer's host name o
 stripsmith printers add p750w tcp://<printer-address> --default
 ```
 
-Adding probes the printer and stores the model it reports; `--device <id>` sets the model instead, e.g. for a printer that is off. `stripsmith printers discover` browses mDNS for printers and prints one tab-separated line each: name, host, URI. Configured printers appear in the print dialog of the editor.
+Adding probes the printer and stores the model it reports; `--device <id>` sets the model instead, e.g. for a printer that is off. `stripsmith printers list` shows each configured printer with its kind (`ptouch` or `page`), URI and model.
+
+`stripsmith printers discover` browses mDNS and lists the local CUPS queues, one tab-separated line per printer configuration: name, kind, host, URI. Kinds:
+
+- `ptouch`: a P-touch model from the device table, printed raw over `tcp://`.
+- `page`: a driverless printer that takes PWG raster or PDF over IPP (`ipp://host:631/ipp/print`).
+- `system` (`system default` for the default destination): a CUPS queue, `ipp://localhost:631/printers/<queue>`, printing through the system driver.
+
+A printer that offers several configurations appears once per configuration. Configured printers appear in the print dialog of the editor.
+
+### Page printers
+
+Templates with `page` media (A4, Letter, ...; see [docs/template_format.md](docs/template_format.md)) print on ordinary printers over IPP, one page per data row. The URI scheme sets the kind when adding:
+
+```sh
+stripsmith printers add office ipp://localhost:631/printers/<queue>
+```
+
+`stripsmith status` shows the state, model and loaded paper. `print` and `auto` send one job of all rows; sessions (`start`, `finish`, `print --finish`) and tape commands refuse page printers. Before sending, the printer must offer paper of the template's size (either orientation, within 0.5 mm); paper the printer reports as not loaded refuses unless `--allow-media-mismatch` (alias of `--allow-tape-mismatch`) is given. Pages render at the template's resolution when the printer takes it, else at the printer's preferred resolution, with a warning; template margins narrower than the printer's also warn. Only `ipp://` is supported, not `ipps://`.
 
 Print one label per data row, then feed and cut:
 
@@ -59,7 +77,7 @@ Print one label per data row, then feed and cut:
 stripsmith auto examples/pantry.strip --data examples/pantry.csv
 ```
 
-`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer.
+`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer. `--scale` sets the pixels per printer dot: 4 by default for tape; for a page, the default renders its long side at 2000 px (never above 1 pixel per dot).
 
 To let an AI assistant work on the label open in the editor, turn on the MCP endpoint in the editor settings and register it:
 
@@ -67,7 +85,7 @@ To let an AI assistant work on the label open in the editor, turn on the MCP end
 claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp
 ```
 
-Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md).
+Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md). The tools cover page media and page printers as well: `new_template` with `page_size`, `list_page_sizes`, and `printer_status`, `print_labels` and `print_auto` on `ipp://` printers.
 
 ## Dynamic layout
 

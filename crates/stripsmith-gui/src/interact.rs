@@ -225,9 +225,9 @@ fn tenth(v: f64) -> f64 {
 
 /// Returns the printable height as reported to the user, rounded down to
 /// 0.01 mm: bounds snapped to it and rounded to 0.01 mm stay inside the
-/// pins.
+/// pins or margins.
 fn printable_height(mapping: &Mapping) -> f64 {
-    floor_mm(f64::from(mapping.layout.pins) / mapping.layout.px_per_mm)
+    floor_mm(f64::from(mapping.layout.printable_px) / mapping.layout.px_per_mm)
 }
 
 fn snap_targets(mapping: &Mapping, editor: &Editor, exclude: &[String]) -> Targets {

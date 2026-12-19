@@ -22,6 +22,7 @@ use stripsmith_model::{Template, WhenMissing};
 use stripsmith_render::PreviewOptions;
 
 use crate::field_drag::FieldDrag;
+use crate::mapping::thumb_scale;
 use crate::state::{Editor, try_lock_ws};
 use crate::theme::{self, IconButton};
 
@@ -31,6 +32,9 @@ const HEADER_HEIGHT: f32 = 34.0;
 const STRIP_HEIGHT: f32 = 84.0;
 /// Width of one batch thumbnail cell, points.
 const THUMB_WIDTH: f32 = 168.0;
+/// Long side of a page thumbnail in pixels: twice the strip height, so
+/// the texture stays sharp on high-density screens.
+const THUMB_LONG_SIDE: f64 = 2.0 * STRIP_HEIGHT as f64;
 /// Width of a value column, points.
 const CELL_WIDTH: f32 = 150.0;
 /// Thumbnails rendered per frame; the rest follow on the next frames.
@@ -443,6 +447,7 @@ fn body(ui: &mut Ui, editor: &mut Editor) {
 }
 
 fn table(ui: &mut Ui, editor: &mut Editor) {
+    let pages = editor.template().media.as_page().is_some();
     let p = theme::current(ui);
     let fields = editor.template().fields.clone();
     if fields.is_empty() {
@@ -494,12 +499,17 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         }
                     }
+                    let (heading, hover) = if pages {
+                        ("Page", "Page number in the job; one page per row")
+                    } else {
+                        ("Length", "Label length with the row's values")
+                    };
                     ui.label(
-                        RichText::new("Length")
+                        RichText::new(heading)
                             .family(theme::semibold())
                             .color(p.text_weak),
                     )
-                    .on_hover_text("Label length with the row's values");
+                    .on_hover_text(hover);
                     ui.end_row();
                     let data = &mut editor.data;
                     for i in 0..data.rows.len() {
@@ -561,7 +571,11 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                             }
                         }
                         let length = data.lengths.as_ref().and_then(|l| l.rows.get(i));
-                        length_cell(ui, length, &p);
+                        if pages {
+                            page_cell(ui, i + 1, length, &p);
+                        } else {
+                            length_cell(ui, length, &p);
+                        }
                         ui.end_row();
                     }
                 });
@@ -591,6 +605,27 @@ fn length_cell(ui: &mut Ui, length: Option<&Result<f64, String>>, p: &theme::Pal
         }
         None => {
             ui.add_sized(size, egui::Label::new(""));
+        }
+    }
+}
+
+/// Shows the page number of a row on a page template, or a warning icon
+/// with the error of its measurement on hover.
+fn page_cell(ui: &mut Ui, page: usize, length: Option<&Result<f64, String>>, p: &theme::Palette) {
+    let size = [LENGTH_WIDTH, 24.0];
+    match length {
+        Some(Err(e)) => {
+            ui.add_sized(
+                size,
+                egui::Label::new(RichText::new(icon::WARNING).color(p.warn)),
+            )
+            .on_hover_text(e);
+        }
+        _ => {
+            ui.add_sized(
+                size,
+                egui::Label::new(RichText::new(format!("{page}")).color(p.text_weak)),
+            );
         }
     }
 }
@@ -666,7 +701,7 @@ fn ensure_thumb(ctx: &egui::Context, editor: &mut Editor, i: usize, key: (DocId,
         Ok(mut labels) if !labels.is_empty() => {
             let label = labels.remove(0);
             let img = label.preview(&PreviewOptions {
-                scale: 1.0,
+                scale: thumb_scale(&editor.template().media, THUMB_LONG_SIDE),
                 show_printable_area: false,
                 show_margins: false,
                 show_bounds: false,

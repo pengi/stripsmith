@@ -1,4 +1,5 @@
-//! Printer connection URIs: `tcp://host[:port]`, `file:///path`.
+//! Printer connection URIs: `tcp://host[:port]`, `ipp://host[:port]/path`,
+//! `file:///path`.
 //!
 //! On Windows a `file://` URI names a drive path as `file:///C:/dir/out.bin`
 //! (RFC 8089, appendix E.2) and a UNC path as `file:////server/share/out.bin`.
@@ -12,11 +13,27 @@ use crate::error::Error;
 /// Raw print port of Brother network printers ("port 9100" raw TCP).
 pub const DEFAULT_TCP_PORT: u16 = 9100;
 
+/// Default IPP port (RFC 8010 section 8.1).
+pub const DEFAULT_IPP_PORT: u16 = 631;
+
+/// Resource of an `ipp://host` URI without path: the IPP Everywhere
+/// printer resource (PWG 5100.14 section 4.1).
+pub const DEFAULT_IPP_PATH: &str = "/ipp/print";
+
 /// Where a printer is reached.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PrinterUri {
     /// Raw TCP print port. `host` holds an IPv6 address without brackets.
     Tcp { host: String, port: u16 },
+    /// Page printer over IPP: a CUPS queue
+    /// (`ipp://localhost:631/printers/<queue>`) or a driverless printer.
+    /// `host` holds an IPv6 address without brackets; `path` starts with
+    /// `/`.
+    Ipp {
+        host: String,
+        port: u16,
+        path: String,
+    },
     /// Byte dump: every job is appended to the file.
     File { path: PathBuf },
 }
@@ -25,7 +42,7 @@ impl PrinterUri {
     /// Returns the network host, if the URI has one.
     pub fn host(&self) -> Option<&str> {
         match self {
-            Self::Tcp { host, .. } => Some(host),
+            Self::Tcp { host, .. } | Self::Ipp { host, .. } => Some(host),
             Self::File { .. } => None,
         }
     }
@@ -41,15 +58,21 @@ fn invalid(uri: &str, reason: &str) -> Error {
 impl FromStr for PrinterUri {
     type Err = Error;
 
-    /// Parses `tcp://host[:port]` (IPv6 hosts in brackets) and
-    /// `file:///absolute/path` (`file:///C:/path` on Windows). `usb://` is
-    /// reserved for the USB transport.
+    /// Parses `tcp://host[:port]`, `ipp://host[:port][/path]` (IPv6 hosts
+    /// in brackets) and `file:///absolute/path` (`file:///C:/path` on
+    /// Windows). `usb://` is reserved for the USB transport; `ipps://` (IPP
+    /// over TLS) is refused.
     fn from_str(s: &str) -> Result<Self, Error> {
         let (scheme, rest) = s
             .split_once("://")
-            .ok_or_else(|| invalid(s, "missing scheme, expected tcp:// or file://"))?;
+            .ok_or_else(|| invalid(s, "missing scheme, expected tcp://, ipp:// or file://"))?;
         match scheme.to_ascii_lowercase().as_str() {
             "tcp" => parse_tcp(s, rest.strip_suffix('/').unwrap_or(rest)),
+            "ipp" => parse_ipp(s, rest),
+            "ipps" => Err(invalid(
+                s,
+                "IPP over TLS (ipps://) unsupported, expected ipp://",
+            )),
             "file" => {
                 // RFC 8089: file:///path has an empty authority; only that
                 // form is accepted, since a host part has no meaning here.
@@ -124,6 +147,39 @@ fn parse_tcp(uri: &str, authority: &str) -> Result<PrinterUri, Error> {
     if authority.contains(['/', '?', '#', '@']) {
         return Err(invalid(uri, "expected tcp://host[:port] without path"));
     }
+    let (host, port) = parse_authority(uri, authority, DEFAULT_TCP_PORT)?;
+    Ok(PrinterUri::Tcp { host, port })
+}
+
+/// Parses the part after `ipp://`: authority, then an optional absolute
+/// path (RFC 3510 section 4).
+fn parse_ipp(uri: &str, rest: &str) -> Result<PrinterUri, Error> {
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    if rest.contains(['?', '#']) {
+        return Err(invalid(
+            uri,
+            "expected ipp://host[:port]/path without query",
+        ));
+    }
+    if authority.contains('@') {
+        return Err(invalid(uri, "expected ipp://host[:port]/path without user"));
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid(uri, "invalid character in path"));
+    }
+    let (host, port) = parse_authority(uri, authority, DEFAULT_IPP_PORT)?;
+    let path = match path {
+        "" | "/" => DEFAULT_IPP_PATH.to_owned(),
+        p => p.to_owned(),
+    };
+    Ok(PrinterUri::Ipp { host, port, path })
+}
+
+/// Parses `host[:port]`, an IPv6 host in brackets.
+fn parse_authority(uri: &str, authority: &str, default_port: u16) -> Result<(String, u16), Error> {
     let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
         let (host, after) = inner
             .split_once(']')
@@ -147,16 +203,13 @@ fn parse_tcp(uri: &str, authority: &str) -> Result<PrinterUri, Error> {
         return Err(invalid(uri, "missing host"));
     }
     let port = match port {
-        None => DEFAULT_TCP_PORT,
+        None => default_port,
         Some(p) => match p.parse::<u16>() {
             Ok(n) if n != 0 => n,
             _ => return Err(invalid(uri, "port must be 1-65535")),
         },
     };
-    Ok(PrinterUri::Tcp {
-        host: host.to_owned(),
-        port,
-    })
+    Ok((host.to_owned(), port))
 }
 
 impl fmt::Display for PrinterUri {
@@ -164,6 +217,10 @@ impl fmt::Display for PrinterUri {
         match self {
             Self::Tcp { host, port } if host.contains(':') => write!(f, "tcp://[{host}]:{port}"),
             Self::Tcp { host, port } => write!(f, "tcp://{host}:{port}"),
+            Self::Ipp { host, port, path } if host.contains(':') => {
+                write!(f, "ipp://[{host}]:{port}{path}")
+            }
+            Self::Ipp { host, port, path } => write!(f, "ipp://{host}:{port}{path}"),
             Self::File { path } => {
                 f.write_str("file://")?;
                 fmt_file_path(f, path)
@@ -208,6 +265,76 @@ mod tests {
         for uri in [tcp("::1", 1), tcp("h", 9100), f] {
             assert_eq!(uri.to_string().parse::<PrinterUri>().unwrap(), uri);
         }
+    }
+
+    fn ipp(host: &str, port: u16, path: &str) -> PrinterUri {
+        PrinterUri::Ipp {
+            host: host.into(),
+            port,
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn parses_and_displays_ipp() {
+        let cases = [
+            (
+                "ipp://localhost:631/printers/Office",
+                ipp("localhost", 631, "/printers/Office"),
+            ),
+            (
+                "ipp://printer.local",
+                ipp("printer.local", 631, "/ipp/print"),
+            ),
+            ("IPP://10.0.0.7/", ipp("10.0.0.7", 631, "/ipp/print")),
+            (
+                "ipp://10.0.0.7:8631/ipp/print",
+                ipp("10.0.0.7", 8631, "/ipp/print"),
+            ),
+            ("ipp://[fe80::1]/ipp", ipp("fe80::1", 631, "/ipp")),
+            (
+                "ipp://[::1]:631/printers/a%20b",
+                ipp("::1", 631, "/printers/a%20b"),
+            ),
+        ];
+        for (s, want) in cases {
+            let got = s.parse::<PrinterUri>().unwrap();
+            assert_eq!(got, want, "{s}");
+            assert_eq!(got.to_string().parse::<PrinterUri>().unwrap(), want, "{s}");
+        }
+        assert_eq!(
+            ipp("::1", 631, "/ipp/print").to_string(),
+            "ipp://[::1]:631/ipp/print"
+        );
+        assert_eq!(
+            ipp("localhost", 631, "/printers/q").to_string(),
+            "ipp://localhost:631/printers/q"
+        );
+        assert_eq!(ipp("h", 1, "/x").host(), Some("h"));
+    }
+
+    #[test]
+    fn rejects_invalid_ipp() {
+        for s in [
+            "ipp://",
+            "ipp:///printers/q",
+            "ipp://h:0/ipp",
+            "ipp://fe80::1/ipp",
+            "ipp://user@h/ipp",
+            "ipp://h/ipp?x=1",
+            "ipp://h/ipp#f",
+            "ipp://h/a b",
+        ] {
+            let e = s.parse::<PrinterUri>().unwrap_err();
+            assert!(e.to_string().starts_with("[uri error]: "), "{s}: {e}");
+        }
+        assert_eq!(
+            "ipps://printer.local/ipp/print"
+                .parse::<PrinterUri>()
+                .unwrap_err()
+                .to_string(),
+            "[uri error]: Invalid printer URI `ipps://printer.local/ipp/print`: IPP over TLS (ipps://) unsupported, expected ipp://"
+        );
     }
 
     #[test]

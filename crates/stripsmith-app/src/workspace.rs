@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use stripsmith_bundle::{Bundle, load_template_json};
 use stripsmith_model::{
     Cassette, Command, DeviceProfile, Document, ElementKind, FontRef, Media, Template, format_mm,
-    validate,
+    mm_to_dots,
 };
 use stripsmith_render::{
     ElementBounds, ElementFacts, FontFamilyInfo, FontSample, MeasuredLabel, MemoryResources,
@@ -29,7 +29,10 @@ use crate::complete::{complete_commands, layout_row};
 use crate::data::Row;
 use crate::error::{AppError, Failure, Result};
 use crate::issue::Issue;
-use crate::load::{missing_assets, new_template, read_font_dirs, template_profile};
+use crate::load::{
+    DesignTarget, TAPE_PREVIEW_SCALE, missing_assets, new_template, read_font_dirs,
+    template_profile, template_target,
+};
 use crate::printing::{self, PrintInput, PrintOptions, PrintOutcome};
 use crate::state::write_atomic;
 
@@ -159,7 +162,8 @@ pub struct ApplyOptions {
     pub row: Option<Row>,
 }
 
-/// Printable area of a document's tape at the template's resolution.
+/// Printable area of a document's tape at the template's resolution; for
+/// a page, the area inside its margins (height across, width along).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct LayoutFacts {
     /// Height of the printable area across the tape in mm: the pins at
@@ -203,7 +207,8 @@ pub struct EmbedOutcome {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewRequest {
     /// Preview pixels per printer dot, above 0 and at most
-    /// [`MAX_PREVIEW_SCALE`].
+    /// [`MAX_PREVIEW_SCALE`]. Pages need a small scale (A4 at 300 dpi is
+    /// 2480 × 3508 dots); see [`crate::load::default_preview_scale`].
     pub scale: f32,
     /// Outlines the printable area and marks the margins.
     pub overlays: bool,
@@ -212,7 +217,7 @@ pub struct PreviewRequest {
 impl Default for PreviewRequest {
     fn default() -> Self {
         Self {
-            scale: 4.0,
+            scale: TAPE_PREVIEW_SCALE,
             overlays: false,
         }
     }
@@ -319,9 +324,26 @@ fn profile_of(template: &Template) -> Result<DeviceProfile> {
     template_profile(template).map_err(AppError::workspace)
 }
 
-/// Returns the printable area of the template's tape at its resolution.
-/// Fails for media other than horizontal `brother_ptouch` tape.
-fn layout_of(template: &Template) -> Result<LayoutFacts> {
+/// Returns the design target of the template (see
+/// [`crate::load::template_target`]).
+fn target_of(template: &Template) -> Result<DesignTarget> {
+    template_target(template).map_err(AppError::workspace)
+}
+
+/// Returns the printable area of the template's tape at its resolution, or
+/// of a page inside its margins. Fails for other media than horizontal
+/// `brother_ptouch` tape and pages.
+pub fn layout_of(template: &Template) -> Result<LayoutFacts> {
+    if let Some(page) = template.media.as_page() {
+        let m = &page.margins;
+        let height = (page.height - m.top - m.bottom).max(0.0);
+        return Ok(LayoutFacts {
+            printable_height: (height * 100.0).floor() / 100.0,
+            printable_dots: mm_to_dots(height, page.resolution).floor() as u32,
+            resolution: page.resolution,
+            content_length: Some((page.width - m.left - m.right).max(0.0)),
+        });
+    }
     let tape = template.media.brother_tape()?;
     let cassette = tape.cassette();
     let profile = profile_of(template)?;
@@ -480,6 +502,12 @@ impl Workspace {
     /// [`crate::config::default_dpi`]).
     pub fn new_document(&mut self, size: f64, resolution: u32, name: &str) -> Result<DocId> {
         Ok(self.insert(OpenDocument::new(new_template(name, size, resolution)?)))
+    }
+
+    /// Creates an empty, unsaved document named `name` on `media`, e.g. a
+    /// page.
+    pub fn new_document_on(&mut self, media: Media, name: &str) -> DocId {
+        self.insert(OpenDocument::new(Template::new(name, media)))
     }
 
     /// Opens a `.strip` ZIP, a bundle directory or a bare `.json` template.
@@ -763,9 +791,13 @@ impl Workspace {
         };
         let renderer = &mut self.renderer;
         let mut measure = |t: &Template| -> Result<MeasuredLabel> {
-            let profile = profile_of(t)?;
-            let mut out =
-                renderer.measure_labels(t, std::slice::from_ref(&row), &profile, &resources);
+            let target = target_of(t)?;
+            let mut out = renderer.measure_labels(
+                t,
+                std::slice::from_ref(&row),
+                target.render_target(),
+                &resources,
+            );
             Ok(out.remove(0)?)
         };
         complete_commands(template, commands, &mut measure)
@@ -775,11 +807,8 @@ impl Workspace {
     fn static_issues(&self, idx: usize) -> Vec<Issue> {
         let doc = &self.docs[idx].1;
         let template = &doc.document.template;
-        let mut issues: Vec<Issue> = match profile_of(template) {
-            Ok(profile) => validate(template, &profile, None)
-                .into_iter()
-                .map(Issue::from_validation)
-                .collect(),
+        let mut issues: Vec<Issue> = match target_of(template) {
+            Ok(target) => target.validate(template, None),
             Err(_) => Vec::new(),
         };
         issues.extend(doc.missing_assets().iter().map(|p| Issue::missing_asset(p)));
@@ -905,12 +934,14 @@ impl Workspace {
     ) -> Result<RenderedLabel> {
         let doc = &self.docs[idx].1;
         let template = template.unwrap_or(&doc.document.template);
-        let profile = profile_of(template)?;
+        let target = target_of(template)?;
         let resources = Layered {
             doc: &doc.resources,
             extra: &self.extra_fonts,
         };
-        Ok(self.renderer.render(template, data, &profile, &resources)?)
+        Ok(self
+            .renderer
+            .render(template, data, target.render_target(), &resources)?)
     }
 
     /// Renders `template` with `data` bound, using the assets and embedded
@@ -1005,7 +1036,7 @@ impl Workspace {
         let idx = self.index(id)?;
         let doc = &self.docs[idx].1;
         let template = &doc.document.template;
-        let profile = profile_of(template)?;
+        let target = target_of(template)?;
         let resources = Layered {
             doc: &doc.resources,
             extra: &self.extra_fonts,
@@ -1013,7 +1044,7 @@ impl Workspace {
         let rows: Vec<Row> = numbered(rows).into_iter().map(|(_, r)| r).collect();
         Ok(self
             .renderer
-            .measure_labels(template, &rows, &profile, &resources)
+            .measure_labels(template, &rows, target.render_target(), &resources)
             .into_iter()
             .map(|m| m.map_err(AppError::from))
             .collect())
@@ -1032,7 +1063,7 @@ impl Workspace {
         let idx = self.index(id)?;
         let doc = &self.docs[idx].1;
         let template = &doc.document.template;
-        let profile = profile_of(template)?;
+        let target = target_of(template)?;
         let resources = Layered {
             doc: &doc.resources,
             extra: &self.extra_fonts,
@@ -1040,7 +1071,7 @@ impl Workspace {
         Ok(check_template_rows(
             &mut self.renderer,
             template,
-            &profile,
+            &target,
             &resources,
             &doc.missing_assets(),
             &numbered(rows),

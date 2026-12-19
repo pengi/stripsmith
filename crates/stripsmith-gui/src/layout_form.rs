@@ -952,7 +952,7 @@ fn module_blocker(form: &Form<'_>, id: &str, dots: u8) -> Option<String> {
     let Some(FactsKind::Qr(f)) = form.preview.facts_of(id).map(|f| &f.kind) else {
         return None;
     };
-    let (pins, dpi) = (form.printable_dots?, form.dpi()?);
+    let (pins, dpi) = (form.printable_dots()?, form.dpi()?);
     let side = (f.modules + 2 * f.quiet_zone) * usize::from(dots);
     // Rounded apart like validation messages, so the two never show equal.
     (side > pins as usize).then(|| {

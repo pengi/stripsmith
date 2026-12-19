@@ -8,7 +8,7 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use stripsmith_app::{DocId, ElementFacts, Issue, Row};
-use stripsmith_model::{Bounds, Severity, validate};
+use stripsmith_model::{Bounds, Media, Severity};
 use stripsmith_render::PreviewOptions;
 
 use crate::auto_layout::{self, Preview};
@@ -17,7 +17,7 @@ use crate::data_panel::row_hash;
 use crate::field_drag::FieldDrag;
 use crate::interact::{self, Drag, DragKind, Handle};
 use crate::layout_overlay;
-use crate::mapping::{LabelLayout, Mapping};
+use crate::mapping::{LabelLayout, Mapping, preview_scale};
 use crate::resolved::{self, Resolved};
 use crate::state::{Editor, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
@@ -81,6 +81,25 @@ pub(crate) enum Mode {
     EditText(TextSession),
 }
 
+/// Kind of sheet the canvas shows: a change refits the view, so a switch
+/// between tape and paper, or to another paper size, shows the whole
+/// sheet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sheet {
+    Tape,
+    /// Page width and height, mm.
+    Page(f64, f64),
+}
+
+impl Sheet {
+    fn of(media: &Media) -> Self {
+        match media {
+            Media::Page(p) => Self::Page(p.width, p.height),
+            Media::Tape(_) | Media::Label(_) => Self::Tape,
+        }
+    }
+}
+
 /// Interaction state of the canvas between frames.
 #[derive(Debug, Default)]
 pub struct CanvasState {
@@ -90,6 +109,8 @@ pub struct CanvasState {
     pub mapping: Option<Mapping>,
     /// Canvas area of the last frame.
     pub rect: Option<Rect>,
+    /// Sheet the canvas showed in the last frame; `None` before the first.
+    sheet: Option<Sheet>,
     /// Frames the auto layout action would create, while its button or
     /// menu entry is hovered.
     pub layout_preview: Option<Preview>,
@@ -201,17 +222,11 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
     editor.preview.error = None;
     editor.preview.data = data.clone();
     editor.preview.facts.clear();
-    let profile = editor.profile();
-
-    let mut issues: Vec<Issue> = profile
-        .as_ref()
-        .map(|p| {
-            validate(editor.template(), p, None)
-                .into_iter()
-                .map(Issue::from_validation)
-                .collect()
-        })
+    let mut issues: Vec<Issue> = stripsmith_app::template_target(editor.template())
+        .map(|target| target.validate(editor.template(), None))
         .unwrap_or_default();
+    let scale = preview_scale(&editor.template().media);
+    let filter = texture_filter(&editor.template().media);
     let started = Instant::now();
     let rendered = {
         let mut ws = editor.ws();
@@ -242,7 +257,7 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
             );
             cache.facts = label.facts.clone();
             let img = label.preview(&PreviewOptions {
-                scale: 1.0,
+                scale,
                 show_printable_area: false,
                 show_margins: false,
                 show_bounds: false,
@@ -259,10 +274,9 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
             } else {
                 let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
                 match &mut cache.texture {
-                    Some(t) => t.set(image, TextureOptions::NEAREST),
+                    Some(t) => t.set(image, filter),
                     None => {
-                        cache.texture =
-                            Some(ctx.load_texture("label-preview", image, TextureOptions::NEAREST));
+                        cache.texture = Some(ctx.load_texture("label-preview", image, filter));
                     }
                 }
             }
@@ -274,6 +288,16 @@ pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
         }
     }
     cache.issues = issues;
+}
+
+/// Returns the texture filter of a preview of `media`: nearest for tape,
+/// whose dots show when zoomed in; linear for a page, whose preview is
+/// scaled down from the printer's dots.
+pub fn texture_filter(media: &Media) -> TextureOptions {
+    match media {
+        Media::Page(_) => TextureOptions::LINEAR,
+        Media::Tape(_) | Media::Label(_) => TextureOptions::NEAREST,
+    }
 }
 
 /// Returns the zoom that fits `layout` into `rect` with padding.
@@ -301,10 +325,13 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     editor.canvas.rect = Some(rect);
 
     let template = editor.template().clone();
+    let sheet = Sheet::of(&template.media);
+    if editor.canvas.sheet.is_some_and(|s| s != sheet) {
+        editor.view.fit_pending = true;
+    }
+    editor.canvas.sheet = Some(sheet);
     let length_mm = editor.label_length_mm();
-    let layout = editor
-        .profile()
-        .and_then(|profile| LabelLayout::with_length(&template, &profile, length_mm));
+    let layout = LabelLayout::of(&template, editor.profile().as_ref(), length_mm);
     let Some(layout) = layout else {
         editor.canvas.mapping = None;
         let message = match template.media.brother_tape() {

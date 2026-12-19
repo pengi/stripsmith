@@ -16,7 +16,7 @@ use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui
 use egui_phosphor::regular as icon;
 use stripsmith_model::{Command, DeviceProfile, ElementKind, ElementRef, Template};
 
-use stripsmith_app::DocId;
+use stripsmith_app::{DocId, LayoutFacts};
 use stripsmith_mcp::SharedWorkspace;
 
 use crate::actions::{self, EditAction};
@@ -181,16 +181,24 @@ pub(crate) struct Form<'a> {
     pub preview: &'a PreviewCache,
     /// Profile of the document's device; `None` for an unknown device.
     pub profile: Option<&'a DeviceProfile>,
-    /// Printable height of the template's tape in dots (pins).
-    pub printable_dots: Option<u32>,
+    /// Printable area of the template's tape or page; `None` for media
+    /// the editor cannot lay out.
+    pub layout: Option<LayoutFacts>,
     /// Element to select instead of the current selection.
     pub select: Option<String>,
 }
 
 impl Form<'_> {
-    /// Returns the printer resolution across the tape, dots per inch.
+    /// Returns the resolution across the tape or of the page, dots per
+    /// inch.
     pub fn dpi(&self) -> Option<u32> {
-        self.profile.map(|p| p.dpi_y)
+        self.layout.as_ref().map(|l| l.resolution)
+    }
+
+    /// Returns the printable height in dots: the head pins of tape, the
+    /// dots between a page's top and bottom margins.
+    pub fn printable_dots(&self) -> Option<u32> {
+        self.layout.as_ref().map(|l| l.printable_dots)
     }
 
     /// Returns the widget id of an inspector field key.
@@ -335,6 +343,8 @@ pub(crate) fn form_pass(
 ) {
     let template = editor.template().clone();
     let profile = editor.profile();
+    // From the cached template: frames never wait for the workspace lock.
+    let layout = stripsmith_app::layout_of(&template).ok();
     let doc = editor.doc.clone();
     // Lists fonts once per document, for the font selector and the font
     // status of the Fonts panel.
@@ -360,10 +370,7 @@ pub(crate) fn form_pass(
         embed_fonts: false,
         preview,
         profile: profile.as_ref(),
-        printable_dots: profile.as_ref().and_then(|p| {
-            let tape = template.media.brother_tape().ok()?;
-            p.tape_for(&tape.cassette()).map(|w| w.pin_count)
-        }),
+        layout,
         select: None,
     };
     body(ui, &mut form, &template);

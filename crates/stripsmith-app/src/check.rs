@@ -2,11 +2,12 @@
 
 use schemars::JsonSchema;
 use serde::Serialize;
-use stripsmith_model::{Cassette, DeviceProfile, Template, validate};
+use stripsmith_model::{Cassette, Template};
 use stripsmith_render::{ElementFacts, Renderer, Resources};
 
 use crate::data::Row;
 use crate::issue::{Issue, row_tag};
+use crate::load::DesignTarget;
 
 /// Result of [`check_template_rows`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
@@ -24,13 +25,13 @@ pub struct RowFacts {
     pub elements: Vec<ElementFacts>,
 }
 
-/// Checks a template: model validation against `profile` and the loaded
-/// tape, then missing assets, then a render of each data row. A row that
-/// fails to render becomes an error issue naming the row.
+/// Checks a template: model validation against `target` and, on tape, the
+/// loaded tape, then missing assets, then a render of each data row. A row
+/// that fails to render becomes an error issue naming the row.
 pub fn check_template(
     renderer: &mut Renderer,
     template: &Template,
-    profile: &DeviceProfile,
+    target: &DesignTarget,
     resources: &dyn Resources,
     missing_assets: &[String],
     rows: &[(usize, Row)],
@@ -39,7 +40,7 @@ pub fn check_template(
     check_template_rows(
         renderer,
         template,
-        profile,
+        target,
         resources,
         missing_assets,
         rows,
@@ -53,23 +54,20 @@ pub fn check_template(
 pub fn check_template_rows(
     renderer: &mut Renderer,
     template: &Template,
-    profile: &DeviceProfile,
+    target: &DesignTarget,
     resources: &dyn Resources,
     missing_assets: &[String],
     rows: &[(usize, Row)],
     loaded: Option<&Cassette>,
 ) -> ValidateOutcome {
     let mut out = ValidateOutcome {
-        issues: validate(template, profile, loaded)
-            .into_iter()
-            .map(Issue::from_validation)
-            .collect(),
+        issues: target.validate(template, loaded),
         rows: Vec::new(),
     };
     out.issues
         .extend(missing_assets.iter().map(|p| Issue::missing_asset(p)));
     for (n, row) in rows {
-        match renderer.render(template, row, profile, resources) {
+        match renderer.render(template, row, target.render_target(), resources) {
             Ok(label) => {
                 out.issues.extend(
                     label

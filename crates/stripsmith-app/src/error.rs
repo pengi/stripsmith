@@ -32,6 +32,15 @@ pub enum AppError {
     /// Loaded tape cannot be read, e.g. while the printer is stopped.
     #[error("[tape error]: {0}")]
     TapeRead(String),
+    /// Print request the printer kind cannot carry out: a session or tape
+    /// on a page printer, media of the other kind, an unsupported page
+    /// size, a failed page job.
+    #[error("[print error]: {0}")]
+    Print(String),
+    /// Paper of the template's size is not loaded in the page printer;
+    /// printing with `allow_tape_mismatch` proceeds.
+    #[error("[media mismatch]: {0}")]
+    MediaNotReady(String),
     #[error("[discover error]: {0}")]
     Discover(String),
     /// Unknown document ids and invalid workspace requests.
@@ -122,13 +131,15 @@ impl From<AppError> for Failure {
 }
 
 impl AppError {
-    /// Returns whether the error is a refusal because of the loaded tape,
+    /// Returns whether the error is a refusal because of the loaded tape
+    /// or paper,
     /// as opposed to a usage, I/O, configuration or printer failure.
     pub fn is_refusal(&self) -> bool {
         matches!(
             self,
             Self::Tape(_)
                 | Self::TapeUnconfirmed(_)
+                | Self::MediaNotReady(_)
                 | Self::Printer(stripsmith_printer::Error::TapeMismatch { .. })
         )
     }
@@ -136,7 +147,7 @@ impl AppError {
     /// Returns whether printing with `allow_tape_mismatch` avoids the
     /// error.
     pub fn is_overridable(&self) -> bool {
-        matches!(self, Self::TapeUnconfirmed(_))
+        matches!(self, Self::TapeUnconfirmed(_) | Self::MediaNotReady(_))
     }
 
     /// Returns the link that opens a GitHub issue asking for support of an

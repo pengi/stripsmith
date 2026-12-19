@@ -248,7 +248,7 @@ fn unsupported_media_errors() {
     );
     let mut vertical: Media = serde_json::from_value(tape12()).unwrap();
     assert!(vertical.brother_tape().is_ok());
-    vertical.common_mut().orientation = Orientation::Vertical;
+    vertical.common_mut().unwrap().orientation = Orientation::Vertical;
     assert_eq!(
         vertical.brother_tape().unwrap_err().to_string(),
         "[media error]: Unsupported orientation `vertical`, expected `horizontal`"
@@ -272,7 +272,7 @@ fn vertical_tape_canvas() {
     assert_eq!(m.feed_axis(), Axis::Y);
     assert_eq!(m.canvas(Axis::X), Some(9.87));
     assert_eq!(m.canvas(Axis::Y), Some(46.0));
-    m.common_mut().orientation = Orientation::Horizontal;
+    m.common_mut().unwrap().orientation = Orientation::Horizontal;
     assert_eq!(m.canvas(Axis::X), Some(46.0));
     assert_eq!(m.canvas(Axis::Y), Some(9.87));
     m.as_tape_mut().unwrap().length = LabelLength::Auto { min: 0.0 };

@@ -7,49 +7,129 @@ use stripsmith_printer::{
     transport::connector_for,
 };
 
-use crate::config::Config;
+use crate::config::{Config, PrinterKind};
 use crate::error::AppError;
 
-/// A printer chosen by name or URI.
-#[derive(Debug, Clone)]
-pub struct Target {
+/// A printer chosen by name or URI, per print path. The P-touch path
+/// never sees an `ipp://` URI and the page path only sees `ipp://`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Ptouch(PtouchTarget),
+    Page(PageTarget),
+}
+
+/// Brother P-touch over `tcp://` or a `file://` dump.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PtouchTarget {
     /// Configuration name, or a sanitized URI; names state and lock files.
     pub name: String,
     pub uri: PrinterUri,
+    /// Device profile id.
     pub device: String,
 }
 
-/// Resolves the `--printer` value. A value containing `://` is a URI; the
-/// device comes from `device`, else the default profile.
-pub fn resolve(printer: Option<&str>, device: Option<&str>) -> Result<Target, AppError> {
-    if let Some(value) = printer.filter(|v| v.contains("://")) {
-        return Ok(Target {
-            name: sanitize(value),
-            uri: parse_uri(value)?,
-            device: device.unwrap_or(PT_P750W_ID).to_owned(),
-        });
+/// Page printer over `ipp://`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageTarget {
+    /// Configuration name, or a sanitized URI.
+    pub name: String,
+    pub uri: PrinterUri,
+}
+
+impl Target {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Ptouch(t) => &t.name,
+            Self::Page(t) => &t.name,
+        }
     }
-    let config = Config::load()?;
-    let name = match printer {
-        Some(n) => n.to_owned(),
-        None => config.default_printer.clone().ok_or_else(|| {
-            AppError::Config(
-                "Missing printer: add one with `stripsmith printers add` or pass `--printer`"
-                    .to_owned(),
-            )
-        })?,
+
+    pub fn uri(&self) -> &PrinterUri {
+        match self {
+            Self::Ptouch(t) => &t.uri,
+            Self::Page(t) => &t.uri,
+        }
+    }
+
+    pub fn kind(&self) -> PrinterKind {
+        match self {
+            Self::Ptouch(_) => PrinterKind::Ptouch,
+            Self::Page(_) => PrinterKind::Page,
+        }
+    }
+
+    /// Returns the P-touch target; a page printer fails with
+    /// `[print error]: Unsupported <what> on page printer `name``.
+    pub fn into_ptouch(self, what: &str) -> Result<PtouchTarget, AppError> {
+        match self {
+            Self::Ptouch(t) => Ok(t),
+            Self::Page(t) => Err(AppError::Print(format!(
+                "Unsupported {what} on page printer `{}`",
+                t.name
+            ))),
+        }
+    }
+}
+
+/// Resolves the `--printer` value. A value containing `://` is a URI whose
+/// scheme gives the kind; the device of a P-touch comes from `device`,
+/// else the configuration, else the default profile. `device` with a page
+/// printer is a configuration error.
+pub fn resolve(printer: Option<&str>, device: Option<&str>) -> Result<Target, AppError> {
+    let (name, uri, kind, stored) = match printer.filter(|v| v.contains("://")) {
+        Some(value) => {
+            let uri = parse_uri(value)?;
+            let kind = PrinterKind::of_uri(&uri);
+            (sanitize(value), uri, kind, None)
+        }
+        None => {
+            let config = Config::load()?;
+            let name = match printer {
+                Some(n) => n.to_owned(),
+                None => config.default_printer.clone().ok_or_else(|| {
+                    AppError::Config(
+                        "Missing printer: add one with `stripsmith printers add` or pass `--printer`"
+                            .to_owned(),
+                    )
+                })?,
+            };
+            let entry = config
+                .printers
+                .get(&name)
+                .ok_or_else(|| AppError::Config(format!("Unknown printer `{name}`")))?;
+            let uri = parse_uri(entry.uri())?;
+            if PrinterKind::of_uri(&uri) != entry.kind() {
+                return Err(AppError::Config(format!(
+                    "Invalid URI `{}` for {} printer `{name}`, expected {}",
+                    entry.uri(),
+                    entry.kind(),
+                    match entry.kind() {
+                        PrinterKind::Page => "`ipp://`",
+                        PrinterKind::Ptouch => "`tcp://` or `file://`",
+                    }
+                )));
+            }
+            let stored = entry.device().map(str::to_owned);
+            (name, uri, entry.kind(), stored)
+        }
     };
-    let entry = config
-        .printers
-        .get(&name)
-        .ok_or_else(|| AppError::Config(format!("Unknown printer `{name}`")))?;
-    Ok(Target {
-        uri: parse_uri(&entry.uri)?,
-        device: device
-            .map(str::to_owned)
-            .or_else(|| entry.device.clone())
-            .unwrap_or_else(|| PT_P750W_ID.to_owned()),
-        name,
+    Ok(match kind {
+        PrinterKind::Ptouch => Target::Ptouch(PtouchTarget {
+            name,
+            uri,
+            device: device
+                .map(str::to_owned)
+                .or(stored)
+                .unwrap_or_else(|| PT_P750W_ID.to_owned()),
+        }),
+        PrinterKind::Page => {
+            if let Some(id) = device {
+                return Err(AppError::Config(format!(
+                    "Unsupported device `{id}` for page printer `{name}`"
+                )));
+            }
+            Target::Page(PageTarget { name, uri })
+        }
     })
 }
 
@@ -70,7 +150,7 @@ fn sanitize(uri: &str) -> String {
         .collect()
 }
 
-/// Builds the driver for `target`.
+/// Builds the P-touch driver for `target`.
 ///
 /// Test hook, not a user feature: `STRIPSMITH_FAKE_PROBE` replaces the
 /// network probe with a fixed answer, so tests run the tape checks against a
@@ -81,7 +161,7 @@ fn sanitize(uri: &str) -> String {
 /// detected from the status block; it sets the width too unless `width`
 /// is given. `model=HH` adds a status block with model code `HH` (hex,
 /// e.g. `model=68`), `make=TEXT` an IPP `printer-make-and-model`.
-pub fn open(target: &Target) -> Result<BrotherPt, AppError> {
+pub fn open(target: &PtouchTarget) -> Result<BrotherPt, AppError> {
     let profile = device_profile(&target.device)
         .ok_or_else(|| AppError::Config(format!("Unknown device `{}`", target.device)))?;
     let Some(spec) = std::env::var("STRIPSMITH_FAKE_PROBE")

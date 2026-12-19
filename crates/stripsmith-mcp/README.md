@@ -62,8 +62,12 @@ in mm, `printable_dots`, `resolution`, `content_length` of a fixed-length
 label). `size` is the tape size across the feed in mm; `resolution` is 180
 or 360 and defaults to the default printer's, else 180. The template's
 `media` object holds the tape (see
-[docs/template_format.md](../../docs/template_format.md#media)); only
-horizontal Brother P-touch tape renders and prints today.
+[docs/template_format.md](../../docs/template_format.md#media)). Instead of
+`size`, `new_template {page_size, landscape?, resolution?}` creates a page
+template for an ordinary page printer: `page_size` is a common name
+(`A4`, `Letter`), a PWG media name or `<W>x<H>mm`; the default is 5 mm
+margins at 300 dpi (`resolution` 72 to 1200), and `layout` is the area
+inside the margins. `update_media` with `type` `page` converts a template.
 
 Editing: `apply_commands {doc, commands, label?, expected_revision?, row?}`
 (one undo step, all or nothing). `get_schema command` lists the commands
@@ -93,9 +97,13 @@ Assets and fonts: `add_asset {doc, bundle_path, file}`, `list_fonts {search?}`,
 
 Tapes: `list_tape_products {search?}` lists cassettes by order code
 (built-in P-touch tape list plus `tapes.toml` in the configuration
-directory); read-only, no printer contact.
+directory); read-only, no printer contact. Pages: `list_page_sizes` lists
+the common page sizes (name, PWG media name, size in mm) for
+`new_template`; read-only, no printer contact.
 
 Output: `render_preview {doc, data?, scale?, overlays?}` returns a PNG image
+(`scale` defaults to 4 pixels per dot for tape, and for a page to the
+scale that renders its long side at 2000 pixels)
 (`overlays` outlines the printable area, the margins and the resolved
 box of every element, also of elements that draw nothing)
 and a JSON block with `length` (mm), issues, `bounds` (`element_id` and
@@ -110,7 +118,7 @@ QR codes, and auto-layout frames, change bounds and length per row.
 
 Every tool has a `title`. `open_template`, `new_template`,
 `get_template`, `apply_commands`, `show_in_editor`, `list_documents`,
-`list_fonts`, `list_tape_products`, `validate` and `measure_labels` declare an
+`list_fonts`, `list_tape_products`, `list_page_sizes`, `validate` and `measure_labels` declare an
 `outputSchema` and return `structuredContent` besides the JSON text.
 `render_preview` returns content only: some clients show only `structuredContent` when present, which would
 drop the image.
@@ -118,7 +126,9 @@ drop the image.
 Printer tools (listed and callable only while printing is allowed;
 annotated destructive and open-world; a call while printing is not allowed
 fails with `[mcp error]`): `printer_status` (state, reasons and the tape
-detected from the printer's status block), `set_loaded_tape {product?, width_mm?, media?,
+detected from the printer's status block; for a page printer its state,
+make and model, document formats, loaded paper and the supported paper
+sizes with margins), `set_loaded_tape {product?, width_mm?, media?,
 tape_color?, text_color?}` (fallback when no status block is served),
 `use_loaded_tape {doc, printer?, scale?}` (probes the printer, then sets
 the loaded tape and the printer's resolution on the document in one undo
@@ -135,6 +145,15 @@ the printer as lead-in of the next job and nothing comes out loose. A loaded tap
 job; a different enforced tape type or colour (`tape_attribute_mismatch`,
 a warning) refuses it unless `allow_tape_mismatch` is true, which the
 client sets only after asking the user.
+
+Page printers (`ipp://` URIs; see the main README) print through
+`print_labels` or `print_auto` without a session: one page per data row,
+one job, and the result's `job` reports `pages`, `media` (PWG paper name),
+`dpi`, `format`, `state` and `reasons`. A template whose paper size the
+printer does not report as loaded refuses (`[media mismatch]`) unless
+`allow_media_mismatch` is true, which the client sets only after asking the
+user. `start_session`, `finish_session`, `use_loaded_tape` and `finish` of
+`print_labels` refuse page printers.
 
 Failures are tool errors with text `[code]: message`, e.g.
 `[workspace error]: Unknown document `doc-9``. Warnings that arose before

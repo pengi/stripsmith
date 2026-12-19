@@ -329,9 +329,28 @@ impl Connector for MemoryTransport {
     }
 }
 
-/// Returns the connector for a URI with default TCP timeouts.
+/// Connector of a page printer URI. Page printers take documents over IPP
+/// ([`crate::page`]), not raw bytes, so opening fails.
+#[derive(Debug, Clone)]
+pub struct PagePrinterConnector {
+    pub uri: PrinterUri,
+}
+
+impl Connector for PagePrinterConnector {
+    fn open(&self) -> Result<Box<dyn Transport>> {
+        Err(Error::NotRawPrinter(self.uri.to_string()))
+    }
+
+    fn describe(&self) -> String {
+        self.uri.to_string()
+    }
+}
+
+/// Returns the connector for a URI with default TCP timeouts. An `ipp://`
+/// URI gets a [`PagePrinterConnector`], which refuses to open.
 pub fn connector_for(uri: &PrinterUri) -> Box<dyn Connector + Send + Sync> {
     match uri {
+        PrinterUri::Ipp { .. } => Box::new(PagePrinterConnector { uri: uri.clone() }),
         PrinterUri::Tcp { host, port } => Box::new(TcpConnector {
             host: host.clone(),
             port: *port,
@@ -345,6 +364,16 @@ pub fn connector_for(uri: &PrinterUri) -> Box<dyn Connector + Send + Sync> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn page_printer_refuses_raw_bytes() {
+        let uri: PrinterUri = "ipp://localhost/printers/q".parse().unwrap();
+        let e = connector_for(&uri).open().err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "[printer error]: Cannot send raw printer data to page printer `ipp://localhost:631/printers/q`"
+        );
+    }
 
     #[test]
     fn memory_shares_buffer() {

@@ -65,6 +65,8 @@ pub enum ModelError {
     UnsupportedOrientation(&'static str),
     #[error("[media error]: Missing media system, expected `brother_ptouch`")]
     MissingSystem,
+    #[error("[media error]: Unsupported media `{0}` for page printer, expected `page`")]
+    UnsupportedPageMedia(&'static str),
     #[error("[model error]: Cannot apply batch step {step}: {source}")]
     BatchStep {
         step: usize,

@@ -108,13 +108,13 @@ fn print_open_document_to_file_printer() {
     let out = ws
         .print(&id, printer, &rows, &PrintOptions::default())
         .unwrap();
-    let job = out.job.expect("printed");
+    let job = out.job.expect("printed").as_tape().cloned().unwrap();
     assert_eq!(job.labels, 2);
     assert_eq!(job.tape_width_mm, 12.0);
     let out = ws
         .print(&id, printer, &[], &PrintOptions::default())
         .unwrap();
-    assert_eq!(out.job.expect("printed").labels, 1);
+    assert_eq!(out.job.expect("printed").as_tape().unwrap().labels, 1);
 
     let done = finish(printer, false).unwrap();
     assert_eq!(done.action, FinishAction::FedAndCut);
@@ -132,7 +132,7 @@ fn print_open_document_to_file_printer() {
         ..PrintOptions::default()
     };
     let out = snapshot.print(printer, &auto).unwrap();
-    let job = out.job.expect("printed");
+    let job = out.job.expect("printed").as_tape().cloned().unwrap();
     assert!(job.finished);
     assert_eq!(job.labels, 1);
     let bytes = std::fs::read(&dump).unwrap();
@@ -149,7 +149,7 @@ fn print_open_document_to_file_printer() {
 
     // Two rows auto: one job of two pages.
     let out = ws.print(&id, printer, &rows, &auto).unwrap();
-    assert_eq!(out.job.unwrap().labels, 2);
+    assert_eq!(out.job.unwrap().as_tape().unwrap().labels, 2);
     let bytes = std::fs::read(&dump).unwrap();
     assert_eq!(count_jobs(&bytes), 5);
     let last = &bytes[last_job_start(&bytes)..];
@@ -256,7 +256,7 @@ fn tape_attribute_mismatch_needs_override() {
         ..auto.clone()
     };
     let out = ws.print(&id, printer, &[], &allow).unwrap();
-    assert_eq!(out.job.as_ref().unwrap().labels, 1);
+    assert_eq!(out.job.as_ref().unwrap().as_tape().unwrap().labels, 1);
     assert_eq!(out.issues().filter(|i| i.needs_tape_override()).count(), 2);
     assert_eq!(count_jobs(&std::fs::read(&dump).unwrap()), 1);
 
@@ -291,7 +291,13 @@ fn tube_with_tape_print_width_is_overridable() {
         ..PrintOptions::default()
     };
     let out = ws.print(&id, printer, &[], &allow).unwrap();
-    let job = out.job.clone().expect("printed");
+    let job = out
+        .job
+        .clone()
+        .expect("printed")
+        .as_tape()
+        .cloned()
+        .unwrap();
     assert_eq!(job.tape_width_mm, 23.6);
     assert!(out.issues().any(|i| i.needs_tape_override()));
     let bytes = std::fs::read(&dump).unwrap();
@@ -346,7 +352,7 @@ fn finish_option_prints_and_ends_session_without_finish_page() {
     let out = ws
         .print(&id, printer, &[], &PrintOptions::default())
         .unwrap();
-    let job = out.job.unwrap();
+    let job = out.job.unwrap().as_tape().cloned().unwrap();
     assert!(!job.finished && job.ended_session.is_none());
 
     // The label left waiting is pushed out by the first page; the last
@@ -355,7 +361,7 @@ fn finish_option_prints_and_ends_session_without_finish_page() {
         .map(|_| json!({}).as_object().unwrap().clone())
         .collect();
     let out = ws.print(&id, printer, &rows, &fin).unwrap();
-    let job = out.job.expect("printed");
+    let job = out.job.expect("printed").as_tape().cloned().unwrap();
     assert!(job.finished);
     assert_eq!(job.labels, 2);
     let ended = job.ended_session.expect("session ended");

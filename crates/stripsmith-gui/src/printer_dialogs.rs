@@ -6,10 +6,11 @@ use std::time::Duration;
 use eframe::egui::{self, Id, Modal, RichText, TextEdit};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    AddPrinterOutcome, DeviceChoice, DiscoveredPrinter, TapeSetRequest, confirmed_spec,
-    describe_tape, valid_name,
+    AddPrinterOutcome, AddedPrinter, DeviceChoice, DiscoveredKind, DiscoveredPrinter, PrinterKind,
+    TapeSetRequest, confirmed_spec, describe_tape, valid_name,
 };
 use stripsmith_model::{Cassette, PT_P750W_ID, device_profile, device_profiles};
+use stripsmith_printer::PrinterUri;
 use stripsmith_printer::error::Mm;
 
 use crate::files::{dialog_frame, primary_button, secondary_button};
@@ -114,7 +115,10 @@ impl AddPrinterDialog {
     fn add(&mut self, ctx: &egui::Context) {
         let name = self.name.trim().to_owned();
         let uri = self.uri.trim().to_owned();
-        let choice = if self.detect {
+        let choice = if uri_kind(&uri) == Some(PrinterKind::Page) {
+            // Page printers report their model; no device applies.
+            DeviceChoice::Detect { fallback: None }
+        } else if self.detect {
             DeviceChoice::Detect {
                 fallback: Some(self.device.clone()),
             }
@@ -149,12 +153,41 @@ impl AddError {
 
 /// Returns `Added printer `p`: Brother PT-P750W (detected)`.
 pub fn added_text(out: &AddPrinterOutcome) -> String {
-    let name = device_profile(&out.device).map_or(out.device.clone(), |p| p.name);
-    let how = match &out.detected {
-        Some(d) if d.device == out.device => "detected",
-        _ => "not detected",
-    };
-    format!("Added printer `{}`: {name} ({how})", out.name)
+    match &out.added {
+        AddedPrinter::Ptouch { device, detected } => {
+            let name = device_profile(device).map_or(device.clone(), |p| p.name);
+            let how = match detected {
+                Some(d) if &d.device == device => "detected",
+                _ => "not detected",
+            };
+            format!("Added printer `{}`: {name} ({how})", out.name)
+        }
+        AddedPrinter::Page { make_and_model } => format!(
+            "Added page printer `{}`: {}",
+            out.name,
+            make_and_model.as_deref().unwrap_or("model unknown")
+        ),
+    }
+}
+
+/// Returns the kind of a discovered row for the eye: `P-touch`, `Page
+/// printer`, `System printer` or `System printer (default)`.
+pub fn kind_label(kind: DiscoveredKind) -> &'static str {
+    match kind {
+        DiscoveredKind::Ptouch => "P-touch",
+        DiscoveredKind::Page => "Page printer",
+        DiscoveredKind::System { is_default: false } => "System printer",
+        DiscoveredKind::System { is_default: true } => "System printer (default)",
+    }
+}
+
+/// Returns the kind a URI's scheme selects; `None` for an empty or
+/// invalid URI.
+pub fn uri_kind(uri: &str) -> Option<PrinterKind> {
+    uri.trim()
+        .parse::<PrinterUri>()
+        .ok()
+        .map(|u| PrinterKind::of_uri(&u))
 }
 
 /// Derives a configuration name from an mDNS instance name: portable
@@ -318,9 +351,25 @@ fn add_dialog(ctx: &egui::Context, d: &mut AddPrinterDialog) -> bool {
                     )
                     .labelled_by(label)
                     .on_hover_text(
-                        "tcp://host[:port] for network printers, file:///path.bin for a byte dump",
+                        "tcp://host[:port] for P-touch printers, ipp://host[:port]/path for page printers, file:///path.bin for a byte dump",
                     );
                     ui.end_row();
+                    let kind = uri_kind(&d.uri);
+                    let label = ui.label("Kind").id;
+                    ui.label(match kind {
+                        Some(PrinterKind::Ptouch) => "P-touch",
+                        Some(PrinterKind::Page) => "Page printer, reports its model",
+                        None => "From the URI: tcp:// or file:// P-touch, ipp:// page printer",
+                    })
+                    .labelled_by(label);
+                    ui.end_row();
+                    if kind == Some(PrinterKind::Page) {
+                        // Model and device apply only to P-touch printers.
+                        ui.label("");
+                        ui.checkbox(&mut d.make_default, "Make default printer");
+                        ui.end_row();
+                        return;
+                    }
                     ui.label("");
                     ui.checkbox(&mut d.detect, "Detect model").on_hover_text(
                         "Probe the printer and store the model it reports; the device below applies when the printer cannot be reached",
@@ -379,14 +428,16 @@ fn add_dialog(ctx: &egui::Context, d: &mut AddPrinterDialog) -> bool {
                     .show(ui, |ui| {
                         for f in &found {
                             let selected = d.uri == f.uri;
-                            if ui
+                            let kind = kind_label(f.kind);
+                            let r = ui
                                 .add(
                                     egui::Button::selectable(selected, &f.name)
-                                        .shortcut_text(RichText::new(&f.uri).small()),
+                                        .shortcut_text(
+                                            RichText::new(format!("{kind}  ·  {}", f.uri)).small(),
+                                        ),
                                 )
-                                .on_hover_text(&f.host)
-                                .clicked()
-                            {
+                                .on_hover_text(format!("{kind} on {}\n{}", f.host, f.uri));
+                            if r.clicked() {
                                 d.pick(f);
                             }
                         }

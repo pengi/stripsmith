@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::binding::placeholders;
-use crate::element::{ElementKind, FontSize, QR_MAX_QUIET_ZONE};
+use crate::element::{ElementKind, FontSize, Padding, QR_MAX_QUIET_ZONE};
 use crate::error::ModelError;
 use crate::media::{LabelLength, LabelMedia, Media, TapeMedia};
 use crate::placement::{Axis, Bounds, ElementRef, Point, SizeRule};
@@ -72,8 +72,8 @@ pub enum IssueCode {
     RequiredFieldWithoutDefault,
     UnsupportedTapeWidth,
     /// Media the render and print paths do not support yet: labels,
-    /// vertical orientation, media without `brother_ptouch` system, a
-    /// resolution no Brother pin table has.
+    /// vertical tape, tape without `brother_ptouch` system, a resolution
+    /// no Brother pin table has.
     UnsupportedMedia,
     /// Invalid media dimensions: sizes not positive, margins not smaller
     /// than the size.
@@ -193,12 +193,13 @@ impl Collector {
 /// checked against the profile's pin table, so content that fits at the
 /// template's resolution but not on the printer is an error. Media that
 /// the print path does not support give one error and the checks of their
-/// own dimensions.
+/// own dimensions. Pages skip the checks against the tape printer profile.
 pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&Cassette>) -> Vec<Issue> {
     let mut c = Collector(Vec::new());
     let media = &t.media;
+    let page = matches!(media, Media::Page(_));
 
-    if media.resolution() != profile.dpi() {
+    if !page && media.resolution() != profile.dpi() {
         c.warning(
             IssueCode::ResolutionMismatch,
             None,
@@ -214,13 +215,15 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&Cassette>
     check_fields(&mut c, t);
 
     let mut canvas = [Axis::X, Axis::Y].map(|axis| media.canvas(axis));
-    match media.brother_tape() {
-        Ok(tape) => {
-            if let Some(h) = check_brother_tape(&mut c, t, tape, profile, loaded) {
-                canvas[1] = Some(h);
+    if !page {
+        match media.brother_tape() {
+            Ok(tape) => {
+                if let Some(h) = check_brother_tape(&mut c, t, tape, profile, loaded) {
+                    canvas[1] = Some(h);
+                }
             }
+            Err(e) => c.error(IssueCode::UnsupportedMedia, None, headline(&e)),
         }
-        Err(e) => c.error(IssueCode::UnsupportedMedia, None, headline(&e)),
     }
 
     let field_names: BTreeSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
@@ -290,31 +293,36 @@ fn check_media(c: &mut Collector, media: &Media) {
                 }
             }
         }
-        Media::Label(l) => check_label(c, l),
+        Media::Label(l) => {
+            check_sheet(c, [l.width, l.height], &l.margins);
+            check_label(c, l);
+        }
+        Media::Page(p) => check_sheet(c, [p.width, p.height], &p.margins),
     }
 }
 
-fn check_label(c: &mut Collector, l: &LabelMedia) {
+/// Checks the size (width, height) and margins of a label or page.
+fn check_sheet(c: &mut Collector, size: [f64; 2], margins: &Padding) {
     let mut bad = |message: String| c.error(IssueCode::InvalidMedia, None, message);
     let positive = |v: f64| v.is_finite() && v > 0.0;
     let non_negative = |v: f64| v.is_finite() && v >= 0.0;
-    for axis in [Axis::X, Axis::Y] {
+    let across = [margins.left + margins.right, margins.top + margins.bottom];
+    for ((axis, size), across) in [Axis::X, Axis::Y].into_iter().zip(size).zip(across) {
         let name = axis.size_name();
-        let size = l.outer(axis);
         if !positive(size) {
             bad(format!(
                 "Invalid media {name} {} mm, expected positive",
                 format_mm(size)
             ));
-        } else if !positive(l.inner(axis)) {
+        } else if !positive(size - across) {
             bad(format!(
                 "Invalid media margins across {name}: {} mm, expected less than {} mm",
-                format_mm(size - l.inner(axis)),
+                format_mm(across),
                 format_mm(size)
             ));
         }
     }
-    for v in l.margins.values() {
+    for v in margins.values() {
         if !non_negative(v) {
             bad(format!(
                 "Invalid media margin {} mm, expected non-negative",
@@ -322,11 +330,19 @@ fn check_label(c: &mut Collector, l: &LabelMedia) {
             ));
         }
     }
+}
+
+fn check_label(c: &mut Collector, l: &LabelMedia) {
+    let non_negative = |v: f64| v.is_finite() && v >= 0.0;
     if !non_negative(l.corner_radius) {
-        bad(format!(
-            "Invalid media corner radius {} mm, expected non-negative",
-            format_mm(l.corner_radius)
-        ));
+        c.error(
+            IssueCode::InvalidMedia,
+            None,
+            format!(
+                "Invalid media corner radius {} mm, expected non-negative",
+                format_mm(l.corner_radius)
+            ),
+        );
     }
 }
 

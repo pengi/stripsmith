@@ -86,9 +86,9 @@ which of these are checked against the loaded media at print time.
 view, as for frames. Tape is orientation-neutral: `size` runs across the
 feed and `length` along it.
 
-Only horizontal `tape` with system `brother_ptouch` renders and prints
-today. Other media parse, save and validate; validation reports them as
-unsupported (`unsupported_media`).
+Horizontal `tape` with system `brother_ptouch` renders for tape printers,
+and `page` renders for page printers. Other media parse, save and
+validate; validation reports them as unsupported (`unsupported_media`).
 
 ### Tape
 
@@ -133,7 +133,7 @@ type, resolution or system fill it in from the table. Validation warns
 
 ### Label
 
-A fixed-size die-cut label or page.
+A fixed-size die-cut label.
 
 ```json
 "media": {
@@ -166,6 +166,36 @@ A fixed-size die-cut label or page.
 A label's length along the feed is its `width` (horizontal) or `height`
 (vertical). Validation requires positive sizes and margins smaller than
 the size.
+
+### Page
+
+A sheet of white paper on a page printer (A4, Letter, ...), printed in
+black.
+
+```json
+"media": {
+  "type": "page",
+  "width": 210,
+  "height": 297,
+  "margins": {"left": 5, "right": 5, "top": 5, "bottom": 5},
+  "resolution": 300
+}
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `type` | required | `"page"`. |
+| `width` | required | Horizontal size in the design view; larger than `height` for a landscape page. |
+| `height` | required | Vertical size in the design view. |
+| `margins` | all `5` | Unprintable edges of the printer: `left`, `right`, `top`, `bottom`. Ink outside them is clipped. |
+| `resolution` | `300` | Dots per inch the design is tuned for. |
+
+Page printers take the short edge first, so the orientation follows from
+the shape: a portrait or square page feeds its top edge first
+(`vertical`), a landscape page its left edge (`horizontal`) and prints
+turned 90° clockwise on the sheet. A page has no material, system or
+enforcement keys; nothing is compared at print time. Validation requires
+positive sizes and margins smaller than the size.
 
 ### Material
 
@@ -221,7 +251,7 @@ corner of the printable canvas:
 |-------|--------|---------|---------|
 | Horizontal tape | `length` minus margins wide, `printable.size` high | End of the leading margin | Top of the printable band |
 | Vertical tape | `printable.size` wide, `length` minus margins high | Left of the printable band | End of the leading margin |
-| Label | `width` and `height` minus the margins | Inside the left margin | Inside the top margin |
+| Label, page | `width` and `height` minus the margins | Inside the left margin | Inside the top margin |
 
 A horizontal medium feeds left to right, a vertical one top to bottom. A
 child's position is relative to the top-left corner of its parent frame,

@@ -2,19 +2,22 @@
 //! screen points. Every conversion of the canvas goes through this module.
 
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
-use stripsmith_model::{Bounds, DeviceProfile, Template};
+use stripsmith_model::{Axis, Bounds, DeviceProfile, Media, PageMedia, Template, mm_to_dots};
 
 /// Screen points per inch egui assumes at a zoom factor of 1.
 const POINTS_PER_INCH: f64 = 96.0;
 const MM_PER_INCH: f64 = 25.4;
 
-/// Layout of the scale-1 preview image of a label, in preview pixels.
+/// Layout of the preview image of a label or page, in preview pixels.
 ///
-/// Mirrors `stripsmith_render::preview`: the image spans the nominal tape
-/// width (at least the printable pins) across, the printable pins sit
-/// centred in it, and one pixel is one dot across the tape. Along the tape
-/// the preview keeps physical proportions, so a pixel is `25.4 / dpi_y` mm
-/// in both directions.
+/// Tape mirrors `stripsmith_render::preview` at scale 1: the image spans
+/// the nominal tape width (at least the printable pins) across, the
+/// printable pins sit centred in it, and one pixel is one dot across the
+/// tape. Along the tape the preview keeps physical proportions, so a pixel
+/// is `25.4 / dpi_y` mm in both directions.
+///
+/// A page shows the whole sheet at [`preview_scale`]; its printable area
+/// lies inside the four margins.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LabelLayout {
     /// Image size in pixels.
@@ -22,15 +25,44 @@ pub struct LabelLayout {
     pub height_px: f32,
     /// First pixel row of the printable area.
     pub top_px: f32,
-    /// Printable pins across the tape.
-    pub pins: f32,
+    /// Height of the printable area in pixels: the head pins on tape.
+    pub printable_px: f32,
     /// Preview pixels per millimetre, both axes.
     pub px_per_mm: f64,
-    /// Device resolution across the tape.
-    pub dpi_y: u32,
+    /// Margin before the content along x: the leading margin of tape, the
+    /// left margin of a page.
     pub leading_mm: f64,
+    /// Margin after the content along x.
     pub trailing_mm: f64,
+    /// Width of the image in mm: the label length, the page width.
     pub length_mm: f64,
+}
+
+/// Returns the preview pixels per printer dot that front ends render
+/// `media` at: 1 for tape, so dots stay sharp when zoomed; for a page,
+/// [`stripsmith_app::default_preview_scale`], so an A4 sheet at 300 dpi
+/// stays near 2000 px on its long side.
+pub fn preview_scale(media: &Media) -> f32 {
+    match media {
+        Media::Page(_) => stripsmith_app::default_preview_scale(media),
+        Media::Tape(_) | Media::Label(_) => 1.0,
+    }
+}
+
+/// Returns the scale of a thumbnail of `media` whose long side is about
+/// `long_px` pixels: 1 for tape, whose labels are small.
+pub fn thumb_scale(media: &Media, long_px: f64) -> f32 {
+    match media {
+        Media::Page(p) => {
+            let long_dots = mm_to_dots(p.width.max(p.height), p.resolution);
+            if long_dots > 0.0 {
+                (long_px / long_dots).min(1.0) as f32
+            } else {
+                1.0
+            }
+        }
+        Media::Tape(_) | Media::Label(_) => 1.0,
+    }
 }
 
 impl LabelLayout {
@@ -40,6 +72,43 @@ impl LabelLayout {
     /// table entry for its cassette.
     pub fn new(template: &Template, profile: &DeviceProfile) -> Option<Self> {
         Self::with_length(template, profile, template.label_length()?)
+    }
+
+    /// Returns the layout of the preview of `template`: a page from its
+    /// media, tape with `profile` at `length_mm` (see
+    /// [`LabelLayout::with_length`]). `None` for tape without a profile
+    /// or pin table entry, and for label media.
+    pub fn of(
+        template: &Template,
+        profile: Option<&DeviceProfile>,
+        length_mm: f64,
+    ) -> Option<Self> {
+        match &template.media {
+            Media::Page(page) => Some(Self::page(page, preview_scale(&template.media))),
+            _ => Self::with_length(template, profile?, length_mm),
+        }
+    }
+
+    /// Returns the layout of a page preview at `scale` pixels per dot,
+    /// sized like `stripsmith_render::preview` sizes it.
+    pub fn page(page: &PageMedia, scale: f32) -> Self {
+        let dots = |mm: f64| mm_to_dots(mm, page.resolution).round().max(1.0);
+        let scale = f64::from(scale);
+        let px = |mm: f64| (dots(mm) * scale).round().max(1.0);
+        let width = px(page.width);
+        let height = px(page.height);
+        let px_per_mm = mm_to_dots(1.0, page.resolution) * scale;
+        let m = &page.margins;
+        Self {
+            width_px: width as f32,
+            height_px: height as f32,
+            top_px: (m.top * px_per_mm) as f32,
+            printable_px: (page.inner(Axis::Y).max(0.0) * px_per_mm) as f32,
+            px_per_mm,
+            leading_mm: m.left,
+            trailing_mm: m.right,
+            length_mm: page.width,
+        }
     }
 
     /// Returns the layout of a preview of `template` that is `length_mm`
@@ -63,9 +132,8 @@ impl LabelLayout {
             width_px: width as f32,
             height_px: height as f32,
             top_px: top as f32,
-            pins: pins as f32,
+            printable_px: pins as f32,
             px_per_mm: f64::from(profile.dpi_y) / MM_PER_INCH,
-            dpi_y: profile.dpi_y,
             leading_mm: tape.margins.leading,
             trailing_mm: tape.margins.trailing,
             length_mm,
@@ -79,7 +147,7 @@ impl LabelLayout {
     /// Returns screen points per preview pixel at `zoom` (1 = physical
     /// size on a 96 dpi screen).
     pub fn points_per_px(&self, zoom: f32) -> f32 {
-        (f64::from(zoom) * POINTS_PER_INCH / f64::from(self.dpi_y)) as f32
+        (f64::from(zoom) * POINTS_PER_INCH / MM_PER_INCH / self.px_per_mm) as f32
     }
 }
 
@@ -155,7 +223,7 @@ impl Mapping {
             pos2(self.origin.x, top),
             pos2(
                 self.origin.x + l.width_px * self.scale,
-                top + l.pins * self.scale,
+                top + l.printable_px * self.scale,
             ),
         )
     }
@@ -250,7 +318,49 @@ mod tests {
             let name = format!("{:?} {}", tube.family, tube.geometry.width_mm);
             assert_eq!(l.width_px as u32, img.width(), "{name}");
             assert_eq!(l.height_px as u32, img.height(), "{name}");
-            assert_eq!(l.pins as u32, tube.geometry.pin_count, "{name}");
+            assert_eq!(l.printable_px as u32, tube.geometry.pin_count, "{name}");
+        }
+    }
+
+    #[test]
+    fn page_layout_matches_preview_image() {
+        let mut renderer = stripsmith_render::Renderer::new(stripsmith_render::RendererOptions {
+            system_fonts: false,
+        });
+        let a4 = stripsmith_model::PageSize::from_pwg("iso_a4_210x297mm").unwrap();
+        for landscape in [false, true] {
+            let mut t = Template::new("t", Media::page(a4));
+            if landscape {
+                let Media::Page(p) = &mut t.media else {
+                    unreachable!()
+                };
+                std::mem::swap(&mut p.width, &mut p.height);
+            }
+            let scale = preview_scale(&t.media);
+            assert!(scale < 1.0);
+            let label = renderer
+                .render(
+                    &t,
+                    &Default::default(),
+                    stripsmith_render::RenderTarget::Page { dpi: 300 },
+                    &stripsmith_render::MemoryResources::default(),
+                )
+                .unwrap();
+            let img = label.preview(&stripsmith_render::PreviewOptions {
+                scale,
+                ..Default::default()
+            });
+            let l = LabelLayout::of(&t, None, label.length_mm).unwrap();
+            assert_eq!(
+                (l.width_px as u32, l.height_px as u32),
+                (img.width(), img.height())
+            );
+            assert!(img.width().max(img.height()) <= 2000);
+            let m = Mapping::centered(l, pos2(0.0, 0.0), Vec2::ZERO, 1.0);
+            // Content coordinates start inside the 5 mm margins.
+            let origin = m.to_screen(0.0, 0.0) - m.image_rect().min;
+            assert!((origin.x - 5.0 * 96.0 / 25.4).abs() < 0.01);
+            assert!((origin.y - 5.0 * 96.0 / 25.4).abs() < 0.01);
         }
     }
 

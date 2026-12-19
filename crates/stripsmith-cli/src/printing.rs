@@ -6,11 +6,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use stripsmith_app::{
-    AppError, Config, DetectedModel, DetectedTape, DeviceChoice, Failure, FinishAction,
-    ModelSource, PrintInput, PrintOptions, TapeSetRequest, Warning, describe_spec, describe_tape,
+    AddedPrinter, AppError, Config, DetectedModel, DetectedTape, DeviceChoice, Failure,
+    FinishAction, ModelSource, PageStatus, PrintInput, PrintOptions, PrintedJob, PrinterEntry,
+    PtouchStatus, StatusReport, TapeSetRequest, Warning, describe_spec, describe_tape,
     load_template, parse_sets, read_rows, renderer, select_rows, state_name,
 };
-use stripsmith_model::{Color, MaterialType, ProfileWarning, Severity, device_profile};
+use stripsmith_model::{
+    Color, MaterialType, ProfileWarning, Severity, device_profile, page_display_name,
+};
 use stripsmith_printer::ProbeSource;
 use stripsmith_printer::error::{Mm, describe_reasons};
 
@@ -50,8 +53,13 @@ pub fn printers(cmd: PrintersCmd) -> Result<(), AppError> {
                 } else {
                     " "
                 };
-                let device = p.device.as_deref().unwrap_or(stripsmith_model::PT_P750W_ID);
-                println!("{mark} {name}\t{}\t{device}", p.uri);
+                let device = match p {
+                    PrinterEntry::Ptouch { device, .. } => {
+                        device.as_deref().unwrap_or(stripsmith_model::PT_P750W_ID)
+                    }
+                    PrinterEntry::Page { .. } => "-",
+                };
+                println!("{mark} {name}\t{}\t{}\t{device}", p.kind(), p.uri());
             }
             Ok(())
         }
@@ -67,13 +75,24 @@ pub fn printers(cmd: PrintersCmd) -> Result<(), AppError> {
             };
             let out = stripsmith_app::add_printer(&name, &uri, &choice, default)?;
             print_warnings(&out.warnings);
-            let how = match &out.detected {
-                Some(d) if d.device == out.device => format!("detected, {}", source_text(d)),
-                _ if matches!(choice, DeviceChoice::Fixed(_)) => "given".to_owned(),
-                _ => "not detected".to_owned(),
-            };
-            let name = device_profile(&out.device).map_or(out.device.clone(), |p| p.name);
-            println!("added printer `{}`: {name} ({how})", out.name);
+            match &out.added {
+                AddedPrinter::Ptouch { device, detected } => {
+                    let how = match detected {
+                        Some(d) if &d.device == device => {
+                            format!("detected, {}", source_text(d))
+                        }
+                        _ if matches!(choice, DeviceChoice::Fixed(_)) => "given".to_owned(),
+                        _ => "not detected".to_owned(),
+                    };
+                    let name = device_profile(device).map_or(device.clone(), |p| p.name);
+                    println!("added printer `{}`: {name} ({how})", out.name);
+                }
+                AddedPrinter::Page { make_and_model } => println!(
+                    "added page printer `{}`: {}",
+                    out.name,
+                    make_and_model.as_deref().unwrap_or("model unknown")
+                ),
+            }
             Ok(())
         }
         PrintersCmd::Remove { name } => stripsmith_app::remove_printer(&name),
@@ -85,7 +104,7 @@ pub fn printers(cmd: PrintersCmd) -> Result<(), AppError> {
             }
             let found = stripsmith_app::discover(Duration::from_secs_f64(timeout))?;
             for p in &found {
-                println!("{}\t{}\t{}", p.name, p.host, p.uri);
+                println!("{}\t{}\t{}\t{}", p.name, p.kind.label(), p.host, p.uri);
             }
             if found.is_empty() {
                 eprintln!("[discover warning]: Missing printers: none answered within the timeout");
@@ -119,7 +138,61 @@ fn model_notes(d: &DetectedModel) -> String {
 }
 
 pub fn status(ctx: &Ctx) -> Result<(), AppError> {
-    let report = stripsmith_app::status(ctx.printer)?;
+    match stripsmith_app::status(ctx.printer)? {
+        StatusReport::Ptouch(report) => ptouch_status(report),
+        StatusReport::Page(report) => page_status(report),
+    }
+}
+
+fn page_status(report: PageStatus) -> Result<(), AppError> {
+    let target = &report.target;
+    println!("printer: {} ({}, page)", target.name, target.uri);
+    let caps = match &report.capabilities {
+        Ok(c) => c,
+        Err(e) => {
+            println!("state: unavailable");
+            return Err(AppError::PrinterUnavailable {
+                headline: format!("Cannot reach `{}`", target.name),
+                detail: Some(strip_code(&e.to_string()).to_owned()),
+            });
+        }
+    };
+    println!("state: {}", state_name(caps.state));
+    println!(
+        "reasons: {}",
+        if caps.state_reasons.is_empty() {
+            "none".to_owned()
+        } else {
+            describe_reasons(&caps.state_reasons)
+        }
+    );
+    println!(
+        "model: {}",
+        caps.make_and_model
+            .as_deref()
+            .unwrap_or("unknown (not reported)")
+    );
+    let loaded = report.loaded_media();
+    println!(
+        "loaded media: {}",
+        if loaded.is_empty() {
+            "unknown (not reported)".to_owned()
+        } else {
+            loaded.join(", ")
+        }
+    );
+    Ok(())
+}
+
+/// Removes a leading `[error code]: ` for nesting one message in another.
+fn strip_code(msg: &str) -> &str {
+    match msg.strip_prefix('[').and_then(|m| m.split_once("]: ")) {
+        Some((_, rest)) => rest,
+        None => msg,
+    }
+}
+
+fn ptouch_status(report: PtouchStatus) -> Result<(), AppError> {
     let target = &report.target;
     println!(
         "printer: {} ({}, {})",
@@ -371,26 +444,40 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool, finish: bool) -> Result<bo
         }
         return Ok(false);
     };
-    println!(
-        "printed {} label{} on {} mm tape{} (completion {})",
-        job.labels,
-        if job.labels == 1 { "" } else { "s" },
-        Mm(job.tape_width_mm),
-        if job.finished {
-            ", then fed and cut"
-        } else {
-            ""
-        },
-        match job.completion {
-            stripsmith_app::Completion::Confirmed => "confirmed",
-            stripsmith_app::Completion::Unconfirmed => "unconfirmed",
+    match job {
+        PrintedJob::Tape(job) => {
+            println!(
+                "printed {} label{} on {} mm tape{} (completion {})",
+                job.labels,
+                if job.labels == 1 { "" } else { "s" },
+                Mm(job.tape_width_mm),
+                if job.finished {
+                    ", then fed and cut"
+                } else {
+                    ""
+                },
+                match job.completion {
+                    stripsmith_app::Completion::Confirmed => "confirmed",
+                    stripsmith_app::Completion::Unconfirmed => "unconfirmed",
+                }
+            );
+            if let Some(s) = &job.ended_session {
+                println!(
+                    "session finished: {} labels in {} jobs",
+                    s.labels_printed, s.jobs
+                );
+            }
         }
-    );
-    if let Some(s) = &job.ended_session {
-        println!(
-            "session finished: {} labels in {} jobs",
-            s.labels_printed, s.jobs
-        );
+        PrintedJob::Page(job) => println!(
+            "printed {} page{} on {} at {} dpi as {} (job {}, {})",
+            job.pages,
+            if job.pages == 1 { "" } else { "s" },
+            page_display_name(&job.media).unwrap_or(job.media.clone()),
+            job.dpi,
+            job.format.mime_type(),
+            job.job_id,
+            job.state.keyword()
+        ),
     }
     Ok(true)
 }

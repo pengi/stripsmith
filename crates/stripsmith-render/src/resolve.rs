@@ -6,10 +6,11 @@ use stripsmith_layout::{
     self as engine, Available, ContainerStyle, LayoutTree, Measured, NodeId, Sides,
 };
 use stripsmith_model::{
-    Axis, Bounds, CrossAlign, DeviceProfile, ElementKind, ElementRef, Elements, FontSize, Justify,
+    Axis, Bounds, CrossAlign, ElementKind, ElementRef, Elements, FontSize, Justify,
     LayoutDirection, Limits, Rotation, SizeRule, Template,
 };
 
+use crate::Dpi;
 use crate::barcode::qr_side_dots;
 use crate::fonts::FontStore;
 use crate::text::{SizeRule as TextSize, TextSpec, measure_text};
@@ -27,25 +28,27 @@ const SIZE_SLACK_DOTS: f64 = 1e-6;
 /// Lays out `t` and returns the box of every element in label coordinates,
 /// in the order of [`Template::walk`].
 ///
-/// The root is a free container for the canvas: it hugs its width (along
-/// the tape) and is `canvas_height` high. Free parents place children at
-/// their stored position, auto-layout frames by their layout.
+/// The root is a free container for the canvas: `canvas_width` wide, or
+/// hugging its width (along the tape) when `None`, and `canvas_height`
+/// high. Free parents place children at their stored position, auto-layout
+/// frames by their layout.
 pub(crate) fn resolve(
     t: &Template,
-    profile: &DeviceProfile,
+    dpi: Dpi,
+    canvas_width: Option<f64>,
     canvas_height: f64,
     fonts: &mut FontStore,
 ) -> Vec<Bounds> {
     let mut b = Builder::default();
     let children = b.add_children(t.top_level());
     let sizing = engine::Sizing::new(
-        engine::SizeRule::hug(),
+        canvas_width.map_or_else(engine::SizeRule::hug, engine::SizeRule::fixed),
         engine::SizeRule::fixed(canvas_height),
     );
     let root = b.tree.container(ContainerStyle::free(), sizing, children);
     let mut measure =
-        |e: &ElementRef<'_>, available: Available| measure_leaf(*e, available, profile, fonts);
-    let available = Available::new(None, Some(canvas_height));
+        |e: &ElementRef<'_>, available: Available| measure_leaf(*e, available, dpi, fonts);
+    let available = Available::new(canvas_width, Some(canvas_height));
     let layout = engine::compute(&b.tree, root, available, &mut measure);
     b.nodes
         .iter()
@@ -171,11 +174,11 @@ fn whole_dots(px: f32) -> f64 {
 fn measure_leaf(
     e: ElementRef<'_>,
     available: Available,
-    profile: &DeviceProfile,
+    dpi: Dpi,
     fonts: &mut FontStore,
 ) -> Measured {
-    let x_mm = |dots: f64| profile.x_dots_to_mm(dots + SIZE_SLACK_DOTS);
-    let y_mm = |dots: f64| profile.y_dots_to_mm(dots + SIZE_SLACK_DOTS);
+    let x_mm = |dots: f64| dpi.x_dots_to_mm(dots + SIZE_SLACK_DOTS);
+    let y_mm = |dots: f64| dpi.y_dots_to_mm(dots + SIZE_SLACK_DOTS);
     let fallback = Measured::new(fallback_size(e, Axis::X), fallback_size(e, Axis::Y));
     match e.kind() {
         ElementKind::Text(p) => {
@@ -190,7 +193,7 @@ fn measure_leaf(
                 align_h: p.align.horizontal,
                 align_v: p.align.vertical,
                 line_spacing: p.line_spacing,
-                px_per_pt: f64::from(profile.dpi_y) / 72.0,
+                px_per_pt: f64::from(dpi.y) / 72.0,
             };
             let Some(extent) = measure_text(fonts, &spec) else {
                 return fallback;
@@ -202,10 +205,10 @@ fn measure_leaf(
                     // alignment, and the baseline with it.
                     let area_h = available
                         .height
-                        .map_or(h, |mm| profile.y_mm_to_dots(mm).round());
+                        .map_or(h, |mm| dpi.y_mm_to_dots(mm).round());
                     let baseline = extent.first_baseline_px(area_h as f32, p.align.vertical);
                     Measured::new(x_mm(w), y_mm(h))
-                        .with_baseline(profile.y_dots_to_mm(f64::from(baseline)))
+                        .with_baseline(dpi.y_dots_to_mm(f64::from(baseline)))
                 }
                 // Upside-down or vertical lines have no baseline to share
                 // with upright neighbours.
@@ -331,7 +334,7 @@ mod tests {
 
     fn dots(r: &RenderedLabel, id: &str) -> Dots {
         let b = r.bounds_of(id).unwrap();
-        let g = &r.geometry;
+        let g = r.geometry.as_tape().unwrap();
         let x = |mm: f64| mm_to_dots(g.margins.leading + mm, g.dpi_x);
         let y = |mm: f64| mm_to_dots(mm, g.dpi_y);
         Dots {
@@ -354,7 +357,7 @@ mod tests {
     /// Returns the lowest inked pin inside the box, from the top of the
     /// printable area: the baseline of text without descenders.
     fn lowest_ink(r: &RenderedLabel, f: &Dots) -> usize {
-        let offset = r.geometry.tape_width.pin_offset as usize;
+        let offset = r.geometry.as_tape().unwrap().tape_width.pin_offset as usize;
         let lines = f.x0.round() as usize..f.x1.round() as usize;
         (f.y0.round() as usize..f.y1.round() as usize)
             .rev()

@@ -335,20 +335,35 @@ pub fn status(
         ui.label(
             RichText::new(format!("{}  {}{dirty}", icon::FILE, editor.display_name())).size(12.0),
         );
-        let media = template_cassette(editor.template())
-            .map_or_else(|| "Unsupported media".to_owned(), |c| c.to_string());
-        ui.label(weak(format!("{}  {media}", icon::SCROLL)));
-        ui.label(weak(format!(
-            "{}  {:.1} mm",
-            icon::RULER,
-            editor.label_length_mm()
-        )))
-        .on_hover_text("Label length with the shown data row");
-        if editor.data.rows.len() > 1
-            && let Some((min, max, n)) = editor.data.lengths.as_ref().and_then(|l| l.range())
-        {
-            ui.label(weak(length_range(min, max, n)))
-                .on_hover_text("Shortest and longest label over the data rows");
+        if let Some(page) = editor.template().media.as_page() {
+            ui.label(weak(format!(
+                "{}  {}",
+                icon::FILE_TEXT,
+                printer_panel::page_text(page)
+            )));
+            let n = editor.data.rows.len().max(1);
+            ui.label(weak(format!(
+                "{}  {n} page{}",
+                icon::STACK,
+                if n == 1 { "" } else { "s" }
+            )))
+            .on_hover_text("One page per data row");
+        } else {
+            let media = template_cassette(editor.template())
+                .map_or_else(|| "Unsupported media".to_owned(), |c| c.to_string());
+            ui.label(weak(format!("{}  {media}", icon::SCROLL)));
+            ui.label(weak(format!(
+                "{}  {:.1} mm",
+                icon::RULER,
+                editor.label_length_mm()
+            )))
+            .on_hover_text("Label length with the shown data row");
+            if editor.data.rows.len() > 1
+                && let Some((min, max, n)) = editor.data.lengths.as_ref().and_then(|l| l.range())
+            {
+                ui.label(weak(length_range(min, max, n)))
+                    .on_hover_text("Shortest and longest label over the data rows");
+            }
         }
         issues::status_button(ui, editor);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

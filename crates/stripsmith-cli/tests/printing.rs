@@ -167,8 +167,11 @@ fn printers_add_list_remove_default() {
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     let o = e.run(&["printers", "list"]);
     let out = stdout(&o);
-    assert!(out.contains("* a\ttcp://a.local"), "{out}");
-    assert!(out.contains("  b\ttcp://b.local"), "{out}");
+    assert!(
+        out.contains("* a\tptouch\ttcp://a.local\tbrother-pt-p750w"),
+        "{out}"
+    );
+    assert!(out.contains("  b\tptouch\ttcp://b.local"), "{out}");
 
     let o = e.run_with(
         unreachable,

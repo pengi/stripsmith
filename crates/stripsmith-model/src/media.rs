@@ -1,6 +1,6 @@
-//! Media of a template: the tape or label the design is laid out on, its
-//! direction in the design view, resolution, material, printer system and
-//! the attributes checked against the loaded media at print time.
+//! Media of a template: the tape, label or page the design is laid out on,
+//! its direction in the design view, resolution, material, printer system
+//! and the attributes checked against the loaded media at print time.
 //!
 //! `width` and `height` always mean horizontal and vertical in the design
 //! view. Tape is orientation-neutral: `size` runs across the feed and
@@ -14,16 +14,42 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::element::Padding;
 use crate::error::ModelError;
 use crate::number_or::{NumberOr, number_or_schema};
+use crate::page_size::PageSize;
 use crate::placement::Axis;
 use crate::profile::{DeviceProfile, floor_mm, format_mm, reference_height_mm};
-use crate::tape::{Cassette, Material, TapeMismatch};
+use crate::tape::{Cassette, Color, Material, MaterialType, TapeMismatch};
 
 /// Resolution of media that state none: the 180 dpi P-touch families
 /// (PT-P750W and others).
 pub const DEFAULT_RESOLUTION: u32 = 180;
 
+/// Resolution of page media that state none.
+pub const DEFAULT_PAGE_RESOLUTION: u32 = 300;
+
+/// Margin on every side of page media that state none, in mm: outside the
+/// unprintable edge of common office printers.
+pub const DEFAULT_PAGE_MARGIN_MM: f64 = 5.0;
+
+/// Material of every page: white paper printed in black.
+static PAPER: Material = Material {
+    r#type: MaterialType::Paper,
+    color: Color::White,
+    text_color: Color::Black,
+};
+
+/// Checks of media that compare nothing at print time.
+static NO_CHECKS: Enforce = Enforce::none();
+
 fn default_resolution() -> u32 {
     DEFAULT_RESOLUTION
+}
+
+fn default_page_resolution() -> u32 {
+    DEFAULT_PAGE_RESOLUTION
+}
+
+fn default_page_margins() -> Padding {
+    Padding::uniform(DEFAULT_PAGE_MARGIN_MM)
 }
 
 fn yes() -> bool {
@@ -124,7 +150,7 @@ impl Default for EnforceMaterial {
 
 impl Enforce {
     /// Returns no checks: every attribute `false`.
-    pub fn none() -> Self {
+    pub const fn none() -> Self {
         Self {
             size: false,
             system: false,
@@ -309,7 +335,7 @@ pub struct TapeMedia {
     pub common: MediaCommon,
 }
 
-/// Fixed-size die-cut label or page.
+/// Fixed-size die-cut label.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelMedia {
     /// Horizontal size in the design view, mm.
@@ -323,11 +349,28 @@ pub struct LabelMedia {
     pub common: MediaCommon,
 }
 
+/// Sheet of white paper on a page printer (A4, Letter, ...), printed in
+/// black. Page printers take the short edge first, so the orientation
+/// follows from the shape ([`PageMedia::orientation`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageMedia {
+    /// Horizontal size in the design view, mm; larger than `height` for a
+    /// landscape page.
+    pub width: f64,
+    /// Vertical size in the design view, mm.
+    pub height: f64,
+    /// Unprintable edges in the design view, mm.
+    pub margins: Padding,
+    /// Dots per inch the design is tuned for.
+    pub resolution: u32,
+}
+
 /// Media the template is designed for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Media {
     Tape(TapeMedia),
     Label(LabelMedia),
+    Page(PageMedia),
 }
 
 /// Wire form of [`Media`]: the shared keys sit beside the type's keys, and
@@ -364,7 +407,7 @@ enum MediaRepr {
         #[serde(default)]
         enforce: Enforce,
     },
-    /// Fixed-size die-cut label or page.
+    /// Fixed-size die-cut label.
     Label {
         /// Horizontal size in the design view, mm.
         width: f64,
@@ -391,6 +434,20 @@ enum MediaRepr {
         /// Attributes checked against the loaded media at print time.
         #[serde(default)]
         enforce: Enforce,
+    },
+    /// Sheet of white paper on a page printer, printed in black.
+    Page {
+        /// Horizontal size in the design view, mm; larger than `height`
+        /// for a landscape page.
+        width: f64,
+        /// Vertical size in the design view, mm.
+        height: f64,
+        /// Unprintable edges.
+        #[serde(default = "default_page_margins")]
+        margins: Padding,
+        /// Dots per inch the design is tuned for.
+        #[serde(default = "default_page_resolution")]
+        resolution: u32,
     },
 }
 
@@ -443,6 +500,17 @@ impl From<MediaRepr> for Media {
                     enforce,
                 },
             }),
+            MediaRepr::Page {
+                width,
+                height,
+                margins,
+                resolution,
+            } => Media::Page(PageMedia {
+                width,
+                height,
+                margins,
+                resolution,
+            }),
         }
     }
 }
@@ -478,6 +546,12 @@ impl From<&Media> for MediaRepr {
                     enforce: c.enforce,
                 }
             }
+            Media::Page(p) => MediaRepr::Page {
+                width: p.width,
+                height: p.height,
+                margins: p.margins,
+                resolution: p.resolution,
+            },
         }
     }
 }
@@ -503,7 +577,7 @@ impl JsonSchema for Media {
         let mut s = MediaRepr::json_schema(g);
         s.insert(
             "description".to_owned(),
-            "Media the template is designed for: `tape` (continuous roll) or `label` (fixed-size label or page). Only `tape`, `horizontal`, `brother_ptouch` prints."
+            "Media the template is designed for: `tape` (continuous roll), `label` (fixed-size die-cut label) or `page` (sheet on a page printer). Renders: horizontal `brother_ptouch` tape for tape printers, `page` for page printers."
                 .into(),
         );
         s
@@ -623,64 +697,155 @@ impl LabelMedia {
     }
 }
 
+impl PageMedia {
+    /// Returns a page of `width` × `height` mm in the design view.
+    pub fn new(width: f64, height: f64, margins: Padding, resolution: u32) -> Self {
+        Self {
+            width,
+            height,
+            margins,
+            resolution,
+        }
+    }
+
+    /// Returns the direction the page feeds in the design view: page
+    /// printers take the short edge first, so a landscape page feeds its
+    /// left edge first (horizontal), a portrait or square one its top
+    /// edge (vertical).
+    pub fn orientation(&self) -> Orientation {
+        if self.width > self.height {
+            Orientation::Horizontal
+        } else {
+            Orientation::Vertical
+        }
+    }
+
+    /// Returns the material of every page: white paper printed in black.
+    pub fn material() -> &'static Material {
+        &PAPER
+    }
+
+    /// Returns the printable size inside the margins on `axis`.
+    pub fn inner(&self, axis: Axis) -> f64 {
+        let m = &self.margins;
+        match axis {
+            Axis::X => self.width - m.left - m.right,
+            Axis::Y => self.height - m.top - m.bottom,
+        }
+    }
+
+    /// Returns the outer size on `axis`.
+    pub fn outer(&self, axis: Axis) -> f64 {
+        match axis {
+            Axis::X => self.width,
+            Axis::Y => self.height,
+        }
+    }
+}
+
 impl Media {
-    /// Returns the `type` name: `tape` or `label`.
+    /// Returns a page of `size` as named (portrait for the common sizes)
+    /// with [`DEFAULT_PAGE_MARGIN_MM`] margins at
+    /// [`DEFAULT_PAGE_RESOLUTION`].
+    pub fn page(size: PageSize) -> Self {
+        Media::Page(PageMedia::new(
+            size.width_mm(),
+            size.height_mm(),
+            default_page_margins(),
+            DEFAULT_PAGE_RESOLUTION,
+        ))
+    }
+
+    /// Returns the `type` name: `tape`, `label` or `page`.
     pub fn type_name(&self) -> &'static str {
         match self {
             Media::Tape(_) => "tape",
             Media::Label(_) => "label",
+            Media::Page(_) => "page",
         }
     }
 
-    /// Returns the keys shared by every media type.
-    pub fn common(&self) -> &MediaCommon {
+    /// Returns the keys shared by tape and label media; `None` for a page,
+    /// which derives them ([`Media::orientation`], ...).
+    pub fn common(&self) -> Option<&MediaCommon> {
         match self {
-            Media::Tape(t) => &t.common,
-            Media::Label(l) => &l.common,
+            Media::Tape(t) => Some(&t.common),
+            Media::Label(l) => Some(&l.common),
+            Media::Page(_) => None,
         }
     }
 
-    /// Returns the keys shared by every media type, mutably.
-    pub fn common_mut(&mut self) -> &mut MediaCommon {
+    /// Returns the keys shared by tape and label media mutably; `None` for
+    /// a page.
+    pub fn common_mut(&mut self) -> Option<&mut MediaCommon> {
         match self {
-            Media::Tape(t) => &mut t.common,
-            Media::Label(l) => &mut l.common,
+            Media::Tape(t) => Some(&mut t.common),
+            Media::Label(l) => Some(&mut l.common),
+            Media::Page(_) => None,
         }
     }
 
+    /// Returns the direction the media runs in the design view; for a
+    /// page, from its shape.
     pub fn orientation(&self) -> Orientation {
-        self.common().orientation
+        match self {
+            Media::Page(p) => p.orientation(),
+            Media::Tape(TapeMedia { common, .. }) | Media::Label(LabelMedia { common, .. }) => {
+                common.orientation
+            }
+        }
     }
 
     pub fn resolution(&self) -> u32 {
-        self.common().resolution
-    }
-
-    pub fn material(&self) -> &Material {
-        &self.common().material
-    }
-
-    pub fn system(&self) -> Option<&System> {
-        self.common().system.as_ref()
-    }
-
-    pub fn enforce(&self) -> &Enforce {
-        &self.common().enforce
-    }
-
-    /// Returns the tape variant, `None` for a label.
-    pub fn as_tape(&self) -> Option<&TapeMedia> {
         match self {
-            Media::Tape(t) => Some(t),
-            Media::Label(_) => None,
+            Media::Page(p) => p.resolution,
+            Media::Tape(TapeMedia { common, .. }) | Media::Label(LabelMedia { common, .. }) => {
+                common.resolution
+            }
         }
     }
 
-    /// Returns the tape variant mutably, `None` for a label.
+    /// Returns the material; white paper printed in black for a page.
+    pub fn material(&self) -> &Material {
+        match self {
+            Media::Page(_) => PageMedia::material(),
+            Media::Tape(TapeMedia { common, .. }) | Media::Label(LabelMedia { common, .. }) => {
+                &common.material
+            }
+        }
+    }
+
+    /// Returns the printer system; `None` for generic media and pages.
+    pub fn system(&self) -> Option<&System> {
+        self.common().and_then(|c| c.system.as_ref())
+    }
+
+    /// Returns the attributes checked at print time; none for a page.
+    pub fn enforce(&self) -> &Enforce {
+        self.common().map_or(&NO_CHECKS, |c| &c.enforce)
+    }
+
+    /// Returns the tape variant, `None` for other media.
+    pub fn as_tape(&self) -> Option<&TapeMedia> {
+        match self {
+            Media::Tape(t) => Some(t),
+            Media::Label(_) | Media::Page(_) => None,
+        }
+    }
+
+    /// Returns the tape variant mutably, `None` for other media.
     pub fn as_tape_mut(&mut self) -> Option<&mut TapeMedia> {
         match self {
             Media::Tape(t) => Some(t),
-            Media::Label(_) => None,
+            Media::Label(_) | Media::Page(_) => None,
+        }
+    }
+
+    /// Returns the page variant, `None` for other media.
+    pub fn as_page(&self) -> Option<&PageMedia> {
+        match self {
+            Media::Page(p) => Some(p),
+            Media::Tape(_) | Media::Label(_) => None,
         }
     }
 
@@ -708,34 +873,40 @@ impl Media {
 
     /// Returns the printable size of the design canvas on a view axis, in
     /// mm. Tape: the printable band across the feed; the length between
-    /// the margins along it, `None` for an auto length. Label: the size
-    /// inside the margins.
+    /// the margins along it, `None` for an auto length. Label and page:
+    /// the size inside the margins.
     pub fn canvas(&self, axis: Axis) -> Option<f64> {
         match self {
             Media::Tape(t) if axis == self.feed_axis() => t.fixed_content_length(),
             Media::Tape(t) => Some(t.printable.size),
             Media::Label(l) => Some(l.inner(axis)),
+            Media::Page(p) => Some(p.inner(axis)),
         }
     }
 
     /// Returns the printable size across the feed in mm; conversions
     /// between media scale the layout by its ratio.
     pub fn printable_across(&self) -> f64 {
+        let across = match self.feed_axis() {
+            Axis::X => Axis::Y,
+            Axis::Y => Axis::X,
+        };
         match self {
             Media::Tape(t) => t.printable.size,
-            Media::Label(l) => l.inner(match self.feed_axis() {
-                Axis::X => Axis::Y,
-                Axis::Y => Axis::X,
-            }),
+            Media::Label(l) => l.inner(across),
+            Media::Page(p) => p.inner(across),
         }
     }
 
     /// Returns the label length along the feed for content of `extent` mm,
-    /// margins included. A label's length is its size along the feed.
+    /// margins included. A label's or page's length is its size along the
+    /// feed.
     pub fn length_for(&self, extent: f64) -> f64 {
         match self {
             Media::Tape(t) => t.length_for(extent),
-            Media::Label(l) => l.outer(self.feed_axis()),
+            Media::Label(_) | Media::Page(_) => self
+                .fixed_length()
+                .expect("labels and pages have a fixed length"),
         }
     }
 
@@ -748,19 +919,22 @@ impl Media {
                 LabelLength::Auto { .. } => None,
             },
             Media::Label(l) => Some(l.outer(self.feed_axis())),
+            Media::Page(p) => Some(p.outer(self.feed_axis())),
         }
     }
 
     /// Returns the blank space before the canvas along the feed: the
     /// leading margin of a tape, the margin on the feed's start side of a
-    /// label.
+    /// label or page.
     pub fn leading(&self) -> f64 {
-        match self {
-            Media::Tape(t) => t.margins.leading,
-            Media::Label(l) => match self.feed_axis() {
-                Axis::X => l.margins.left,
-                Axis::Y => l.margins.top,
-            },
+        let margins = match self {
+            Media::Tape(t) => return t.margins.leading,
+            Media::Label(l) => &l.margins,
+            Media::Page(p) => &p.margins,
+        };
+        match self.feed_axis() {
+            Axis::X => margins.left,
+            Axis::Y => margins.top,
         }
     }
 }
@@ -776,6 +950,53 @@ mod tests {
         let t = m.brother_tape().unwrap();
         assert_eq!((t.size, t.printable.size), (12.0, 9.87));
         assert!(t.half_cut());
+    }
+
+    #[test]
+    fn page_media() {
+        let a4 = PageSize::from_pwg("iso_a4_210x297mm").unwrap();
+        let m = Media::page(a4);
+        let p = m.as_page().unwrap();
+        assert_eq!((p.width, p.height), (210.0, 297.0));
+        assert_eq!(p.margins, Padding::uniform(5.0));
+        assert_eq!(m.type_name(), "page");
+        assert_eq!(m.resolution(), 300);
+        assert_eq!(m.orientation(), Orientation::Vertical);
+        assert_eq!(m.system(), None);
+        assert_eq!(m.enforce(), &Enforce::none());
+        assert_eq!(m.material().r#type, MaterialType::Paper);
+        assert_eq!(m.fixed_length(), Some(297.0));
+        assert_eq!(m.length_for(0.0), 297.0);
+        assert_eq!(m.canvas(Axis::X), Some(200.0));
+        assert_eq!(m.printable_across(), 200.0);
+        assert_eq!(m.leading(), 5.0);
+        assert!(m.common().is_none());
+
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "page", "width": 210.0, "height": 297.0,
+                "margins": {"left": 5.0, "right": 5.0, "top": 5.0, "bottom": 5.0},
+                "resolution": 300})
+        );
+        assert_eq!(serde_json::from_value::<Media>(json).unwrap(), m);
+        let short: Media = serde_json::from_value(
+            serde_json::json!({"type": "page", "width": 210, "height": 297}),
+        )
+        .unwrap();
+        assert_eq!(short, m);
+        assert!(
+            serde_json::from_value::<Media>(serde_json::json!(
+                {"type": "page", "width": 210, "height": 297, "orientation": "vertical"}
+            ))
+            .is_err()
+        );
+
+        let landscape = Media::Page(PageMedia::new(297.0, 210.0, Padding::default(), 600));
+        assert_eq!(landscape.orientation(), Orientation::Horizontal);
+        assert_eq!(landscape.fixed_length(), Some(297.0));
+        let square = PageMedia::new(100.0, 100.0, Padding::default(), 300);
+        assert_eq!(square.orientation(), Orientation::Vertical);
     }
 
     #[test]

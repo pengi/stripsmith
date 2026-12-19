@@ -1,17 +1,20 @@
 //! `config.toml`: configured printers and the default printer.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use stripsmith_model::{DEFAULT_RESOLUTION, DeviceProfile, PT_P750W_ID, device_profile};
-use stripsmith_printer::{Error as PrinterError, Printer, ProbeResult};
+use stripsmith_printer::{
+    Error as PrinterError, Printer, PrinterUri, ProbeResult, page_capabilities,
+};
 
 use crate::error::AppError;
 use crate::issue::Warning;
 use crate::model::{DetectedModel, detect_model, mismatch_warning};
 use crate::state::{config_dir, write_atomic};
-use crate::target::{Target, open, parse_uri};
+use crate::target::{PtouchTarget, open, parse_uri};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,14 +25,136 @@ pub struct Config {
     pub printers: BTreeMap<String, PrinterEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One configured printer. The kind decides the print path: raster jobs
+/// to a Brother P-touch, or page jobs over IPP.
+///
+/// TOML form: `kind = "ptouch"` or `kind = "page"` beside `uri` (and
+/// `device` for a P-touch). Configurations written before page printers
+/// have no `kind`: the URI scheme gives it (`ipp://`: page printer, a
+/// stale `device` dropped; otherwise P-touch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "EntryWire", into = "EntryWire")]
+pub enum PrinterEntry {
+    /// Brother P-touch over `tcp://` or a `file://` dump.
+    Ptouch {
+        uri: String,
+        /// Device profile id: the detected model when the printer was
+        /// added, or the user's choice; the P750W when absent.
+        device: Option<String>,
+    },
+    /// Page printer over `ipp://`: a CUPS queue or a driverless printer.
+    Page { uri: String },
+}
+
+/// Kind of a configured printer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrinterKind {
+    Ptouch,
+    Page,
+}
+
+impl PrinterKind {
+    /// Returns the kind a URI's scheme selects: `ipp://` prints pages,
+    /// `tcp://` and `file://` P-touch raster.
+    pub fn of_uri(uri: &PrinterUri) -> Self {
+        match uri {
+            PrinterUri::Ipp { .. } => Self::Page,
+            PrinterUri::Tcp { .. } | PrinterUri::File { .. } => Self::Ptouch,
+        }
+    }
+
+    /// Returns `ptouch` or `page`, as in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ptouch => "ptouch",
+            Self::Page => "page",
+        }
+    }
+}
+
+impl fmt::Display for PrinterKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PrinterEntry {
+    pub fn uri(&self) -> &str {
+        match self {
+            Self::Ptouch { uri, .. } | Self::Page { uri } => uri,
+        }
+    }
+
+    pub fn kind(&self) -> PrinterKind {
+        match self {
+            Self::Ptouch { .. } => PrinterKind::Ptouch,
+            Self::Page { .. } => PrinterKind::Page,
+        }
+    }
+
+    /// Returns the stored device profile id of a P-touch; `None` for a
+    /// P-touch without one and for a page printer.
+    pub fn device(&self) -> Option<&str> {
+        match self {
+            Self::Ptouch { device, .. } => device.as_deref(),
+            Self::Page { .. } => None,
+        }
+    }
+}
+
+/// TOML form of [`PrinterEntry`].
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PrinterEntry {
-    pub uri: String,
-    /// Device profile id: the detected model when the printer was added,
-    /// or the user's choice; the P750W when absent.
+struct EntryWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<String>,
+    kind: Option<PrinterKind>,
+    uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+}
+
+impl TryFrom<EntryWire> for PrinterEntry {
+    type Error = String;
+
+    fn try_from(w: EntryWire) -> Result<Self, String> {
+        let Some(kind) = w.kind else {
+            return Ok(if is_ipp(&w.uri) {
+                Self::Page { uri: w.uri }
+            } else {
+                Self::Ptouch {
+                    uri: w.uri,
+                    device: w.device,
+                }
+            });
+        };
+        match (kind, w.device) {
+            (PrinterKind::Ptouch, device) => Ok(Self::Ptouch { uri: w.uri, device }),
+            (PrinterKind::Page, None) => Ok(Self::Page { uri: w.uri }),
+            (PrinterKind::Page, Some(_)) => Err("Unexpected `device` for page printer".to_owned()),
+        }
+    }
+}
+
+/// Tells whether `uri` has the `ipp` scheme, as [`PrinterUri`] parses it.
+fn is_ipp(uri: &str) -> bool {
+    uri.trim()
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("ipp://"))
+}
+
+impl From<PrinterEntry> for EntryWire {
+    fn from(e: PrinterEntry) -> Self {
+        let kind = Some(e.kind());
+        match e {
+            PrinterEntry::Ptouch { uri, device } => Self { kind, uri, device },
+            PrinterEntry::Page { uri } => Self {
+                kind,
+                uri,
+                device: None,
+            },
+        }
+    }
 }
 
 fn path() -> PathBuf {
@@ -62,10 +187,15 @@ impl Config {
 
     /// Returns the resolution of the default printer's model: its stored
     /// device, the PT-P750W when it has none. `None` without a default
-    /// printer or for an unknown device id.
+    /// printer, for a page printer (new templates are tape) or for an
+    /// unknown device id.
     pub fn default_printer_dpi(&self) -> Option<u32> {
-        let entry = self.printers.get(self.default_printer.as_deref()?)?;
-        device_profile(entry.device.as_deref().unwrap_or(PT_P750W_ID)).map(|p| p.dpi())
+        match self.printers.get(self.default_printer.as_deref()?)? {
+            PrinterEntry::Ptouch { device, .. } => {
+                device_profile(device.as_deref().unwrap_or(PT_P750W_ID)).map(|p| p.dpi())
+            }
+            PrinterEntry::Page { .. } => None,
+        }
     }
 }
 
@@ -114,18 +244,36 @@ impl DeviceChoice {
 #[derive(Debug, Clone, Serialize)]
 pub struct AddPrinterOutcome {
     pub name: String,
-    /// Stored device profile id.
-    pub device: String,
-    /// Model the printer reported; `None` when unreachable, without status
-    /// channel (`file://`) or silent about its model.
-    pub detected: Option<DetectedModel>,
+    pub added: AddedPrinter,
     pub warnings: Vec<Warning>,
 }
 
-/// Adds a printer to the configuration. Probes it first (see
-/// [`DeviceChoice`]); a printer that reports a model the printer tables
-/// lack is refused with [`AppError::UnsupportedModel`]. The first printer
-/// becomes the default, so later commands work without naming one.
+/// What [`add_printer`] stored and learned, per printer kind.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AddedPrinter {
+    Ptouch {
+        /// Stored device profile id.
+        device: String,
+        /// Model the printer reported; `None` when unreachable, without
+        /// status channel (`file://`) or silent about its model.
+        detected: Option<DetectedModel>,
+    },
+    Page {
+        /// `printer-make-and-model`; `None` when unreachable or silent.
+        make_and_model: Option<String>,
+    },
+}
+
+/// Adds a printer to the configuration; the URI scheme selects the kind
+/// (`ipp://`: page printer, `tcp://` and `file://`: P-touch).
+///
+/// A P-touch is probed first (see [`DeviceChoice`]); one that reports a
+/// model the printer tables lack is refused with
+/// [`AppError::UnsupportedModel`]. A page printer gets a capabilities
+/// read that warns when it fails; [`DeviceChoice::Fixed`] refuses it. The
+/// first printer becomes the default, so later commands work without
+/// naming one.
 pub fn add_printer(
     name: &str,
     uri: &str,
@@ -138,10 +286,6 @@ pub fn add_printer(
         )));
     }
     let parsed = parse_uri(uri)?;
-    let manual = choice.manual();
-    let Some(manual_profile) = device_profile(manual) else {
-        return Err(AppError::Config(format!("Unknown device `{manual}`")));
-    };
     let duplicate = |config: &Config| {
         config
             .printers
@@ -152,32 +296,68 @@ pub fn add_printer(
     if let Some(e) = duplicate(&Config::load()?) {
         return Err(e);
     }
-    let target = Target {
-        name: name.to_owned(),
-        uri: parsed,
-        device: manual_profile.id.clone(),
+    let (entry, added, warnings) = match PrinterKind::of_uri(&parsed) {
+        PrinterKind::Ptouch => {
+            let manual = choice.manual();
+            let Some(manual_profile) = device_profile(manual) else {
+                return Err(AppError::Config(format!("Unknown device `{manual}`")));
+            };
+            let target = PtouchTarget {
+                name: name.to_owned(),
+                uri: parsed,
+                device: manual_profile.id.clone(),
+            };
+            let probe = open(&target)?.probe();
+            let (device, detected, warnings) = pick_device(choice, &manual_profile, probe)?;
+            (
+                PrinterEntry::Ptouch {
+                    uri: uri.to_owned(),
+                    device: Some(device.clone()),
+                },
+                AddedPrinter::Ptouch { device, detected },
+                warnings,
+            )
+        }
+        PrinterKind::Page => {
+            if let DeviceChoice::Fixed(id) = choice {
+                return Err(AppError::Config(format!(
+                    "Unsupported device `{id}` for page printer `{name}`"
+                )));
+            }
+            let (make_and_model, warnings) = match page_capabilities(&parsed) {
+                Ok(caps) => (caps.make_and_model, Vec::new()),
+                Err(e) => (
+                    None,
+                    vec![Warning::new(
+                        "printer",
+                        format!(
+                            "Cannot read page printer capabilities: {}",
+                            strip_code(&e.to_string())
+                        ),
+                    )],
+                ),
+            };
+            (
+                PrinterEntry::Page {
+                    uri: uri.to_owned(),
+                },
+                AddedPrinter::Page { make_and_model },
+                warnings,
+            )
+        }
     };
-    let probe = open(&target)?.probe();
-    let (device, detected, warnings) = pick_device(choice, &manual_profile, probe)?;
     let mut config = Config::load()?;
     if let Some(e) = duplicate(&config) {
         return Err(e);
     }
-    config.printers.insert(
-        name.to_owned(),
-        PrinterEntry {
-            uri: uri.to_owned(),
-            device: Some(device.clone()),
-        },
-    );
+    config.printers.insert(name.to_owned(), entry);
     if make_default || config.default_printer.is_none() {
         config.default_printer = Some(name.to_owned());
     }
     config.save()?;
     Ok(AddPrinterOutcome {
         name: name.to_owned(),
-        device,
-        detected,
+        added,
         warnings,
     })
 }
@@ -301,7 +481,7 @@ mod tests {
 
     #[test]
     fn default_printer_sets_new_template_dpi() {
-        let entry = |device: Option<&str>| PrinterEntry {
+        let entry = |device: Option<&str>| PrinterEntry::Ptouch {
             uri: "file:///dev/null".to_owned(),
             device: device.map(str::to_owned),
         };
@@ -312,11 +492,111 @@ mod tests {
             .insert("a".into(), entry(Some("brother-pt-p950nw")));
         config.printers.insert("b".into(), entry(None));
         config.printers.insert("c".into(), entry(Some("acme-9000")));
+        config.printers.insert(
+            "d".into(),
+            PrinterEntry::Page {
+                uri: "ipp://localhost:631/printers/q".to_owned(),
+            },
+        );
         assert_eq!(config.default_printer_dpi(), None);
-        for (name, dpi) in [("a", Some(360)), ("b", Some(180)), ("c", None)] {
+        for (name, dpi) in [("a", Some(360)), ("b", Some(180)), ("c", None), ("d", None)] {
             config.default_printer = Some(name.to_owned());
             assert_eq!(config.default_printer_dpi(), dpi, "{name}");
         }
+    }
+
+    /// Entries written before page printers have no `kind`: the URI
+    /// scheme gives it. An `ipp://` entry stored as a P-touch by older
+    /// versions becomes a page printer without its stale device.
+    #[test]
+    fn entry_without_kind_takes_kind_from_uri() {
+        let config: Config = toml::from_str(
+            r#"
+default_printer = "p750w"
+
+[printers.p750w]
+uri = "tcp://printer.local"
+device = "brother-pt-p750w"
+
+[printers.dump]
+uri = "file:///tmp/dump.bin"
+
+[printers.laser]
+uri = "ipp://laser.local:631/ipp/print"
+device = "brother-pt-p750w"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.printers["p750w"],
+            PrinterEntry::Ptouch {
+                uri: "tcp://printer.local".to_owned(),
+                device: Some(PT_P750W_ID.to_owned()),
+            }
+        );
+        assert_eq!(config.printers["dump"].kind(), PrinterKind::Ptouch);
+        assert_eq!(config.printers["dump"].device(), None);
+        assert_eq!(
+            config.printers["laser"],
+            PrinterEntry::Page {
+                uri: "ipp://laser.local:631/ipp/print".to_owned(),
+            }
+        );
+        // Saving writes the kind and drops the stale device.
+        let text = toml::to_string_pretty(&config).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.printers, config.printers);
+        let raw: toml::Table = toml::from_str(&text).unwrap();
+        let laser = raw["printers"]["laser"].as_table().unwrap();
+        assert_eq!(laser["kind"].as_str(), Some("page"));
+        assert!(!laser.contains_key("device"), "{text}");
+    }
+
+    #[test]
+    fn entries_round_trip() {
+        let mut config = Config {
+            default_printer: Some("office".to_owned()),
+            ..Config::default()
+        };
+        config.printers.insert(
+            "p750w".into(),
+            PrinterEntry::Ptouch {
+                uri: "tcp://printer.local".to_owned(),
+                device: Some(PT_P750W_ID.to_owned()),
+            },
+        );
+        config.printers.insert(
+            "office".into(),
+            PrinterEntry::Page {
+                uri: "ipp://localhost:631/printers/Office".to_owned(),
+            },
+        );
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("kind = \"page\""), "{text}");
+        assert!(text.contains("kind = \"ptouch\""), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.printers, config.printers);
+        assert_eq!(back.default_printer, config.default_printer);
+    }
+
+    #[test]
+    fn page_entry_refuses_device() {
+        let e = toml::from_str::<Config>(
+            r#"
+[printers.office]
+kind = "page"
+uri = "ipp://localhost:631/printers/Office"
+device = "brother-pt-p750w"
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            e.message().contains("Unexpected `device` for page printer"),
+            "{e}"
+        );
+        assert!(
+            toml::from_str::<Config>("[printers.x]\nkind = \"fax\"\nuri = \"ipp://h\"\n").is_err()
+        );
     }
 
     #[test]

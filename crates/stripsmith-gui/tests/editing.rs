@@ -552,7 +552,10 @@ fn resolution_dropdown_sets_dpi() {
     let mut h = harness(ThemePreference::Light);
     let pins = |h: &Harness<'_, StripsmithApp>| {
         let layout = &h.state().editor.canvas.mapping.as_ref().unwrap().layout;
-        (layout.dpi_y, layout.pins)
+        (
+            (layout.px_per_mm * 25.4).round() as u32,
+            layout.printable_px,
+        )
     };
     assert_eq!(h.state().editor.template().media.resolution(), 180);
     assert_eq!(pins(&h), (180, 70.0));

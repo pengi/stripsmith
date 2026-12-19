@@ -1,0 +1,208 @@
+//! Page printer commands against `ippeveprinter`; skipped when it is not
+//! installed. No job reaches a real printer or CUPS queue.
+
+#[path = "../../stripsmith-app/tests/support/ippeve.rs"]
+mod ippeve;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use ippeve::{EvePrinter, a4_template};
+use tempfile::TempDir;
+
+struct Env {
+    dir: TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        Self {
+            dir: TempDir::new().unwrap(),
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let fonts =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../stripsmith-render/tests/fixtures/fonts");
+        Command::new(env!("CARGO_BIN_EXE_stripsmith"))
+            .env("STRIPSMITH_CONFIG_DIR", self.path("config"))
+            .env("STRIPSMITH_STATE_DIR", self.path("state"))
+            .env_remove("STRIPSMITH_FAKE_PROBE")
+            .args(["--no-system-fonts", "--font-dir"])
+            .arg(fonts)
+            .args(args)
+            .output()
+            .expect("run stripsmith")
+    }
+
+    fn template(&self, width: f64, height: f64) -> String {
+        let path = self.path(&format!("page-{width}x{height}.json"));
+        std::fs::write(&path, a4_template(width, height)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or(-1)
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Returns width and height of a PNG from its IHDR chunk.
+fn png_size(path: &Path) -> (u32, u32) {
+    let b = std::fs::read(path).unwrap();
+    let be = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    (be(16), be(20))
+}
+
+#[test]
+fn add_status_and_print_on_page_printer() {
+    let Some(eve) = EvePrinter::start("cli") else {
+        return;
+    };
+    let e = Env::new();
+    let uri = eve.uri();
+    let o = e.run(&["printers", "add", "office", &uri]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stdout(&o), "added page printer `office`: Example Printer\n");
+    let cfg = std::fs::read_to_string(e.path("config/config.toml")).unwrap();
+    assert!(cfg.contains("kind = \"page\""), "{cfg}");
+    assert!(!cfg.contains("device"), "{cfg}");
+    let o = e.run(&["printers", "list"]);
+    assert_eq!(stdout(&o), format!("* office\tpage\t{uri}\t-\n"));
+
+    let o = e.run(&["status"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("state: idle"), "{out}");
+    assert!(out.contains("model: Example Printer"), "{out}");
+    assert!(out.contains("loaded media: Letter"), "{out}");
+
+    let a4 = e.template(210.0, 297.0);
+    let csv = e.path("names.csv");
+    std::fs::write(&csv, "name\nAda\nGrace\n").unwrap();
+    // Letter is loaded: A4 refuses until the mismatch is allowed.
+    let o = e.run(&["auto", &a4, "--data", csv.to_str().unwrap()]);
+    assert_eq!(code(&o), 1, "{}", stdout(&o));
+    assert!(
+        stderr(&o).starts_with("[media mismatch]: Unloaded A4 paper in printer `office`"),
+        "{}",
+        stderr(&o)
+    );
+    let o = e.run(&[
+        "auto",
+        &a4,
+        "--data",
+        csv.to_str().unwrap(),
+        "--allow-media-mismatch",
+    ]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), eve.log());
+    assert!(!stderr(&o).contains("[tape"), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.starts_with("printed 2 pages on A4 at 300 dpi as image/pwg-raster (job "),
+        "{out}"
+    );
+    assert!(out.ends_with(", completed)\n"), "{out}");
+    assert_eq!(eve.documents().len(), 1);
+
+    // `print` needs no session on a page printer; sessions refuse.
+    let o = e.run(&["print", &a4, "--allow-tape-mismatch"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stdout(&o).starts_with("printed 1 page on A4"),
+        "{}",
+        stdout(&o)
+    );
+    for args in [
+        &["start"][..],
+        &["finish"][..],
+        &["print", &a4, "--finish"][..],
+        &["tape", "show"][..],
+    ] {
+        let o = e.run(args);
+        assert_ne!(code(&o), 0, "{args:?}");
+        assert!(
+            stderr(&o).starts_with("[print error]: Unsupported ")
+                && stderr(&o).contains(" on page printer `office`"),
+            "{args:?}: {}",
+            stderr(&o)
+        );
+    }
+
+    let odd = e.template(123.0, 77.0);
+    let o = e.run(&["auto", &odd]);
+    assert_eq!(code(&o), 2);
+    assert!(
+        stderr(&o).starts_with("[print error]: Unsupported page size 123 × 77 mm on printer `office`, printer supports: "),
+        "{}",
+        stderr(&o)
+    );
+}
+
+#[test]
+fn unreachable_page_printer_adds_with_warning() {
+    let e = Env::new();
+    let o = e.run(&["printers", "add", "gone", "ipp://127.0.0.1:1/ipp/print"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(
+        stderr(&o).starts_with("[printer warning]: Cannot read page printer capabilities: "),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(stdout(&o), "added page printer `gone`: model unknown\n");
+    let o = e.run(&[
+        "printers",
+        "add",
+        "x",
+        "ipp://127.0.0.1:1/ipp/print",
+        "--device",
+        "brother-pt-p750w",
+    ]);
+    assert_ne!(code(&o), 0);
+    assert_eq!(
+        stderr(&o),
+        "[config error]: Unsupported device `brother-pt-p750w` for page printer `x`\n"
+    );
+}
+
+#[test]
+fn page_preview_and_validate_need_no_tape_profile() {
+    let e = Env::new();
+    let a4 = e.template(210.0, 297.0);
+    let png = e.path("a4.png");
+    let o = e.run(&["preview", &a4, "-o", png.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    // 3508 dots at 300 dpi, scaled to a 2000 px long side.
+    let (w, h) = png_size(&png);
+    assert!((1999..=2001).contains(&h) && w < h, "{w}x{h}");
+    let o = e.run(&[
+        "preview",
+        &a4,
+        "-o",
+        png.to_str().unwrap(),
+        "--scale",
+        "0.1",
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(png_size(&png), (248, 351));
+
+    let o = e.run(&["validate", &a4]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(stderr(&o), "");
+    let o = e.run(&["validate", &a4, "--device", "brother-pt-p750w"]);
+    assert_eq!(
+        stderr(&o),
+        "[usage error]: Unsupported device `brother-pt-p750w` for page media\n"
+    );
+}

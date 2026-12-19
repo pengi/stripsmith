@@ -3,6 +3,8 @@
 use stripsmith_model::{Bitmap, Rotation, TapeWidth};
 use tiny_skia::Pixmap;
 
+use crate::PageGeometry;
+
 /// Coverage at or above this value prints a dot (50 %).
 pub const INK_THRESHOLD: u8 = 128;
 
@@ -146,6 +148,24 @@ pub fn to_bitmap(canvas: &Coverage, tape: &TapeWidth, head_pins: usize) -> Bitma
         let pin = row_to_pin(tape, row);
         for line in 0..canvas.width() {
             if canvas.is_ink(line, row) {
+                bitmap.set(line, pin, true);
+            }
+        }
+    }
+    bitmap
+}
+
+/// Thresholds the page canvas (design view, whole page) into a bitmap in
+/// feed order. Ink in the margins is clipped: the margins are the
+/// printer's unprintable edges.
+pub fn to_page_bitmap(canvas: &Coverage, page: &PageGeometry) -> Bitmap {
+    let (pins, lines) = page.feed_size();
+    let mut bitmap = Bitmap::new(pins, lines);
+    let (x0, y0, x1, y1) = page.content_dots();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if canvas.is_ink(x, y) {
+                let (line, pin) = page.to_feed(x, y);
                 bitmap.set(line, pin, true);
             }
         }

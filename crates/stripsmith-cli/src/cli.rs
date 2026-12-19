@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 #[command(
     name = "stripsmith",
     version,
-    about = "Label designer for Brother P-touch printers"
+    about = "Label designer for Brother P-touch printers and page printers"
 )]
 pub struct Cli {
     /// Skips installed fonts; only embedded and `--font-dir` fonts resolve.
@@ -17,8 +17,9 @@ pub struct Cli {
     /// Adds the `.ttf`, `.otf` and `.ttc` files of a directory (repeatable).
     #[arg(long, global = true, value_name = "DIR")]
     pub font_dir: Vec<PathBuf>,
-    /// Printer: a name from the configuration, or a URI (`tcp://host`).
-    /// Defaults to `default_printer` of the configuration.
+    /// Printer: a name from the configuration, or a URI (`tcp://host` for
+    /// a P-touch, `ipp://host/ipp/print` for a page printer). Defaults to
+    /// `default_printer` of the configuration.
     #[arg(long, global = true, value_name = "NAME|URI")]
     pub printer: Option<String>,
     #[command(subcommand)]
@@ -47,7 +48,8 @@ pub enum Cmd {
     /// Manages configured printers.
     #[command(subcommand)]
     Printers(PrintersCmd),
-    /// Shows printer state, loaded tape and session.
+    /// Shows printer state, loaded tape and session; for a page printer,
+    /// state, model and loaded paper.
     Status,
     /// Shows or sets the confirmed loaded tape.
     #[command(subcommand)]
@@ -55,33 +57,40 @@ pub enum Cmd {
     /// Lists tape products of the catalogue.
     #[command(subcommand)]
     Tapes(TapesCmd),
-    /// Starts a print session.
+    /// Starts a print session (P-touch only).
     Start,
     /// Prints labels in the active session; the last label stays in the
     /// printer until the next job or `finish`, unless `--finish` is given.
+    /// On a page printer, prints one page per row without a session.
     Print(SessionPrintArgs),
     /// Ends the session and cuts the last label; a blank page stays in the
-    /// printer as lead-in of the next job.
+    /// printer as lead-in of the next job (P-touch only).
     Finish {
         /// Leaves the last label in the printer; the next job pushes it out.
         #[arg(long)]
         defer: bool,
     },
-    /// Prints labels in one job outside a session, then feeds and cuts.
+    /// Prints labels in one job outside a session, then feeds and cuts. On
+    /// a page printer, prints one page per row.
     Auto(PrintArgs),
 }
 
 #[derive(Debug, Subcommand)]
 pub enum PrintersCmd {
-    /// Lists configured printers.
+    /// Lists configured printers: default mark, name, kind, URI, device.
     List,
-    /// Adds a printer. Probes it and stores the model it reports; an
-    /// unreachable printer gets the PT-P750W unless `--device` is given.
+    /// Adds a printer; the URI scheme gives the kind. A P-touch is probed
+    /// and stored with the model it reports; an unreachable one gets the
+    /// PT-P750W unless `--device` is given. A page printer's capabilities
+    /// are read; failing to read them only warns.
     Add {
         name: String,
-        /// `tcp://host[:port]` or `file:///path`.
+        /// P-touch: `tcp://host[:port]` or `file:///path`; page printer:
+        /// `ipp://host[:port]/path` (a CUPS queue is
+        /// `ipp://localhost:631/printers/<queue>`).
         uri: String,
-        /// Device profile id; overrides the model the printer reports.
+        /// Device profile id of a P-touch; overrides the model the printer
+        /// reports.
         #[arg(long, value_name = "ID")]
         device: Option<String>,
         /// Makes this the default printer.
@@ -90,7 +99,8 @@ pub enum PrintersCmd {
     },
     /// Removes a printer.
     Remove { name: String },
-    /// Browses mDNS for printers.
+    /// Browses mDNS for printers and lists the local CUPS queues: name,
+    /// kind (`ptouch`, `page`, `system`, `system default`), host and URI.
     Discover {
         /// Seconds to listen.
         #[arg(long, default_value_t = 3.0, value_name = "SECS")]
@@ -142,7 +152,7 @@ pub struct SessionPrintArgs {
     #[command(flatten)]
     pub print: PrintArgs,
     /// Ends the session after this job: its last label feeds and cuts, with
-    /// no blank finish page.
+    /// no blank finish page. Refused on page printers.
     #[arg(long)]
     pub finish: bool,
 }
@@ -162,7 +172,9 @@ pub struct PrintArgs {
     pub no_half_cut: bool,
     /// Prints on the loaded tape although an enforced type or colour
     /// differs or is unconfirmed. A different print width still refuses.
-    #[arg(long)]
+    /// On a page printer: prints although the printer reports no paper of
+    /// the template's size loaded.
+    #[arg(long, visible_alias = "allow-media-mismatch")]
     pub allow_tape_mismatch: bool,
 }
 
@@ -200,9 +212,10 @@ pub struct PreviewArgs {
     /// Output PNG; `{n}` stands for the 1-based row number.
     #[arg(short, long, value_name = "PATH")]
     pub output: Option<String>,
-    /// Preview pixels per printer dot.
-    #[arg(long, default_value_t = 4, value_name = "N")]
-    pub scale: u32,
+    /// Preview pixels per printer dot. Default: 4 for tape; for a page,
+    /// the scale that renders its long side at 2000 px (at most 1).
+    #[arg(long, value_name = "N")]
+    pub scale: Option<f32>,
     /// Outlines the printable area and marks the margins.
     #[arg(long)]
     pub overlays: bool,

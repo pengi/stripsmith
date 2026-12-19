@@ -1,20 +1,21 @@
 //! Colour preview of a rendered label as it comes out of the printer.
 
 use image::{ImageFormat, Rgba, RgbaImage};
-use stripsmith_model::{Color, Material, mm_to_dots};
+use stripsmith_model::{Color, Material, PageMedia, mm_to_dots};
 
-use crate::RenderedLabel;
 use crate::issue::RenderError;
 use crate::raster::row_to_pin;
+use crate::{LabelGeometry, PageGeometry, RenderedLabel, TapeGeometry};
 
 /// Preview settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewOptions {
-    /// Preview pixels per printer dot across the tape.
+    /// Preview pixels per printer dot across the tape or page.
     pub scale: f32,
-    /// Outlines the printable area of the head.
+    /// Outlines the printable area of the head; on a page, the area
+    /// inside the margins.
     pub show_printable_area: bool,
-    /// Marks the leading and trailing margins.
+    /// Marks the leading and trailing margins; on a page, all four.
     pub show_margins: bool,
     /// Outlines the bounds of every element, so elements that draw nothing (an
     /// image without an asset, empty text) still show where they sit.
@@ -158,16 +159,39 @@ fn outline(img: &mut RgbaImage, a: (u32, u32), b: (u32, u32), c: [u8; 4]) {
     }
 }
 
-/// Renders the label on its tape: full physical tape width, tape colour as
-/// background, dots in the ink colour. The printable area sits centred
-/// across the tape.
+/// Renders the label on its media: tape colour or paper as background,
+/// dots in the ink colour. Tape shows its full physical width with the
+/// printable area centred across it; a page shows the whole sheet in the
+/// design view.
 pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
     let scale = if opts.scale.is_finite() && opts.scale > 0.0 {
         f64::from(opts.scale)
     } else {
         1.0
     };
-    let g = &label.geometry;
+    match &label.geometry {
+        LabelGeometry::Tape(g) => tape_preview(label, g, scale, opts),
+        LabelGeometry::Page(g) => page_preview(label, g, scale, opts),
+    }
+}
+
+/// Returns the background of a media colour at preview pixel `x`, `y`: the
+/// colour, or a checkerboard of `cell` pixels for clear media.
+fn background(color: Option<[u8; 3]>, cell: u32, x: u32, y: u32) -> Rgba<u8> {
+    let c = color.unwrap_or(if ((x / cell) + (y / cell)).is_multiple_of(2) {
+        CLEAR_LIGHT
+    } else {
+        CLEAR_DARK
+    });
+    Rgba([c[0], c[1], c[2], 255])
+}
+
+fn tape_preview(
+    label: &RenderedLabel,
+    g: &TapeGeometry,
+    scale: f64,
+    opts: &PreviewOptions,
+) -> RgbaImage {
     let pins = g.tape_width.pin_count as usize;
     let tape_dots = g.cassette.size * f64::from(g.dpi_y) / 25.4;
     let height = ((tape_dots * scale).round() as u32).max((pins as f64 * scale).ceil() as u32);
@@ -179,14 +203,7 @@ pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
     let ink = color_rgb(&g.cassette.material.text_color).unwrap_or(DEFAULT_INK);
     let tape = color_rgb(&g.cassette.material.color);
     let cell = (2.0 * scale).round().max(4.0) as u32;
-    let mut img = RgbaImage::from_fn(width, height, |x, y| {
-        let c = tape.unwrap_or(if ((x / cell) + (y / cell)).is_multiple_of(2) {
-            CLEAR_LIGHT
-        } else {
-            CLEAR_DARK
-        });
-        Rgba([c[0], c[1], c[2], 255])
-    });
+    let mut img = RgbaImage::from_fn(width, height, |x, y| background(tape, cell, x, y));
 
     for py in 0..height {
         let rel = f64::from(py) - top;
@@ -244,6 +261,76 @@ pub fn preview(label: &RenderedLabel, opts: &PreviewOptions) -> RgbaImage {
                 for t in 0..thick {
                     blend(&mut img, x + t, y, MARGIN_MARK);
                 }
+            }
+        }
+    }
+    img
+}
+
+fn page_preview(
+    label: &RenderedLabel,
+    g: &PageGeometry,
+    scale: f64,
+    opts: &PreviewOptions,
+) -> RgbaImage {
+    let (w, h) = g.size_dots();
+    let width = ((w as f64 * scale).round() as u32).max(1);
+    let height = ((h as f64 * scale).round() as u32).max(1);
+    let material = PageMedia::material();
+    let ink = color_rgb(&material.text_color).unwrap_or(DEFAULT_INK);
+    let paper = color_rgb(&material.color);
+    let cell = (2.0 * scale).round().max(4.0) as u32;
+    let dot = |px: u32, size: usize| ((f64::from(px) / scale) as usize).min(size - 1);
+    let mut img = RgbaImage::from_fn(width, height, |px, py| {
+        let (x, y) = (dot(px, w), dot(py, h));
+        let (line, pin) = g.to_feed(x, y);
+        if label.bitmap.get(line, pin) {
+            Rgba([ink[0], ink[1], ink[2], 255])
+        } else {
+            background(paper, cell, px, py)
+        }
+    });
+
+    let to_px = |mm: f64| mm_to_dots(mm, g.dpi) * scale;
+    if opts.show_bounds {
+        let m = &g.margins;
+        for b in &label.bounds {
+            let f = &b.bounds;
+            let x0 = to_px(m.left + f.x).round().max(0.0) as u32;
+            let x1 = (to_px(m.left + f.right()).round() as u32).saturating_sub(1);
+            let y0 = to_px(m.top + f.y).round().max(0.0) as u32;
+            let y1 = (to_px(m.top + f.bottom()).round() as u32).saturating_sub(1);
+            outline(&mut img, (x0, y0), (x1.max(x0), y1.max(y0)), BOUNDS_OUTLINE);
+        }
+    }
+    let (cx0, cy0, cx1, cy1) = g.content_dots();
+    let px = |dots: usize| (dots as f64 * scale).round() as u32;
+    let (x0, y0, x1, y1) = (px(cx0), px(cy0), px(cx1), px(cy1));
+    let thick = (scale / 4.0).round().max(1.0) as u32;
+    if opts.show_printable_area {
+        for t in 0..thick {
+            outline(
+                &mut img,
+                (x0 + t, y0 + t),
+                (
+                    x1.saturating_sub(1 + t).max(x0 + t),
+                    y1.saturating_sub(1 + t).max(y0 + t),
+                ),
+                PRINTABLE_OUTLINE,
+            );
+        }
+    }
+    if opts.show_margins {
+        let dash = (3.0 * scale).round().max(2.0) as u32;
+        let on = |v: u32| (v / dash).is_multiple_of(2);
+        for t in 0..thick {
+            for x in (0..width).filter(|x| on(*x)) {
+                blend(&mut img, x, y0 + t, MARGIN_MARK);
+                blend(&mut img, x, y1.saturating_sub(1 + t), MARGIN_MARK);
+            }
+            for y in (0..height).filter(|y| on(*y)) {
+                blend(&mut img, x0 + t, y, MARGIN_MARK);
+                blend(&mut img, x1.saturating_sub(1 + t), y, MARGIN_MARK);
             }
         }
     }

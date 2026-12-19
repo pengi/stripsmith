@@ -1,8 +1,8 @@
 //! `stripsmith` command line: preview, validate, schema, fonts, new, printer
 //! configuration and the print commands (start, print, finish, auto).
 //!
-//! Exit codes: 0 success, 1 validation errors or tape refusals, 2 usage, I/O,
-//! configuration, session and printer errors.
+//! Exit codes: 0 success, 1 validation errors or tape and paper refusals, 2
+//! usage, I/O, configuration, session and printer errors.
 
 mod cli;
 mod printing;

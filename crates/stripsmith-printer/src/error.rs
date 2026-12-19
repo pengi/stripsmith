@@ -65,6 +65,37 @@ pub enum Error {
     )]
     JobFailed { reasons: Vec<String> },
 
+    /// Malformed IPP or HTTP data, or an IPP exchange that did not finish
+    /// in time.
+    #[error("[ipp error]: {0}")]
+    Ipp(String),
+
+    /// An IPP operation answered with an error status code (RFC 8011
+    /// appendix B.1). `unsupported` holds the attribute names of the
+    /// unsupported attributes group.
+    #[error(
+        "[ipp error]: Cannot complete {operation}: {}",
+        describe_status(*code, message.as_deref(), unsupported)
+    )]
+    IppStatus {
+        operation: String,
+        code: u16,
+        message: Option<String>,
+        unsupported: Vec<String>,
+    },
+
+    /// The page printer accepts none of the document formats this library
+    /// writes; `supported` holds its `document-format-supported`.
+    #[error(
+        "[printer error]: Unsupported document formats, printer accepts: {}",
+        describe_list(supported)
+    )]
+    UnsupportedFormat { supported: Vec<String> },
+
+    /// A byte transport was opened for a page printer URI.
+    #[error("[printer error]: Cannot send raw printer data to page printer `{0}`")]
+    NotRawPrinter(String),
+
     /// Labels or options the driver cannot turn into a job.
     #[error("[job error]: {0}")]
     InvalidJob(String),
@@ -92,6 +123,37 @@ pub fn describe_reasons(reasons: &[String]) -> String {
         .map(|r| r.replace('-', " "))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Formats an IPP status code with its keyword, the unsupported attributes
+/// and the printer's `status-message`, cut to 200 bytes.
+fn describe_status(code: u16, message: Option<&str>, unsupported: &[String]) -> String {
+    let mut out = match crate::ipp::status_name(code) {
+        Some(name) => name.to_owned(),
+        None => format!("status {code:#06x}"),
+    };
+    if !unsupported.is_empty() {
+        // The names come from the printer: at most 8, 64 bytes each.
+        let names: Vec<&str> = unsupported
+            .iter()
+            .take(8)
+            .map(|n| crate::ipp::truncate(n, 64))
+            .collect();
+        out.push_str(", unsupported ");
+        out.push_str(&names.join(", "));
+    }
+    if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+        out.push_str(&format!(" ({})", crate::ipp::truncate(m, 200)));
+    }
+    out
+}
+
+fn describe_list(items: &[String]) -> String {
+    if items.is_empty() {
+        "none reported".to_owned()
+    } else {
+        items.join(", ")
+    }
 }
 
 /// Millimetres without a trailing `.0`, one decimal otherwise.

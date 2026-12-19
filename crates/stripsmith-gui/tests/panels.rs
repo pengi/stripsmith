@@ -482,6 +482,8 @@ fn tape_colour_checkbox_sets_both_colour_fields() {
     let mut h = harness(ThemePreference::Light);
     assert!(h.query_by_label("Media").is_none());
     assert!(h.query_by_label("Text colour").is_none());
+    checkbox(&h, "Tape type").scroll_to_me();
+    h.run();
     checkbox(&h, "Tape type").click();
     h.run();
     assert!(!requirements(&h).r#type);

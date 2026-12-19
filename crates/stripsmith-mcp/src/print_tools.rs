@@ -6,11 +6,13 @@ use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stripsmith_app::{
-    AppError, ApplyOptions, PrintOptions, PrinterTape, Row, StatusReport, TapeSetRequest,
-    TapeSource, finish, printer_tape, start, state_name, status, tape_products, tape_set,
+    AppError, ApplyOptions, PageStatus, PrintOptions, PrinterTape, Row, StatusReport,
+    TapeSetRequest, TapeSource, finish, printer_tape, start, state_name, status, tape_products,
+    tape_set,
 };
 use stripsmith_model::{
     Cassette, Color, Command, MaterialType, Media, Severity, adapt_to_printer, format_mm,
+    page_display_name,
 };
 
 use crate::StripsmithServer;
@@ -99,6 +101,10 @@ pub struct PrintParams {
     /// false. Ask the user before setting it. A different print width
     /// still refuses.
     allow_tape_mismatch: Option<bool>,
+    /// Page printers: print although the printer does not report the
+    /// template's paper size as loaded (`media mismatch`). Default false.
+    /// Ask the user before setting it.
+    allow_media_mismatch: Option<bool>,
     /// End the session after this job: its last label feeds and cuts, with
     /// no extra blank piece, so finish_session is not needed. Default false:
     /// the last label stays in the printer for the next job.
@@ -121,6 +127,9 @@ pub struct AutoParams {
     /// false. Ask the user before setting it. A different print width
     /// still refuses.
     allow_tape_mismatch: Option<bool>,
+    /// Page printers: print although the printer does not report the
+    /// template's paper size as loaded; see print_labels.
+    allow_media_mismatch: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -163,6 +172,7 @@ impl StripsmithServer {
 
     /// Makes the tape and resolution of `report` the document's media.
     fn use_tape(&self, p: UseTapeParams, report: StatusReport) -> Res<UsedTape> {
+        let report = report.into_ptouch("loaded tape")?;
         let (profile, loaded) = printer_tape(&report)?;
         let (spec, source) = match loaded {
             PrinterTape::Known { spec, source } => (spec, source),
@@ -219,6 +229,50 @@ impl StripsmithServer {
     }
 }
 
+/// Returns the `printer_status` JSON of a page printer.
+fn page_status(r: &PageStatus) -> Value {
+    let probe = match &r.capabilities {
+        Ok(c) => {
+            let hundredths = |v: u32| f64::from(v) / 100.0;
+            let supported: Vec<Value> = c
+                .media_options()
+                .iter()
+                .map(|m| {
+                    json!({
+                        "name": page_display_name(&m.name).unwrap_or_else(|| m.name.clone()),
+                        "pwg_name": m.name,
+                        "width_mm": hundredths(m.width),
+                        "height_mm": hundredths(m.height),
+                        "margins_mm": {
+                            "top": hundredths(m.margins.top),
+                            "bottom": hundredths(m.margins.bottom),
+                            "left": hundredths(m.margins.left),
+                            "right": hundredths(m.margins.right),
+                        },
+                    })
+                })
+                .collect();
+            json!({
+                "state": state_name(c.state),
+                "reasons": c.state_reasons,
+                "make_and_model": c.make_and_model,
+                "document_formats": c.document_formats,
+                "raster_dpi": c.raster_dpis(),
+                "color_modes": c.color_modes,
+                "supported_media": supported,
+            })
+        }
+        Err(e) => json!({ "error": e.to_string() }),
+    };
+    json!({
+        "printer": r.target.name,
+        "kind": "page",
+        "uri": r.target.uri.to_string(),
+        "probe": probe,
+        "loaded_media": r.loaded_media(),
+    })
+}
+
 /// Serialises a print outcome; a refused job (`job` null) is an error so
 /// the client does not report it as printed.
 fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
@@ -246,7 +300,7 @@ fn print_result(outcome: Res<stripsmith_app::PrintOutcome>) -> CallToolResult {
 impl StripsmithServer {
     #[tool(
         title = "Read printer status",
-        description = "Probes the printer and returns its state, reasons, the detected model (`probe.model`: profile id, name, `supports_half_cut`, unconfirmed values; printing uses it over the configured `device`, with a warning when they differ; an unsupported model gives `error` and `issue_url`, a link to show the user), battery level and extended error where the model reports them, the detected tape (width, media and colours from the printer's status block, with matching product codes), the tape confirmed with set_loaded_tape, and the session state. Contacts the printer.",
+        description = "Probes the printer and returns its state, reasons, the detected model (`probe.model`: profile id, name, `supports_half_cut`, unconfirmed values; printing uses it over the configured `device`, with a warning when they differ; an unsupported model gives `error` and `issue_url`, a link to show the user), battery level and extended error where the model reports them, the detected tape (width, media and colours from the printer's status block, with matching product codes), the tape confirmed with set_loaded_tape, and the session state. A page printer (an ipp:// URI) returns `kind` \"page\" with `probe`: state, reasons, `make_and_model`, `document_formats`, `raster_dpi`, `color_modes` and `supported_media` (name, pwg_name, width_mm, height_mm, margins_mm per side), plus `loaded_media` (paper sizes reported as loaded); `probe.error` when it cannot be read. Contacts the printer.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -256,7 +310,10 @@ impl StripsmithServer {
     async fn printer_status(&self, Parameters(p): Parameters<PrinterParams>) -> CallToolResult {
         let printer = self.printer(&p.printer);
         reply(blocking(move || -> Res<Value> {
-            let report = status(printer.as_deref())?;
+            let report = match status(printer.as_deref())? {
+                StatusReport::Ptouch(r) => r,
+                StatusReport::Page(r) => return Ok(page_status(&r)),
+            };
             let model = match &report.model {
                 Some(Ok(d)) => json!(d),
                 Some(Err(m)) => json!({
@@ -288,6 +345,7 @@ impl StripsmithServer {
             };
             Ok(json!({
                 "printer": report.target.name,
+                "kind": "ptouch",
                 "uri": report.target.uri.to_string(),
                 "device": report.target.device,
                 "probe": probe,
@@ -323,7 +381,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Use loaded tape",
-        description = "Probes the printer, then makes its loaded tape the size and material of the document's media and its resolution the media's, as one undo step (`AI: Use loaded tape`). With `scale` (default true) a tape of another printable size scales the layout. Returns the tape cassette, its source (`detected` from the status block or `confirmed` with set_loaded_tape), matching product codes, the `resolution`, the previous media (`previous_media`), whether the layout scaled and `changed` (false when the template already matched). Refuses label media. Refuses when the printer reports a width but no colours: call set_loaded_tape first. Refuses an unreachable or stopped printer and an unsupported model (with `issue_url` to show the user). Contacts the printer.",
+        description = "Probes the printer, then makes its loaded tape the size and material of the document's media and its resolution the media's, as one undo step (`AI: Use loaded tape`). With `scale` (default true) a tape of another printable size scales the layout. Returns the tape cassette, its source (`detected` from the status block or `confirmed` with set_loaded_tape), matching product codes, the `resolution`, the previous media (`previous_media`), whether the layout scaled and `changed` (false when the template already matched). Refuses label and page media, and page printers. Refuses when the printer reports a width but no colours: call set_loaded_tape first. Refuses an unreachable or stopped printer and an unsupported model (with `issue_url` to show the user). Contacts the printer.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -341,7 +399,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Start print session",
-        description = "Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with print_labels `finish` on the last job, or with finish_session. Returns the detected tape and warnings; a failure lists the warnings that arose before it after the error line.",
+        description = "Tape printers only (page printers refuse sessions). Opens a print session: labels print chained, each pushed out by the next, so tape is not wasted between jobs. Required before print_labels. End it with print_labels `finish` on the last job, or with finish_session. Returns the detected tape and warnings; a failure lists the warnings that arose before it after the error line.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -355,7 +413,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Print labels",
-        description = "PRINTS physical labels and uses tape: one label per row of `rows` (none: one label with field defaults) in the open session. The last label stays in the printer for the next job; with `finish` true the job ends with a feed and cut and ends the session (no extra blank piece; `job.ended_session` holds the final counters). Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. An unsupported printer model refuses with a support link to show the user. Printing uses the model the printer reports; `notes` warn about a differing configured model and unconfirmed values of the model (half cut, print position): pass them on to the user. A failure lists the warnings that arose before it after the error line: pass them on too. Check render_preview and validate first.",
+        description = "PRINTS physical labels and uses tape (a page printer: PRINTS paper pages, one page per row as one job; no session needed, `finish` is refused; the result's `job` reports `pages`, `media` (PWG paper name), `dpi`, `format`, `state` and `reasons`: `state` other than `completed` means the printer had not finished when the wait ended). A page printer refuses a template whose paper size it does not report as loaded unless `allow_media_mismatch` is true: ask the user before overriding. Tape: one label per row of `rows` (none: one label with field defaults) in the open session. The last label stays in the printer for the next job; with `finish` true the job ends with a feed and cut and ends the session (no extra blank piece; `job.ended_session` holds the final counters). Refuses on error-severity issues and when the loaded tape has another print width. A different enforced tape type or colour (`tape_attribute_mismatch`) also refuses unless `allow_tape_mismatch` is true: ask the user before overriding. An unsupported printer model refuses with a support link to show the user. Printing uses the model the printer reports; `notes` warn about a differing configured model and unconfirmed values of the model (half cut, print position): pass them on to the user. A failure lists the warnings that arose before it after the error line: pass them on too. Check render_preview and validate first.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -365,7 +423,8 @@ impl StripsmithServer {
     async fn print_labels(&self, Parameters(p): Parameters<PrintParams>) -> CallToolResult {
         let opts = PrintOptions {
             no_half_cut: p.full_cut.unwrap_or(false),
-            allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
+            allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false)
+                || p.allow_media_mismatch.unwrap_or(false),
             finish: p.finish.unwrap_or(false),
             ..PrintOptions::default()
         };
@@ -375,7 +434,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Finish print session",
-        description = "Ends the print session. Cuts the last chained label at its end with a chained blank finish page unless `defer` is true, which leaves it in the printer for the next job. The blank stays in the printer as lead-in; nothing comes out loose. To end the session with a last print, pass `finish` to print_labels instead: no blank piece. A failure lists the warnings that arose before it after the error line.",
+        description = "Tape printers only. Ends the print session. Cuts the last chained label at its end with a chained blank finish page unless `defer` is true, which leaves it in the printer for the next job. The blank stays in the printer as lead-in; nothing comes out loose. To end the session with a last print, pass `finish` to print_labels instead: no blank piece. A failure lists the warnings that arose before it after the error line.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -390,7 +449,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Print labels as single job",
-        description = "PRINTS physical labels and uses tape: a single job without a session, ending with feed and cut. Use for one-off labels; refused while a session is active. Same checks and `allow_tape_mismatch` override as print_labels: ask the user before overriding.",
+        description = "PRINTS physical labels and uses tape (page printers: paper): a single job without a session, ending with feed and cut. Use for one-off labels; refused while a session is active. Page printers: one job, one page per row, as print_labels. Same checks and `allow_tape_mismatch` / `allow_media_mismatch` overrides as print_labels: ask the user before overriding.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -401,7 +460,8 @@ impl StripsmithServer {
         let opts = PrintOptions {
             auto: true,
             no_half_cut: p.full_cut.unwrap_or(false),
-            allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false),
+            allow_tape_mismatch: p.allow_tape_mismatch.unwrap_or(false)
+                || p.allow_media_mismatch.unwrap_or(false),
             ..PrintOptions::default()
         };
         let printer = self.printer(&p.printer);

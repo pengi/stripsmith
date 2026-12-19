@@ -96,13 +96,14 @@ impl std::fmt::Debug for BrotherPt {
 impl BrotherPt {
     /// Returns a driver for `uri`: a TCP printer gets a [`NetworkProbe`] on
     /// the same host, which falls back to `profile` for status blocks of
-    /// unknown models; a `file://` dump gets none.
+    /// unknown models; a `file://` dump gets none. An `ipp://` page printer
+    /// gets none either, and its connector refuses to open.
     pub fn new(uri: &PrinterUri, profile: DeviceProfile) -> Self {
         let probe: Option<Box<dyn Probe + Send>> = match uri {
             PrinterUri::Tcp { host, .. } => Some(Box::new(
                 NetworkProbe::new(host).with_profile(profile.clone()),
             )),
-            PrinterUri::File { .. } => None,
+            PrinterUri::Ipp { .. } | PrinterUri::File { .. } => None,
         };
         Self::with_parts(connector_for(uri), profile, probe)
     }

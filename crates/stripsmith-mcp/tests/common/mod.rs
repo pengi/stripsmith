@@ -1,5 +1,8 @@
 //! In-process client and server over a duplex pipe.
 
+#[cfg(test)]
+pub mod ippeve;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 

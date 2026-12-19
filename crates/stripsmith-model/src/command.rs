@@ -260,7 +260,8 @@ pub enum Command {
     /// `material.type` or `system` of `brother_ptouch` tape and sets no
     /// `printable`, `printable.size` follows the pin table. A
     /// `brother_ptouch` resolution in the patch must be 180 or 360. The
-    /// layout stays; `convert_media` scales it.
+    /// layout stays; `convert_media` scales it. A `page` takes `width`,
+    /// `height`, `margins` and `resolution` in mm and dots per inch.
     UpdateMedia { properties: Map<String, Value> },
     /// Replaces the media object. The layout stays.
     SetMedia { media: Media },
@@ -1154,6 +1155,10 @@ fn check_media_numbers(media: &Media) -> Result<(), ModelError> {
                 "media",
                 &[l.width, l.height, l.corner_radius, m[0], m[1], m[2], m[3]],
             )
+        }
+        Media::Page(p) => {
+            let m = p.margins.values();
+            check_finite("media", &[p.width, p.height, m[0], m[1], m[2], m[3]])
         }
     }
 }

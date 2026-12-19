@@ -253,6 +253,13 @@ fn chips(e: &Node) -> Vec<Chip> {
 }
 
 fn length_chip(t: &Template) -> Chip {
+    if let Some(page) = t.media.as_page() {
+        return Chip {
+            text: stripsmith_app::describe_page_size(page.width, page.height),
+            accent: false,
+            hover: "Paper size",
+        };
+    }
     match t.media.fixed_length() {
         None => Chip {
             text: format!("{} hug", icon::ARROW_RIGHT),

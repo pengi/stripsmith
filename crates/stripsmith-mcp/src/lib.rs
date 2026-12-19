@@ -78,6 +78,11 @@ Templates hold layout and fields only: data rows come with each call \
 (`data`, `rows`) or from CSV/JSON files the user keeps. This is by design; \
 do not suggest storing rows in a template. \
 list_tape_products gives the tape of a cassette by order code (e.g. TZe-241). \
+Page media (`media.type` `page`: `width`, `height`, `margins`, `resolution`, \
+all mm and dots per inch) designs for ordinary page printers; \
+new_template `page_size` creates one (list_page_sizes names the common \
+sizes), x runs across the page and y down it, the printable area is inside \
+the margins, and a page printer prints one page per data row. \
 Editor window: the document listed with `pinned: true` is open in the \
 stripsmith editor, and the id `editor` names it in every tool. The user \
 sees each change live and undoes it there; it cannot be closed. Its \
@@ -102,8 +107,10 @@ them from the label laid out for `row`. \
 Printer tools exist only while printing is allowed (`stripsmith-mcp \
 --allow-print`, or \"Allow AI to print\" in the editor settings, which \
 the user can toggle at any time: the server then sends \
-`notifications/tools/list_changed`); they consume tape, so confirm with \
-the user before printing.";
+`notifications/tools/list_changed`); they consume tape or paper, so confirm \
+with the user before printing. Page printers (ipp:// URIs) take print_labels \
+or print_auto without sessions; printer_status lists their loaded and \
+supported paper.";
 
 /// Server handler exposing the stripsmith tools.
 #[derive(Clone)]

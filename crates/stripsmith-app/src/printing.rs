@@ -9,12 +9,12 @@ use std::borrow::Cow;
 use serde::Serialize;
 use stripsmith_model::{
     Cassette, Color, DeviceProfile, Material, MaterialType, Severity, TapeFamily, TapeMedia,
-    TapeMismatch, TapeProduct, Template, device_profile, validate, widths_match,
+    TapeMismatch, TapeProduct, Template, device_profile, page_display_name, validate, widths_match,
 };
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{
-    BrotherPt, CutMode, Error as PrinterError, JobOptions, Label, Printer, PrinterState,
-    ProbeResult,
+    BrotherPt, CutMode, Error as PrinterError, JobOptions, Label, PageCapabilities, Printer,
+    PrinterState, ProbeResult, page_capabilities,
 };
 use stripsmith_render::{RenderedLabel, Renderer, Resources};
 
@@ -24,9 +24,10 @@ use crate::issue::{Issue, Note, Warning, row_tag};
 use crate::model::{
     DetectedModel, UnsupportedModel, detect_model, effective_profile, mismatch_warning,
 };
+use crate::page_print::{PageJob, print_page};
 use crate::state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session, now_utc};
 use crate::tapes::tape_products;
-use crate::target::{Target, open, resolve};
+use crate::target::{PageTarget, PtouchTarget, Target, open, resolve};
 
 fn session_missing(name: &str) -> AppError {
     AppError::Session(format!(
@@ -200,10 +201,46 @@ fn confirmed_for(state: &PrinterStateFile, width: f64) -> Option<&ConfirmedTape>
 
 // ---- status and tape ---------------------------------------------------
 
-/// Printer state as seen by [`status`].
+/// Printer state as seen by [`status`], per printer kind.
 #[derive(Debug)]
-pub struct StatusReport {
-    pub target: Target,
+pub enum StatusReport {
+    Ptouch(PtouchStatus),
+    Page(PageStatus),
+}
+
+impl StatusReport {
+    /// Returns the printer name (configuration name or sanitized URI).
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Ptouch(r) => &r.target.name,
+            Self::Page(r) => &r.target.name,
+        }
+    }
+
+    pub fn warnings(&self) -> &[Warning] {
+        match self {
+            Self::Ptouch(r) => &r.warnings,
+            Self::Page(_) => &[],
+        }
+    }
+
+    /// Returns the P-touch report; a page printer fails with
+    /// `[print error]: Unsupported <what> on page printer `name``.
+    pub fn into_ptouch(self, what: &str) -> Result<PtouchStatus> {
+        match self {
+            Self::Ptouch(r) => Ok(r),
+            Self::Page(r) => Err(AppError::Print(format!(
+                "Unsupported {what} on page printer `{}`",
+                r.target.name
+            ))),
+        }
+    }
+}
+
+/// State of a P-touch printer as seen by [`status`].
+#[derive(Debug)]
+pub struct PtouchStatus {
+    pub target: PtouchTarget,
     /// Probe answer; `Ok(None)` when the connection has no status channel.
     /// A probe failure does not hide the local state.
     pub probe: std::result::Result<Option<ProbeResult>, PrinterError>,
@@ -219,7 +256,7 @@ pub struct StatusReport {
     pub warnings: Vec<Warning>,
 }
 
-impl StatusReport {
+impl PtouchStatus {
     /// Returns the profile printing uses: the detected model's, else the
     /// configured one. `None` for an unsupported model.
     pub fn profile(&self) -> Option<DeviceProfile> {
@@ -231,9 +268,51 @@ impl StatusReport {
     }
 }
 
+/// State of a page printer as seen by [`status`].
+#[derive(Debug)]
+pub struct PageStatus {
+    pub target: PageTarget,
+    /// Capabilities the printer reports: state, reasons, model, media.
+    pub capabilities: std::result::Result<PageCapabilities, PrinterError>,
+}
+
+impl PageStatus {
+    /// Returns the loaded paper sizes (`media-ready`) by display name
+    /// (`A4`), else by PWG name; empty when the printer cannot be read or
+    /// reports none.
+    pub fn loaded_media(&self) -> Vec<String> {
+        let Ok(caps) = &self.capabilities else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        let names = caps.media_ready.iter().cloned().chain(
+            caps.media_col_ready
+                .iter()
+                .filter_map(|c| c.size_name.clone()),
+        );
+        for name in names {
+            let shown = page_display_name(&name).unwrap_or(name);
+            if !out.contains(&shown) {
+                out.push(shown);
+            }
+        }
+        out
+    }
+}
+
 /// Probes the printer and reads its local state without taking the lock.
+/// A page printer reports its capabilities; it has no local state.
 pub fn status(printer: Option<&str>) -> Result<StatusReport> {
-    let target = resolve(printer, None)?;
+    match resolve(printer, None)? {
+        Target::Ptouch(target) => ptouch_status(target).map(StatusReport::Ptouch),
+        Target::Page(target) => Ok(StatusReport::Page(PageStatus {
+            capabilities: page_capabilities(&target.uri),
+            target,
+        })),
+    }
+}
+
+fn ptouch_status(target: PtouchTarget) -> Result<PtouchStatus> {
     let state = PrinterStore::unlocked(&target.name).load()?;
     let mut driver = open(&target)?;
     let probe = driver.probe();
@@ -259,7 +338,7 @@ pub fn status(printer: Option<&str>) -> Result<StatusReport> {
             )),
         }
     }
-    Ok(StatusReport {
+    Ok(PtouchStatus {
         target,
         probe,
         state,
@@ -270,7 +349,7 @@ pub fn status(printer: Option<&str>) -> Result<StatusReport> {
 }
 
 /// Removes a leading `[error code]: ` for nesting one message in another.
-fn strip_code(msg: &str) -> &str {
+pub(crate) fn strip_code(msg: &str) -> &str {
     match msg.strip_prefix('[').and_then(|m| m.split_once("]: ")) {
         Some((_, rest)) => rest,
         None => msg,
@@ -289,7 +368,7 @@ pub fn state_name(state: PrinterState) -> &'static str {
 
 /// Returns the tape the user confirmed for the printer.
 pub fn tape_show(printer: Option<&str>) -> Result<Option<ConfirmedTape>> {
-    let target = resolve(printer, None)?;
+    let target = resolve(printer, None)?.into_ptouch("tape")?;
     Ok(PrinterStore::unlocked(&target.name).load()?.tape)
 }
 
@@ -312,7 +391,7 @@ pub enum PrinterTape {
 /// a template to the printer. Fails with [`AppError::PrinterUnavailable`]
 /// when the probe failed or the printer is stopped, and with
 /// [`AppError::UnsupportedModel`] for a model the printer tables lack.
-pub fn printer_tape(report: &StatusReport) -> Result<(DeviceProfile, PrinterTape)> {
+pub fn printer_tape(report: &PtouchStatus) -> Result<(DeviceProfile, PrinterTape)> {
     let name = &report.target.name;
     let probe = match &report.probe {
         Ok(p) => p.as_ref(),
@@ -421,8 +500,8 @@ fn tape_set_into(
     req: TapeSetRequest,
     warnings: &mut Vec<Warning>,
 ) -> Result<ConfirmedTape> {
+    let target = resolve(printer, None)?.into_ptouch("tape")?;
     let product = req.product.as_deref().map(find_product).transpose()?;
-    let target = resolve(printer, None)?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
     let mut driver = open(&target)?;
@@ -525,7 +604,8 @@ pub struct StartOutcome {
     pub warnings: Vec<Warning>,
 }
 
-/// Opens a print session. An active session stays as it is.
+/// Opens a print session. An active session stays as it is. Page printers
+/// have no sessions: they refuse with [`AppError::Print`].
 pub fn start(printer: Option<&str>) -> std::result::Result<StartOutcome, Failure> {
     let mut warnings = Vec::new();
     match start_into(printer, &mut warnings) {
@@ -539,7 +619,7 @@ pub fn start(printer: Option<&str>) -> std::result::Result<StartOutcome, Failure
 
 /// Runs [`start`]; the warnings go to `warnings`, not to the outcome.
 fn start_into(printer: Option<&str>, warnings: &mut Vec<Warning>) -> Result<StartOutcome> {
-    let target = resolve(printer, None)?;
+    let target = resolve(printer, None)?.into_ptouch("session")?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
     let mut out = StartOutcome {
@@ -603,7 +683,7 @@ pub struct FinishOutcome {
 
 /// Ends the session. Without `defer`, cuts a label left by a chained job
 /// with a chained blank page that stays in the printer as lead-in; no chain
-/// is open afterwards.
+/// is open afterwards. Page printers refuse with [`AppError::Print`].
 pub fn finish(printer: Option<&str>, defer: bool) -> std::result::Result<FinishOutcome, Failure> {
     let mut warnings = Vec::new();
     match finish_into(printer, defer, &mut warnings) {
@@ -621,7 +701,7 @@ fn finish_into(
     defer: bool,
     warnings: &mut Vec<Warning>,
 ) -> Result<FinishOutcome> {
-    let target = resolve(printer, None)?;
+    let target = resolve(printer, None)?.into_ptouch("session")?;
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
     let session = state
@@ -1067,9 +1147,43 @@ pub enum Completion {
     Unconfirmed,
 }
 
-/// Job sent by [`print`].
+/// Job sent by [`print`], per printer kind.
 #[derive(Debug, Clone, Serialize)]
-pub struct PrintedJob {
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrintedJob {
+    Tape(TapeJob),
+    Page(PageJob),
+}
+
+impl PrintedJob {
+    /// Returns the tape job; `None` for a page job.
+    pub fn as_tape(&self) -> Option<&TapeJob> {
+        match self {
+            Self::Tape(j) => Some(j),
+            Self::Page(_) => None,
+        }
+    }
+
+    /// Returns the page job; `None` for a tape job.
+    pub fn as_page(&self) -> Option<&PageJob> {
+        match self {
+            Self::Page(j) => Some(j),
+            Self::Tape(_) => None,
+        }
+    }
+
+    /// Returns the session the job ended (`finish` on a P-touch).
+    pub fn ended_session(&self) -> Option<&Session> {
+        match self {
+            Self::Tape(j) => j.ended_session.as_ref(),
+            Self::Page(_) => None,
+        }
+    }
+}
+
+/// Tape job sent to a P-touch by [`print`].
+#[derive(Debug, Clone, Serialize)]
+pub struct TapeJob {
     /// Whether the job ended with feed and cut (`auto` or `finish`): the
     /// last label is cut off.
     pub finished: bool,
@@ -1237,8 +1351,12 @@ pub fn job_warnings(profile: &DeviceProfile, loaded: &LoadedTape, half_cut: bool
         .collect()
 }
 
-/// Prints all rows as one job, one label per row. In a session the job
-/// chains, so its last label waits in the printer; with `opts.auto` the job
+/// Prints all rows as one job, one label per row.
+///
+/// A page printer prints one page per row as one IPP job, without session
+/// or tape checks (see [`crate::page_print`]); `opts.finish` refuses it.
+///
+/// On a P-touch, in a session the job chains, so its last label waits in the printer; with `opts.auto` the job
 /// needs no session and its last page feeds and cuts, with no finish page.
 /// With `opts.finish` the job prints in the session, its last page feeds
 /// and cuts, and the session ends.
@@ -1269,7 +1387,24 @@ fn print_into<'a>(
     input: impl FnOnce() -> Result<PrintInput<'a>>,
     notes: &mut Vec<Note>,
 ) -> Result<Option<PrintedJob>> {
-    let target = resolve(printer, opts.device.as_deref())?;
+    match resolve(printer, opts.device.as_deref())? {
+        Target::Ptouch(t) => {
+            print_ptouch(&t, opts, renderer, input, notes).map(|j| j.map(PrintedJob::Tape))
+        }
+        Target::Page(t) => {
+            print_page(&t, opts, renderer, input, notes).map(|j| j.map(PrintedJob::Page))
+        }
+    }
+}
+
+/// Runs [`print`] on a P-touch.
+fn print_ptouch<'a>(
+    target: &PtouchTarget,
+    opts: &PrintOptions,
+    renderer: &mut Renderer,
+    input: impl FnOnce() -> Result<PrintInput<'a>>,
+    notes: &mut Vec<Note>,
+) -> Result<Option<TapeJob>> {
     let store = PrinterStore::lock(&target.name)?;
     let mut state = store.load()?;
     match (&state.session, opts.auto, opts.finish) {
@@ -1288,9 +1423,16 @@ fn print_into<'a>(
         }
         _ => {}
     }
-    let mut driver = open(&target)?;
+    let input = input()?;
+    if input.template.media.as_page().is_some() {
+        return Err(AppError::Print(format!(
+            "Unsupported page media on P-touch printer `{}`: choose a page printer",
+            target.name
+        )));
+    }
+    let mut driver = open(target)?;
     let Some(p) = prepare(
-        input()?,
+        input,
         &mut driver,
         &state,
         opts.allow_tape_mismatch,
@@ -1307,12 +1449,12 @@ fn print_into<'a>(
         .rendered
         .iter()
         .map(|r| {
-            Label::with_margins_mm(
-                &r.bitmap,
-                r.geometry.dpi_x,
-                r.geometry.margins.leading,
-                r.geometry.margins.trailing,
-            )
+            // Rendered for the printer's profile: a tape target.
+            let g = r
+                .geometry
+                .as_tape()
+                .expect("tape profile renders tape geometry");
+            Label::with_margins_mm(&r.bitmap, g.dpi_x, g.margins.leading, g.margins.trailing)
         })
         .collect();
     let half_cut = half_cut_for(
@@ -1374,7 +1516,7 @@ fn print_into<'a>(
         None
     };
     store.save(&state)?;
-    Ok(Some(PrintedJob {
+    Ok(Some(TapeJob {
         finished: feed_and_cut,
         labels: report.pages,
         tape_width_mm: p.loaded.size,
@@ -1391,9 +1533,9 @@ mod tests {
     use super::*;
     use stripsmith_model::{PT_P750W_ID, System, device_profile};
 
-    fn report(probe: std::result::Result<Option<ProbeResult>, PrinterError>) -> StatusReport {
-        StatusReport {
-            target: Target {
+    fn report(probe: std::result::Result<Option<ProbeResult>, PrinterError>) -> PtouchStatus {
+        PtouchStatus {
+            target: PtouchTarget {
                 name: "p".into(),
                 uri: "file:///tmp/x.bin".parse().unwrap(),
                 device: PT_P750W_ID.into(),

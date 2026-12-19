@@ -11,8 +11,9 @@ pub enum RenderError {
     /// Placeholder binding failed.
     #[error(transparent)]
     Bind(#[from] ModelError),
-    /// Media the render path does not support: labels, vertical tape,
-    /// tape without the `brother_ptouch` system.
+    /// Media the render target does not support: on a tape printer labels,
+    /// pages, vertical tape, tape without the `brother_ptouch` system; on a
+    /// page printer anything but pages.
     #[error(transparent)]
     Media(ModelError),
     #[error("[render error]: Unsupported tape width {width_mm} mm for device `{device}`")]
@@ -21,6 +22,12 @@ pub enum RenderError {
     InvalidLength { length_mm: f64 },
     #[error("[render error]: Invalid label length {length_mm} mm, expected at most {max_mm} mm")]
     LengthTooLong { length_mm: f64, max_mm: f64 },
+    #[error("[render error]: Invalid resolution {dpi} dpi, expected positive")]
+    InvalidResolution { dpi: u32 },
+    #[error(
+        "[render error]: Invalid page size {width_mm} × {height_mm} mm, expected positive size inside margins"
+    )]
+    InvalidPageSize { width_mm: f64, height_mm: f64 },
     #[error("[render error]: Cannot encode PNG: {0}")]
     Png(String),
 }

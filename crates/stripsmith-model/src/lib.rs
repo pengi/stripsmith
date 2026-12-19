@@ -21,6 +21,7 @@ pub mod error;
 pub mod media;
 pub mod media_table;
 mod number_or;
+pub mod page_size;
 pub mod placement;
 mod printer_table;
 pub mod product;
@@ -52,12 +53,14 @@ pub use element::{
 };
 pub use error::ModelError;
 pub use media::{
-    DEFAULT_RESOLUTION, Enforce, EnforceMaterial, LabelLength, LabelMedia, Media, MediaCommon,
-    Orientation, System, TapeMargins, TapeMedia, TapePrintable, brother_printable_size,
+    DEFAULT_PAGE_MARGIN_MM, DEFAULT_PAGE_RESOLUTION, DEFAULT_RESOLUTION, Enforce, EnforceMaterial,
+    LabelLength, LabelMedia, Media, MediaCommon, Orientation, PageMedia, System, TapeMargins,
+    TapeMedia, TapePrintable, brother_printable_size,
 };
 pub use media_table::{
     MediaEntry, MediaSeries, media_by_id, media_for, media_for_cassette, media_table,
 };
+pub use page_size::{PageSize, PwgUnit, common_page_sizes, page_display_name, pwg_name_for};
 pub use placement::{
     AutoChild, Axis, Bounds, Element, ElementRef, Elements, ElementsIter, FreeChild, FreeRule,
     Limits, Point, Size, SizeRule,

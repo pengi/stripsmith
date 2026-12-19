@@ -1,5 +1,6 @@
 //! Print dialog: rows to print, preview strip, cut mode, chain printing,
-//! tape check and the print job on a background thread.
+//! tape check and the print job on a background thread. For a page
+//! printer: rows, page previews, the paper check and its override.
 //!
 //! Nothing is sent before the user presses Print. The job prints a
 //! snapshot of the document (`Workspace::print_snapshot`), so the shared
@@ -11,22 +12,23 @@
 //! show as one warning toast either way.
 
 use eframe::egui::{
-    self, Color32, ColorImage, Id, Modal, RichText, Stroke, TextureHandle, TextureOptions, Ui,
-    pos2, vec2,
+    self, Color32, ColorImage, Id, Modal, RichText, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, Ui, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    Completion, PrintOptions, PrintOutcome, PrintSnapshot, PrinterStore, Row, TapeCheck,
-    job_warnings, tape_check,
+    AppError, Completion, PageJob, PagePlan, PrintOptions, PrintOutcome, PrintSnapshot, PrintedJob,
+    PrinterKind, PrinterStore, Row, TapeCheck, job_warnings, plan_page_job, tape_check,
 };
-use stripsmith_model::{Severity, Template};
+use stripsmith_model::{Severity, Template, page_display_name};
 use stripsmith_printer::error::Mm;
 use stripsmith_render::PreviewOptions;
 
 use crate::data_panel::{bound_data, missing_fields, row_hash};
 use crate::files::{dialog_frame, primary_button, secondary_button};
+use crate::mapping::thumb_scale;
 use crate::printer_dialogs::error_with_link;
-use crate::printer_panel::PrinterPanel;
+use crate::printer_panel::{PrinterPanel, page_text};
 use crate::state::Editor;
 use crate::task::Task;
 use crate::toasts::{Level, Link, Message, Toasts};
@@ -36,6 +38,12 @@ use crate::{tape_legend, theme};
 const PREVIEW_LIMIT: usize = 24;
 /// Height of a label in the preview strip, points.
 const PREVIEW_HEIGHT: f32 = 46.0;
+/// Pages drawn in the preview strip: about as many as fit the dialog's
+/// width, since each renders the whole sheet at the printer's resolution.
+const PAGE_PREVIEW_LIMIT: usize = 8;
+/// Height of a page in the preview strip, points: tall enough to show
+/// where the content sits on the sheet.
+const PAGE_PREVIEW_HEIGHT: f32 = 2.0 * PREVIEW_HEIGHT;
 
 /// Error toast of a job the checks refused; the dialog's tape check
 /// shows the reasons.
@@ -232,6 +240,10 @@ fn printed_text(out: &PrintOutcome, keep: bool) -> String {
     let Some(job) = &out.job else {
         return String::new();
     };
+    let job = match job {
+        PrintedJob::Tape(j) => j,
+        PrintedJob::Page(j) => return page_job_text(j),
+    };
     let mut s = format!(
         "Printed {} label{} on {} mm tape",
         job.labels,
@@ -250,16 +262,41 @@ fn printed_text(out: &PrintOutcome, keep: bool) -> String {
     s
 }
 
-/// Runs the job: chain printing enabled opens a session if needed and
-/// prints chained; disabled prints one job ending with feed and cut, and
-/// inside an open session that job also ends the session, so no blank
-/// finish page follows. `allow_mismatch` prints despite a type or colour
-/// mismatch.
+/// Returns `Printed 3 pages on A4 at 300 dpi (job 12, completed)`.
+pub fn page_job_text(j: &PageJob) -> String {
+    let paper = page_display_name(&j.media).unwrap_or_else(|| j.media.clone());
+    format!(
+        "Printed {} page{} on {paper} at {} dpi (job {}, {})",
+        j.pages,
+        if j.pages == 1 { "" } else { "s" },
+        j.dpi,
+        j.job_id,
+        j.state.keyword()
+    )
+}
+
+/// Choices of a job that depend on the printer's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobMode {
+    /// P-touch: half cuts between labels and chain printing.
+    Tape {
+        half_cut: bool,
+        chain: ChainPrinting,
+    },
+    /// Page printer: one page per row, as one job outside any session.
+    Page,
+}
+
+/// Runs the job. On tape, chain printing enabled opens a session if
+/// needed and prints chained; disabled prints one job ending with feed and
+/// cut, and inside an open session that job also ends the session, so no
+/// blank finish page follows. A page job prints all rows as one job.
+/// `allow_mismatch` prints despite a tape type or colour mismatch, or
+/// paper the printer reports as not loaded.
 pub fn run_job(
     printer: &str,
     snapshot: PrintSnapshot,
-    half_cut: bool,
-    chain: ChainPrinting,
+    mode: JobMode,
     allow_mismatch: bool,
 ) -> JobReport {
     let mut notes = Vec::new();
@@ -271,28 +308,37 @@ pub fn run_job(
     };
     let mut opts = PrintOptions {
         device: None,
-        no_half_cut: !half_cut,
-        auto: false,
+        no_half_cut: true,
+        auto: true,
         finish: false,
         allow_tape_mismatch: allow_mismatch,
     };
-    let session_open = match PrinterStore::unlocked(printer).load() {
-        Ok(s) => s.session.is_some(),
-        Err(e) => return fail(notes, e),
-    };
-    match chain {
-        ChainPrinting::Enabled => match stripsmith_app::start(Some(printer)) {
-            Ok(out) => {
-                notes.extend(out.warnings.iter().map(ToString::to_string));
-                started = out.already_active.is_none();
+    let mut keep = false;
+    if let JobMode::Tape { half_cut, chain } = mode {
+        opts.no_half_cut = !half_cut;
+        let session_open = match PrinterStore::unlocked(printer).load() {
+            Ok(s) => s.session.is_some(),
+            Err(e) => return fail(notes, e),
+        };
+        match chain {
+            ChainPrinting::Enabled => match stripsmith_app::start(Some(printer)) {
+                Ok(out) => {
+                    notes.extend(out.warnings.iter().map(ToString::to_string));
+                    started = out.already_active.is_none();
+                    opts.auto = false;
+                    keep = true;
+                }
+                Err(e) => {
+                    notes.extend(e.notes.iter().map(ToString::to_string));
+                    return fail(notes, e.error);
+                }
+            },
+            ChainPrinting::Disabled if session_open => {
+                opts.auto = false;
+                opts.finish = true;
             }
-            Err(e) => {
-                notes.extend(e.notes.iter().map(ToString::to_string));
-                return fail(notes, e.error);
-            }
-        },
-        ChainPrinting::Disabled if session_open => opts.finish = true,
-        ChainPrinting::Disabled => opts.auto = true,
+            ChainPrinting::Disabled => {}
+        }
     }
     let out = match snapshot.print(Some(printer), &opts) {
         Ok(out) => out,
@@ -309,11 +355,11 @@ pub fn run_job(
             issue_url: None,
         };
     }
-    let mut text = printed_text(&out, chain == ChainPrinting::Enabled);
+    let mut text = printed_text(&out, keep);
     if started {
         text.push_str("; session started");
     }
-    if let Some(s) = out.job.as_ref().and_then(|j| j.ended_session.as_ref()) {
+    if let Some(s) = out.job.as_ref().and_then(|j| j.ended_session()) {
         text.push_str(&format!(
             "; session finished, {} labels in {} jobs",
             s.labels_printed, s.jobs
@@ -332,7 +378,7 @@ fn start_job(
     editor: &mut Editor,
     panel: &PrinterPanel,
     d: &mut PrintDialog,
-    half_cut: bool,
+    mode: JobMode,
 ) {
     let Some(printer) = panel.selected.clone() else {
         return;
@@ -352,20 +398,28 @@ fn start_job(
         }
     };
     let n = snapshot.rows.len();
-    let chain = d.chain;
     let allow = d.allow_mismatch;
+    let what = match mode {
+        JobMode::Tape { .. } => "label",
+        JobMode::Page => "page",
+    };
     d.job = Some(Task::spawn(
         ctx,
-        format!("Printing {n} label{}", if n == 1 { "" } else { "s" }),
-        move || run_job(&printer, snapshot, half_cut, chain, allow),
+        format!("Printing {n} {what}{}", if n == 1 { "" } else { "s" }),
+        move || run_job(&printer, snapshot, mode, allow),
     ));
 }
 
 /// Renders the preview strip when the rows or the document changed.
 fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, indices: &[usize]) {
+    let (limit, height) = if editor.template().media.as_page().is_some() {
+        (PAGE_PREVIEW_LIMIT, PAGE_PREVIEW_HEIGHT)
+    } else {
+        (PREVIEW_LIMIT, PREVIEW_HEIGHT)
+    };
     let rows: Vec<Row> = indices
         .iter()
-        .take(PREVIEW_LIMIT)
+        .take(limit)
         .map(|i| bound_data(&editor.data.rows[*i]))
         .collect();
     let key = (editor.info().revision, rows.iter().map(row_hash).collect());
@@ -374,6 +428,7 @@ fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, in
     }
     let mut labels = Vec::new();
     let mut length_mm = 0.0;
+    let scale = thumb_scale(&editor.template().media, f64::from(height) * 2.0);
     for (n, row) in rows.into_iter().enumerate() {
         let rendered = editor.ws().render_labels(&editor.doc, &[row]);
         labels.push(match rendered {
@@ -381,7 +436,7 @@ fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, in
                 let label = v.remove(0);
                 length_mm += label.length_mm;
                 let img = label.preview(&PreviewOptions {
-                    scale: 1.0,
+                    scale,
                     show_printable_area: false,
                     show_margins: false,
                     show_bounds: false,
@@ -412,43 +467,63 @@ fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, in
 }
 
 /// Draws the preview strip: labels side by side, cut marks between them
-/// and after the last one.
-fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, half: bool) {
+/// and after the last one; pages side by side without marks.
+fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, mode: JobMode) {
     let p = theme::current(ui);
     let Some(preview) = &d.preview else {
         return;
     };
+    let height = match mode {
+        JobMode::Tape { .. } => PREVIEW_HEIGHT,
+        JobMode::Page => PAGE_PREVIEW_HEIGHT,
+    };
     egui::ScrollArea::horizontal()
         .id_salt("print-preview")
-        .max_height(PREVIEW_HEIGHT + 22.0)
+        .max_height(height + 22.0)
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for (i, label) in preview.labels.iter().enumerate() {
                     match label {
                         Ok(l) => {
-                            let w = l.size.x * PREVIEW_HEIGHT / l.size.y;
-                            ui.add(
-                                egui::Image::new((l.texture.id(), vec2(w, PREVIEW_HEIGHT)))
+                            let w = l.size.x * height / l.size.y;
+                            let r = ui.add(
+                                egui::Image::new((l.texture.id(), vec2(w, height)))
                                     .bg_fill(Color32::WHITE),
-                            )
-                            .on_hover_text(format!("Label {}", i + 1));
+                            );
+                            let hover = match mode {
+                                JobMode::Tape { .. } => format!("Label {}", i + 1),
+                                JobMode::Page => {
+                                    // White sheets need an edge on a light dialog.
+                                    ui.painter().rect_stroke(
+                                        r.rect,
+                                        0.0,
+                                        Stroke::new(1.0, p.border),
+                                        StrokeKind::Outside,
+                                    );
+                                    format!("Page {}", i + 1)
+                                }
+                            };
+                            r.on_hover_text(hover);
                         }
                         Err(e) => {
                             ui.add_sized(
-                                [60.0, PREVIEW_HEIGHT],
+                                [60.0, height],
                                 egui::Label::new(RichText::new(icon::WARNING).color(p.error_text)),
                             )
                             .on_hover_text(e);
                         }
                     }
                     let last = i + 1 == preview.labels.len();
-                    cut_mark(
-                        ui,
-                        &p,
-                        if last { false } else { half },
-                        !last || d.chain == ChainPrinting::Disabled,
-                    );
+                    match mode {
+                        JobMode::Tape { half_cut, chain } => cut_mark(
+                            ui,
+                            &p,
+                            if last { false } else { half_cut },
+                            !last || chain == ChainPrinting::Disabled,
+                        ),
+                        JobMode::Page => ui.add_space(8.0),
+                    }
                 }
                 if total > preview.labels.len() {
                     ui.add_space(6.0);
@@ -457,7 +532,11 @@ fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, half: bool) {
                             .color(p.text_weak),
                     );
                 }
-                if d.chain == ChainPrinting::Enabled {
+                if let JobMode::Tape {
+                    chain: ChainPrinting::Enabled,
+                    ..
+                } = mode
+                {
                     ui.add_space(6.0);
                     ui.label(RichText::new(icon::ARROW_LINE_RIGHT).color(p.text_weak))
                         .on_hover_text("Last label stays in the printer");
@@ -541,6 +620,265 @@ fn tape_check_text(ui: &mut Ui, p: &theme::Palette, c: &TapeCheck) {
     }
 }
 
+/// Shows the dialog's heading and the printer selector.
+fn printer_header(ui: &mut Ui, panel: &mut PrinterPanel) {
+    let p = theme::current(ui);
+    ui.horizontal(|ui| {
+        ui.heading("Print");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let names: Vec<String> = panel.config.printers.keys().cloned().collect();
+            let mut sel = panel.selected.clone();
+            let combo = egui::ComboBox::from_id_salt("print-printer")
+                .selected_text(sel.clone().unwrap_or_else(|| "No printer".to_owned()))
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for n in &names {
+                        ui.selectable_value(&mut sel, Some(n.clone()), n);
+                    }
+                })
+                .response;
+            if sel != panel.selected {
+                panel.select(sel);
+            }
+            let label = ui.label(RichText::new("Printer").color(p.text_weak));
+            combo.labelled_by(label.id);
+        });
+    });
+}
+
+/// Shows the Rows grid row: all, the selected row, or a range.
+fn rows_row(ui: &mut Ui, d: &mut PrintDialog, selected: usize, rows_total: usize) {
+    let p = theme::current(ui);
+    ui.label(RichText::new("Rows").color(p.text_weak));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut d.rows, RowChoice::All, format!("All ({rows_total})"));
+        ui.radio_value(
+            &mut d.rows,
+            RowChoice::Selected,
+            format!("Selected (row {})", selected + 1),
+        );
+        ui.radio_value(&mut d.rows, RowChoice::Range, "Range");
+        ui.add_enabled_ui(d.rows == RowChoice::Range, |ui| {
+            let from = ui.add(egui::DragValue::new(&mut d.from).range(1..=rows_total.max(1)));
+            ui.label("–");
+            let to = ui.add(egui::DragValue::new(&mut d.to).range(1..=rows_total.max(1)));
+            for (r, name) in [(from, "First row"), (to, "Last row")] {
+                ui.ctx().accesskit_node_builder(r.id, |n| n.set_label(name));
+            }
+        });
+    });
+    ui.end_row();
+}
+
+/// Missing required values of the rows to print, one error line each.
+fn missing_values(template: &Template, editor: &Editor, indices: &[usize]) -> Vec<String> {
+    indices
+        .iter()
+        .flat_map(|i| {
+            missing_fields(template, &editor.data.rows[*i])
+                .into_iter()
+                .map(move |f| format!("[data error]: Missing value `{f}` (row {})", i + 1))
+        })
+        .collect()
+}
+
+/// Result of the paper check of a page job before printing.
+enum PaperCheck {
+    /// No status yet, or no printer selected; printing checks the paper.
+    Waiting,
+    /// The printer cannot be read; printing reports why.
+    Unreachable(String),
+    /// Paper, resolution and format the job takes, with its warnings.
+    /// `needs_override`: the paper is not loaded and prints only with the
+    /// override.
+    Planned {
+        plan: PagePlan,
+        warnings: Vec<String>,
+        needs_override: bool,
+    },
+    /// Printing refuses: tape media, a size the printer does not take, or
+    /// unloaded paper without the override. `needs_override` as above.
+    Refused {
+        message: String,
+        needs_override: bool,
+    },
+}
+
+/// Checks the template's page against the selected page printer's last
+/// status, as the job will (`plan_page_job`).
+fn paper_check(panel: &PrinterPanel, template: &Template, allow: bool) -> PaperCheck {
+    let Some(report) = panel.page_report() else {
+        return PaperCheck::Waiting;
+    };
+    let caps = match &report.capabilities {
+        Ok(c) => c,
+        Err(e) => return PaperCheck::Unreachable(e.to_string()),
+    };
+    let name = &report.target.name;
+    let Some(page) = template.media.as_page() else {
+        return PaperCheck::Refused {
+            message: AppError::Print(format!(
+                "Unsupported {} media on page printer `{name}`, expected page media",
+                template.media.type_name()
+            ))
+            .to_string(),
+            needs_override: false,
+        };
+    };
+    let needs_override = matches!(
+        plan_page_job(name, page, caps, false, &mut Vec::new()),
+        Err(e) if e.is_overridable()
+    );
+    let mut warnings = Vec::new();
+    match plan_page_job(name, page, caps, allow, &mut warnings) {
+        Ok(plan) => PaperCheck::Planned {
+            plan,
+            warnings: warnings.iter().map(ToString::to_string).collect(),
+            needs_override,
+        },
+        Err(e) => PaperCheck::Refused {
+            message: e.to_string(),
+            needs_override,
+        },
+    }
+}
+
+/// Shows the dialog for a page printer: rows, page count and previews,
+/// the paper the job takes, the unloaded paper override, Print.
+fn show_page(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    panel: &mut PrinterPanel,
+    d: &mut PrintDialog,
+    indices: &[usize],
+) {
+    let template = editor.template().clone();
+    let check = paper_check(panel, &template, d.allow_mismatch);
+    let needs_override = matches!(
+        check,
+        PaperCheck::Planned {
+            needs_override: true,
+            ..
+        } | PaperCheck::Refused {
+            needs_override: true,
+            ..
+        }
+    );
+    if !needs_override {
+        // A tick must not carry over to a later, different mismatch.
+        d.allow_mismatch = false;
+    }
+    let refused = matches!(check, PaperCheck::Refused { .. });
+    let missing = missing_values(&template, editor, indices);
+    let rows_total = editor.data.rows.len();
+    let mut close = false;
+    let mut print = false;
+    let modal = Modal::new(Id::unique("print-dialog"))
+        .frame(dialog_frame(ctx))
+        .show(ctx, |ui| {
+            let p = theme::current(ui);
+            ui.set_width(600.0);
+            printer_header(ui, panel);
+            ui.add_space(8.0);
+            egui::Grid::new("print-grid")
+                .num_columns(2)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| rows_row(ui, d, editor.data.selected, rows_total));
+
+            ui.add_space(8.0);
+            let n = indices.len();
+            let size = template
+                .media
+                .as_page()
+                .map(|page| format!(", {}", page_text(page)))
+                .unwrap_or_default();
+            ui.label(
+                RichText::new(format!("{n} page{}{size}", if n == 1 { "" } else { "s" }))
+                    .color(p.text_weak),
+            );
+            preview_strip(ui, d, n, JobMode::Page);
+
+            ui.add_space(6.0);
+            theme::section_heading(ui, "Paper check");
+            match &check {
+                PaperCheck::Waiting if panel.selected.is_none() => {
+                    ui.label(
+                        RichText::new("No printer selected: add one in the printer menu")
+                            .color(p.warn),
+                    );
+                }
+                PaperCheck::Waiting => {
+                    ui.label(
+                        RichText::new("Waiting for printer status; printing checks the paper")
+                            .color(p.text_weak),
+                    );
+                }
+                PaperCheck::Unreachable(e) => {
+                    ui.add(egui::Label::new(RichText::new(e).color(p.warn)).wrap());
+                }
+                PaperCheck::Planned { plan, warnings, .. } => {
+                    let paper = page_display_name(&plan.media.name)
+                        .unwrap_or_else(|| plan.media.name.clone());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{}  Ready: {paper} at {} dpi as {}",
+                                icon::CHECK_CIRCLE,
+                                plan.dpi,
+                                plan.format.mime_type()
+                            ))
+                            .color(p.ok),
+                        )
+                        .wrap(),
+                    );
+                    for w in warnings {
+                        ui.add(egui::Label::new(RichText::new(w).small().color(p.warn)).wrap());
+                    }
+                }
+                PaperCheck::Refused { message, .. } => {
+                    ui.add(egui::Label::new(RichText::new(message).color(p.error_text)).wrap());
+                }
+            }
+            if needs_override {
+                ui.checkbox(&mut d.allow_mismatch, "Print on loaded paper anyway")
+                    .on_hover_text("Prints although the printer reports other paper loaded");
+            }
+            for m in &missing {
+                ui.add(egui::Label::new(RichText::new(m).color(p.error_text)).wrap());
+            }
+            if let Some(job) = &d.job {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("{}…", job.label));
+                });
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                let can_print = panel.selected.is_some()
+                    && d.job.is_none()
+                    && n > 0
+                    && !refused
+                    && missing.is_empty();
+                let r = ui
+                    .add_enabled_ui(can_print, |ui| primary_button(ui, "Print"))
+                    .inner;
+                if r.clicked() {
+                    print = true;
+                }
+                if secondary_button(ui, "Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+    if print {
+        start_job(ctx, editor, panel, d, JobMode::Page);
+    }
+    if close || (modal.should_close() && d.job.is_none()) {
+        d.open = false;
+    }
+}
+
 /// Shows the dialog when open.
 pub fn show(
     ctx: &egui::Context,
@@ -553,6 +891,10 @@ pub fn show(
     }
     let indices = d.row_indices(editor);
     refresh_preview(ctx, editor, d, &indices);
+    if panel.selected_kind() == Some(PrinterKind::Page) {
+        show_page(ctx, editor, panel, d, &indices);
+        return;
+    }
     let template = editor.template().clone();
     let profile = panel.profile().or_else(|| editor.profile());
     let loaded_media = panel
@@ -591,66 +933,21 @@ pub fn show(
     }
     let refused =
         check_error.is_some() || check.as_ref().is_some_and(|c| c.refused(d.allow_mismatch));
-    let missing: Vec<String> = indices
-        .iter()
-        .flat_map(|i| {
-            missing_fields(&template, &editor.data.rows[*i])
-                .into_iter()
-                .map(move |f| format!("[data error]: Missing value `{f}` (row {})", i + 1))
-        })
-        .collect();
+    let missing = missing_values(&template, editor, &indices);
     let rows_total = editor.data.rows.len();
     let mut close = false;
     let mut print = false;
     let modal = Modal::new(Id::unique("print-dialog")).frame(dialog_frame(ctx)).show(ctx, |ui| {
         let p = theme::current(ui);
         ui.set_width(600.0);
-        ui.horizontal(|ui| {
-            ui.heading("Print");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let names: Vec<String> = panel.config.printers.keys().cloned().collect();
-                let mut sel = panel.selected.clone();
-                let combo = egui::ComboBox::from_id_salt("print-printer")
-                    .selected_text(sel.clone().unwrap_or_else(|| "No printer".to_owned()))
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for n in &names {
-                            ui.selectable_value(&mut sel, Some(n.clone()), n);
-                        }
-                    })
-                    .response;
-                if sel != panel.selected {
-                    panel.select(sel);
-                }
-                let label = ui.label(RichText::new("Printer").color(p.text_weak));
-                combo.labelled_by(label.id);
-            });
-        });
+        printer_header(ui, panel);
         ui.add_space(8.0);
 
         egui::Grid::new("print-grid")
             .num_columns(2)
             .spacing([14.0, 10.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("Rows").color(p.text_weak));
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.rows, RowChoice::All, format!("All ({rows_total})"));
-                    ui.radio_value(
-                        &mut d.rows,
-                        RowChoice::Selected,
-                        format!("Selected (row {})", editor.data.selected + 1),
-                    );
-                    ui.radio_value(&mut d.rows, RowChoice::Range, "Range");
-                    ui.add_enabled_ui(d.rows == RowChoice::Range, |ui| {
-                        let from = ui.add(egui::DragValue::new(&mut d.from).range(1..=rows_total.max(1)));
-                        ui.label("–");
-                        let to = ui.add(egui::DragValue::new(&mut d.to).range(1..=rows_total.max(1)));
-                        for (r, name) in [(from, "First row"), (to, "Last row")] {
-                            ui.ctx().accesskit_node_builder(r.id, |n| n.set_label(name));
-                        }
-                    });
-                });
-                ui.end_row();
+                rows_row(ui, d, editor.data.selected, rows_total);
 
                 ui.label(RichText::new("Cut").color(p.text_weak));
                 ui.vertical(|ui| {
@@ -702,7 +999,11 @@ pub fn show(
             ))
             .color(p.text_weak),
         );
-        preview_strip(ui, d, n, d.cut == CutChoice::HalfCut);
+        let mode = JobMode::Tape {
+            half_cut: d.cut == CutChoice::HalfCut,
+            chain: d.chain,
+        };
+        preview_strip(ui, d, n, mode);
 
         ui.add_space(6.0);
         theme::section_heading(ui, "Tape check");
@@ -767,7 +1068,11 @@ pub fn show(
         });
     });
     if print {
-        start_job(ctx, editor, panel, d, d.cut == CutChoice::HalfCut);
+        let mode = JobMode::Tape {
+            half_cut: d.cut == CutChoice::HalfCut,
+            chain: d.chain,
+        };
+        start_job(ctx, editor, panel, d, mode);
     }
     if close || (modal.should_close() && d.job.is_none()) {
         d.open = false;

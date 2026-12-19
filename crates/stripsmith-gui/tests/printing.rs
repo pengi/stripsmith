@@ -23,7 +23,7 @@ use serde_json::json;
 use stripsmith_app::{PrinterStore, Row};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::from_printer::Warnings;
-use stripsmith_gui::print_dialog::{ChainPrinting, JobResult, REFUSED, run_job};
+use stripsmith_gui::print_dialog::{ChainPrinting, JobMode, JobResult, REFUSED, run_job};
 use stripsmith_gui::printer_panel::{TapeMatch, evaluate};
 use stripsmith_gui::products::Outlines;
 use stripsmith_gui::status_worker::StatusUpdate;
@@ -141,6 +141,7 @@ fn summary(h: &Harness<'_, StripsmithApp>) -> stripsmith_gui::printer_panel::Sum
     let catalogue = stripsmith_app::tape_products().unwrap().products;
     evaluate(
         app.printers.status.as_deref(),
+        stripsmith_app::PrinterKind::Ptouch,
         app.editor.template(),
         &catalogue,
     )
@@ -194,7 +195,7 @@ fn pill_shows_idle_and_match() {
     };
     let h = setup(&dir, 1);
     h.get_by_label_contains("Printer: dump  ·  Idle");
-    assert_eq!(summary(&h).tape_match, TapeMatch::Match);
+    assert_eq!(summary(&h).tape_match().clone(), TapeMatch::Match);
 }
 
 #[test]
@@ -227,7 +228,7 @@ fn adapt_to_loaded_tape_is_one_undo_step() {
         return;
     };
     let mut h = setup(&dir, 1);
-    let TapeMatch::Mismatch { switch_to, .. } = summary(&h).tape_match else {
+    let TapeMatch::Mismatch { switch_to, .. } = summary(&h).tape_match().clone() else {
         panic!("mismatch expected");
     };
     assert!(
@@ -245,7 +246,7 @@ fn adapt_to_loaded_tape_is_one_undo_step() {
     let tape = tape_of(&h).cassette();
     assert_eq!(tape, Cassette::laminated(9.0, Color::Yellow, Color::Black));
     assert_eq!(undo_len(&h), before + 1);
-    assert_eq!(summary(&h).tape_match, TapeMatch::Match);
+    assert_eq!(summary(&h).tape_match().clone(), TapeMatch::Match);
     h.state_mut().editor.undo();
     assert_eq!(tape_of(&h).size, 12.0);
 }
@@ -454,7 +455,11 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
     let editor = &h.state().editor;
     let rows = vec![(1, editor.data.rows[0].clone())];
     let snapshot = editor.ws().print_snapshot(&editor.doc, rows).unwrap();
-    let report = run_job(PRINTER, snapshot, true, ChainPrinting::Disabled, true);
+    let mode = JobMode::Tape {
+        half_cut: true,
+        chain: ChainPrinting::Disabled,
+    };
+    let report = run_job(PRINTER, snapshot, mode, true);
     assert_eq!(report.result, JobResult::Refused);
     assert!(
         report
@@ -486,14 +491,17 @@ fn refused_print_keeps_dialog_open_with_error_toast() {
     });
     // A stale status that shows the template's 12 mm tape: the dialog's
     // check passes, the library's check of the 9 mm tape refuses.
-    let mut report = stripsmith_app::status(Some(PRINTER)).unwrap();
+    let mut report = stripsmith_app::status(Some(PRINTER))
+        .unwrap()
+        .into_ptouch("status")
+        .unwrap();
     let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Ipp);
     probe.loaded_tape = Some(Cassette::laminated(12.0, Color::White, Color::Black));
     probe.loaded_width_mm = Some(12.0);
     report.probe = Ok(Some(probe));
     h.state_mut().printers.status = Some(Arc::new(StatusUpdate {
         printer: PRINTER.to_owned(),
-        result: Ok(report),
+        result: Ok(stripsmith_app::StatusReport::Ptouch(report)),
         at: Instant::now(),
     }));
     h.run_steps(2);
@@ -590,7 +598,10 @@ fn confirm_tape_dialog_sets_loaded_tape() {
         return;
     };
     let mut h = setup(&dir, 1);
-    assert!(matches!(summary(&h).tape_match, TapeMatch::Unconfirmed(_)));
+    assert!(matches!(
+        summary(&h).tape_match().clone(),
+        TapeMatch::Unconfirmed(_)
+    ));
     h.get_by_label_contains("Printer: dump").click();
     h.run();
     h.get_by_label_contains("Confirm loaded tape").click();
@@ -633,7 +644,7 @@ fn confirm_tape_dialog_sets_loaded_tape() {
     wait_for(&mut h, "status after confirmation", |a| {
         a.printers.state_file().is_some_and(|s| s.tape.is_some())
     });
-    assert_eq!(summary(&h).tape_match, TapeMatch::Match);
+    assert_eq!(summary(&h).tape_match().clone(), TapeMatch::Match);
     let tape = PrinterStore::unlocked(PRINTER)
         .load()
         .unwrap()
@@ -730,7 +741,7 @@ fn unsupported_model_blocks_printing_with_link() {
     let mut config = stripsmith_app::Config::default();
     config.printers.insert(
         PRINTER.to_owned(),
-        stripsmith_app::PrinterEntry { uri, device: None },
+        stripsmith_app::PrinterEntry::Ptouch { uri, device: None },
     );
     config.default_printer = Some(PRINTER.to_owned());
     config.save().unwrap();
@@ -763,7 +774,7 @@ fn unsupported_model_finish_shows_link() {
     let mut config = stripsmith_app::Config::default();
     config.printers.insert(
         PRINTER.to_owned(),
-        stripsmith_app::PrinterEntry { uri, device: None },
+        stripsmith_app::PrinterEntry::Ptouch { uri, device: None },
     );
     config.default_printer = Some(PRINTER.to_owned());
     config.save().unwrap();

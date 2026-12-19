@@ -13,8 +13,11 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, Sense, Ui, WidgetInfo, vec2};
 use egui_phosphor::regular as icon;
-use stripsmith_app::{PrinterTape, TapeCheckRow, TapeChecks, printer_tape};
+use stripsmith_app::{
+    PrinterKind, PrinterTape, StatusReport, TapeCheckRow, TapeChecks, printer_tape,
+};
 use stripsmith_model::{Cassette, DeviceProfile};
+use stripsmith_printer::{JobMedia, Margins, PageCapabilities};
 
 use crate::printer_panel::{self, PrinterPanel};
 use crate::products::Outlines;
@@ -51,6 +54,63 @@ pub struct PrinterView {
     /// Loaded tape as the last status reports it, e.g. `12 mm laminated,
     /// black on yellow`.
     pub loaded: Option<String>,
+    /// Paper of the selected page printer; `None` for a P-touch and for a
+    /// page printer without a readable status.
+    pub paper: Option<PaperView>,
+}
+
+/// Paper sizes and resolutions a page printer reports, for the Paper
+/// section of the Media panel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaperView {
+    /// Sheets with margins (`media_options`), bordered ones first.
+    pub options: Vec<JobMedia>,
+    /// PWG name of the printer's default paper.
+    pub default: Option<String>,
+    /// Resolutions the printer takes raster at, ascending; empty when it
+    /// takes only PDF, which prints at any resolution.
+    pub dpis: Vec<u32>,
+}
+
+impl PaperView {
+    /// Returns the view of `caps`.
+    pub fn of(caps: &PageCapabilities) -> Self {
+        let mut options = caps.media_options();
+        // Bordered before borderless: margins the printer can print.
+        options.sort_by_key(|m| m.margins == Margins::default());
+        Self {
+            options,
+            default: caps.media_default.clone(),
+            dpis: caps.raster_dpis(),
+        }
+    }
+
+    /// Returns the paper sizes, one per PWG name, in the printer's order.
+    pub fn sizes(&self) -> Vec<&JobMedia> {
+        let mut out: Vec<&JobMedia> = Vec::new();
+        for m in &self.options {
+            if !out.iter().any(|o| o.name == m.name) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// Returns the sheet of `width_mm` × `height_mm` (either orientation,
+    /// 0.5 mm), bordered if the printer offers it bordered.
+    pub fn sheet(&self, width_mm: f64, height_mm: f64) -> Option<&JobMedia> {
+        let near = |mm: f64, v: u32| (mm * 100.0 - f64::from(v)).abs() <= 50.0;
+        self.options.iter().find(|m| {
+            (near(width_mm, m.width) && near(height_mm, m.height))
+                || (near(width_mm, m.height) && near(height_mm, m.width))
+        })
+    }
+
+    /// Returns the printer's default sheet.
+    pub fn default_sheet(&self) -> Option<&JobMedia> {
+        let name = self.default.as_ref()?;
+        self.options.iter().find(|m| &m.name == name)
+    }
 }
 
 /// Warnings of the template against the selected printer: icons beside
@@ -76,6 +136,8 @@ impl PrinterView {
             Some("Printer integration off".to_owned())
         } else if panel.selected.is_none() {
             Some("No printer selected".to_owned())
+        } else if panel.selected_kind() == Some(PrinterKind::Page) {
+            Some("Page printer holds paper, not tape".to_owned())
         } else if let Some(m) = panel.unsupported_model() {
             Some(m.to_string())
         } else if print_busy {
@@ -91,10 +153,15 @@ impl PrinterView {
             dpi: panel.profile().map(|p| p.dpi()),
             disabled,
             waiting: panel.tape_request.is_some(),
-            checks: summary.and_then(|s| s.checks.clone()),
+            checks: summary.and_then(|s| s.checks().cloned()),
             loaded: summary
-                .and_then(|s| s.tape.as_deref())
+                .and_then(|s| s.tape())
+                .and_then(|t| t.tape.as_deref())
                 .map(printer_panel::short_tape),
+            paper: panel
+                .page_report()
+                .and_then(|r| r.capabilities.as_ref().ok())
+                .map(PaperView::of),
         }
     }
 
@@ -240,7 +307,16 @@ pub fn answers(update: &StatusUpdate, printer: &str, since: Instant) -> bool {
 /// Evaluates the status that answers a request.
 pub fn answer(update: &StatusUpdate) -> Answer {
     let report = match &update.result {
-        Ok(r) => r,
+        Ok(StatusReport::Ptouch(r)) => r,
+        Ok(StatusReport::Page(r)) => {
+            return Answer::Failed {
+                text: format!(
+                    "[print error]: Unsupported tape on page printer `{}`",
+                    r.target.name
+                ),
+                issue: None,
+            };
+        }
         Err(e) => {
             return Answer::Failed {
                 text: e.clone(),
@@ -266,15 +342,15 @@ pub fn answer(update: &StatusUpdate) -> Answer {
 mod tests {
     use super::*;
     use std::time::Duration;
-    use stripsmith_app::{PrinterStateFile, StatusReport, Target};
+    use stripsmith_app::{PrinterStateFile, PtouchStatus, PtouchTarget};
     use stripsmith_model::Color;
     use stripsmith_printer::{PrinterState, ProbeResult, ProbeSource};
 
     fn update(probe: Option<ProbeResult>, at: Instant) -> StatusUpdate {
         StatusUpdate {
             printer: "p".into(),
-            result: Ok(StatusReport {
-                target: Target {
+            result: Ok(StatusReport::Ptouch(PtouchStatus {
+                target: PtouchTarget {
                     name: "p".into(),
                     uri: "file:///tmp/x.bin".parse().unwrap(),
                     device: stripsmith_model::PT_P750W_ID.into(),
@@ -284,7 +360,7 @@ mod tests {
                 products: Vec::new(),
                 model: None,
                 warnings: Vec::new(),
-            }),
+            })),
             at,
         }
     }

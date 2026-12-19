@@ -503,21 +503,28 @@ fn cmd_ipp(mut a: Args) -> Result<(), SpikeError> {
             "IPP {}.{} status-code {:#06x}, {} attributes",
             resp.version.0,
             resp.version.1,
-            resp.status_code,
-            resp.attributes.len()
+            resp.code,
+            resp.groups
+                .iter()
+                .map(|g| g.attributes.len())
+                .sum::<usize>()
         );
-        for attr in &resp.attributes {
+        for (group, attr) in resp
+            .groups
+            .iter()
+            .flat_map(|g| g.attributes.iter().map(move |a| (g.tag, a)))
+        {
             let v = join_values(&attr.values);
             let v = if v.len() > 300 {
                 format!("{}...", &v[..v.floor_char_boundary(300)])
             } else {
                 v
             };
-            println!("  [g{:02X}] {} = {v}", attr.group, attr.name);
+            println!("  [g{group:02X}] {} = {v}", attr.name);
         }
         println!("-- selected:");
         for name in wanted {
-            match resp.attributes.iter().find(|a| a.name == name) {
+            match resp.get(name) {
                 Some(attr) => {
                     let mut v = join_values(&attr.values);
                     if name == "printer-state" {

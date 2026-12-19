@@ -14,10 +14,13 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    AppError, Config, FinishAction, PrinterStateFile, Session, TapeChecks, TapeSource,
-    UnsupportedModel, describe_spec, tape_check,
+    AppError, Config, FinishAction, PageStatus, PrinterKind, PrinterStateFile, PtouchStatus,
+    Session, StatusReport, TapeChecks, TapeSource, UnsupportedModel, describe_page_size,
+    describe_spec, plan_page_job, tape_check,
 };
-use stripsmith_model::{Cassette, DeviceProfile, TapeProduct, Template, device_profile};
+use stripsmith_model::{
+    Cassette, DeviceProfile, Media, PageMedia, TapeProduct, Template, device_profile,
+};
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{PrinterState, ProbeResult};
 
@@ -43,9 +46,10 @@ pub enum Level {
 }
 
 /// Comparison of the loaded tape with the template's target tape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum TapeMatch {
     /// Nothing to compare: no tape information.
+    #[default]
     Unknown,
     /// The loaded tape satisfies the template's requirements.
     Match,
@@ -73,7 +77,7 @@ pub struct SessionInfo {
 /// What the pill and the print dialog show about the selected printer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
-    /// Overall colour: printer state and tape comparison.
+    /// Overall colour: printer state and media comparison.
     pub level: Level,
     /// Colour of the printer state alone.
     pub state_level: Level,
@@ -81,6 +85,29 @@ pub struct Summary {
     pub state: String,
     /// Error or detail behind the state, for the tooltip.
     pub detail: Option<String>,
+    /// Model the printer reports, e.g. `Brother PT-P750W (status code
+    /// 68h)`; `None` when it reports none.
+    pub model: Option<String>,
+    /// Link that requests support for an unsupported model.
+    pub issue_url: Option<String>,
+    /// Status warnings: a detected model other than the configured one,
+    /// tape conflicts, `[code warning]: Headline`.
+    pub warnings: Vec<String>,
+    /// Loaded media of the printer's kind.
+    pub media: MediaSummary,
+}
+
+/// Loaded media of a P-touch or a page printer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaSummary {
+    Tape(Box<TapeSummary>),
+    Paper(PaperSummary),
+}
+
+/// Loaded tape of a P-touch, its comparison with the template, and the
+/// print session.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TapeSummary {
     /// Loaded tape with its source, e.g. `12 mm laminated, black on white
     /// (detected)`.
     pub tape: Option<String>,
@@ -93,39 +120,77 @@ pub struct Summary {
     /// The printer serves no status block: the user confirms the tape.
     pub needs_confirmation: bool,
     pub session: Option<SessionInfo>,
-    /// Model the printer reports, e.g. `Brother PT-P750W (status code
-    /// 68h)`; `None` when it reports none.
-    pub model: Option<String>,
     /// Battery level, where the model reports one.
     pub battery: Option<String>,
     /// Extended error of the status block, where set.
     pub extended_error: Option<String>,
-    /// Link that requests support for an unsupported model.
-    pub issue_url: Option<String>,
-    /// Status warnings: a detected model other than the configured one,
-    /// tape conflicts, `[code warning]: Headline`.
-    pub warnings: Vec<String>,
+}
+
+/// Loaded paper of a page printer and its comparison with the template.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaperSummary {
+    /// Loaded paper sizes by display name (`A4`); empty when the printer
+    /// reports none.
+    pub loaded: Vec<String>,
+    pub paper_match: PaperMatch,
+}
+
+/// Comparison of a page printer's paper with the template's page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum PaperMatch {
+    /// Nothing to compare: no capabilities, or printer stopped.
+    #[default]
+    Unknown,
+    /// The printer takes the page; `paper` names it, e.g. `A4`.
+    Match { paper: String },
+    /// The paper is not loaded; printing needs the override. Library
+    /// message.
+    NotLoaded(String),
+    /// Printing refuses: tape media, or a size the printer does not take.
+    /// Library message.
+    Refused(String),
 }
 
 impl Summary {
-    fn plain(level: Level, state: &str) -> Self {
+    fn plain(level: Level, state: &str, kind: PrinterKind) -> Self {
         Self {
             level,
             state_level: level,
             state: state.to_owned(),
             detail: None,
-            tape: None,
-            products: Vec::new(),
-            tape_match: TapeMatch::Unknown,
-            checks: None,
-            needs_confirmation: false,
-            session: None,
             model: None,
-            battery: None,
-            extended_error: None,
             issue_url: None,
             warnings: Vec::new(),
+            media: match kind {
+                PrinterKind::Ptouch => MediaSummary::Tape(Box::default()),
+                PrinterKind::Page => MediaSummary::Paper(PaperSummary::default()),
+            },
         }
+    }
+
+    /// Returns the tape part; `None` for a page printer.
+    pub fn tape(&self) -> Option<&TapeSummary> {
+        match &self.media {
+            MediaSummary::Tape(t) => Some(t),
+            MediaSummary::Paper(_) => None,
+        }
+    }
+
+    /// Returns the tape comparison; [`TapeMatch::Unknown`] for a page
+    /// printer.
+    pub fn tape_match(&self) -> &TapeMatch {
+        const UNKNOWN: &TapeMatch = &TapeMatch::Unknown;
+        self.tape().map_or(UNKNOWN, |t| &t.tape_match)
+    }
+
+    /// Returns the tape checks for the legend; `None` for a page printer.
+    pub fn checks(&self) -> Option<&TapeChecks> {
+        self.tape().and_then(|t| t.checks.as_ref())
+    }
+
+    /// Returns the session state; `None` for a page printer.
+    pub fn session(&self) -> Option<&SessionInfo> {
+        self.tape().and_then(|t| t.session.as_ref())
     }
 }
 
@@ -144,7 +209,12 @@ fn state_text(s: &ProbeResult) -> (String, Level) {
             Level::Error,
         );
     }
-    match s.state {
+    common_state_text(s.state)
+}
+
+/// Returns the human state of a printer that is not stopped.
+fn common_state_text(state: PrinterState) -> (String, Level) {
+    match state {
         PrinterState::Idle => ("Idle".to_owned(), Level::Ok),
         PrinterState::Processing => ("Printing".to_owned(), Level::Ok),
         _ => ("State unknown".to_owned(), Level::Neutral),
@@ -172,31 +242,135 @@ fn switch_text(t: &Template, catalogue: &[TapeProduct]) -> String {
     }
 }
 
-/// Evaluates a status update for template `t`. `catalogue` names the
-/// target tape's products.
-pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapeProduct]) -> Summary {
-    let Some(update) = update else {
-        return Summary::plain(Level::Neutral, "Checking…");
+/// Returns the template's media for the details popup: the target tape,
+/// or the page size and orientation.
+pub fn template_media_text(t: &Template) -> String {
+    if let Some(page) = t.media.as_page() {
+        return page_text(page);
+    }
+    match t.media.brother_tape() {
+        Ok(tape) => describe_spec(&tape.cassette()),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Returns `A4 portrait` or `100 × 150 mm landscape`.
+pub fn page_text(page: &PageMedia) -> String {
+    let shape = if page.width > page.height {
+        "landscape"
+    } else {
+        "portrait"
     };
-    let report = match &update.result {
-        Ok(r) => r,
+    format!("{} {shape}", describe_page_size(page.width, page.height))
+}
+
+/// Evaluates a status update of a printer of `kind` for template `t`.
+/// `catalogue` names the target tape's products.
+pub fn evaluate(
+    update: Option<&StatusUpdate>,
+    kind: PrinterKind,
+    t: &Template,
+    catalogue: &[TapeProduct],
+) -> Summary {
+    let Some(update) = update else {
+        return Summary::plain(Level::Neutral, "Checking…", kind);
+    };
+    match &update.result {
+        Ok(StatusReport::Ptouch(r)) => evaluate_ptouch(r, t, catalogue),
+        Ok(StatusReport::Page(r)) => evaluate_page(r, t),
         Err(e) => {
-            let mut s = Summary::plain(Level::Error, "Unavailable");
+            let mut s = Summary::plain(Level::Error, "Unavailable", kind);
             s.detail = Some(e.clone());
+            s
+        }
+    }
+}
+
+/// Evaluates the capabilities of a page printer for template `t`: its
+/// state, and whether it takes and holds the template's page.
+fn evaluate_page(report: &PageStatus, t: &Template) -> Summary {
+    let caps = match &report.capabilities {
+        Ok(c) => c,
+        Err(e) => {
+            let mut s = Summary::plain(Level::Neutral, "Offline or asleep", PrinterKind::Page);
+            s.detail = Some(e.to_string());
             return s;
         }
     };
+    let reasons: Vec<String> = caps
+        .state_reasons
+        .iter()
+        .filter(|r| r.as_str() != "none")
+        .cloned()
+        .collect();
+    let (state, state_level) = if caps.state == PrinterState::Stopped {
+        (
+            format!("Stopped: {}", describe_reasons(&reasons)),
+            Level::Error,
+        )
+    } else {
+        common_state_text(caps.state)
+    };
+    let mut summary = Summary::plain(state_level, &state, PrinterKind::Page);
+    summary.model = caps.make_and_model.clone();
+    if !reasons.is_empty() && state_level != Level::Error {
+        summary.detail = Some(describe_reasons(&reasons));
+    }
+    let mut warnings = Vec::new();
+    let paper_match = if state_level == Level::Error {
+        PaperMatch::Unknown
+    } else {
+        match &t.media {
+            Media::Page(page) => {
+                match plan_page_job(&report.target.name, page, caps, false, &mut warnings) {
+                    Ok(_) => PaperMatch::Match {
+                        paper: describe_page_size(page.width, page.height),
+                    },
+                    Err(e) if e.is_overridable() => PaperMatch::NotLoaded(e.to_string()),
+                    Err(e) => PaperMatch::Refused(e.to_string()),
+                }
+            }
+            other => PaperMatch::Refused(
+                AppError::Print(format!(
+                    "Unsupported {} media on page printer `{}`, expected page media",
+                    other.type_name(),
+                    report.target.name
+                ))
+                .to_string(),
+            ),
+        }
+    };
+    summary.level = match paper_match {
+        PaperMatch::Refused(_) => Level::Error,
+        PaperMatch::NotLoaded(_) if state_level == Level::Ok => Level::Warn,
+        _ => state_level,
+    };
+    summary.warnings = warnings.iter().map(ToString::to_string).collect();
+    summary.media = MediaSummary::Paper(PaperSummary {
+        loaded: report.loaded_media(),
+        paper_match,
+    });
+    summary
+}
+
+/// Evaluates the status of a P-touch for template `t`.
+fn evaluate_ptouch(report: &PtouchStatus, t: &Template, catalogue: &[TapeProduct]) -> Summary {
     let session = Some(SessionInfo {
         session: report.state.session.clone(),
         chain_open: report.state.chain_open,
     });
+    let with_session = |mut s: Summary| {
+        if let MediaSummary::Tape(tape) = &mut s.media {
+            tape.session = session.clone();
+        }
+        s
+    };
     let probe = match &report.probe {
         Ok(p) => p.as_ref(),
         Err(e) => {
-            let mut s = Summary::plain(Level::Neutral, "Offline or asleep");
+            let mut s = Summary::plain(Level::Neutral, "Offline or asleep", PrinterKind::Ptouch);
             s.detail = Some(e.to_string());
-            s.session = session;
-            return s;
+            return with_session(s);
         }
     };
     let (state, mut level) = match probe {
@@ -207,56 +381,62 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
     let model = match &report.model {
         Some(Ok(d)) => Some(d.describe()),
         Some(Err(m)) => {
-            let mut s = Summary::plain(Level::Error, "Unsupported model");
+            let mut s = Summary::plain(Level::Error, "Unsupported model", PrinterKind::Ptouch);
             s.detail = Some(AppError::UnsupportedModel(m.clone()).to_string());
             s.issue_url = m.issue_url();
-            s.session = session;
-            return s;
+            return with_session(s);
         }
         None => None,
     };
     let profile: Option<DeviceProfile> = report.profile().or_else(|| t.reference_profile());
-    let mut summary = Summary {
-        level,
-        state_level: level,
-        state,
-        detail: None,
+    let mut tape = TapeSummary {
         tape: None,
         products: report.products.iter().map(|p| p.code.clone()).collect(),
         tape_match: TapeMatch::Unknown,
         checks: None,
         needs_confirmation: probe.is_none_or(|p| p.loaded_tape.is_none()),
-        session,
-        model,
+        session: session.clone(),
         battery: cassette.and_then(|c| c.battery).map(|b| b.to_string()),
         extended_error: cassette
             .and_then(|c| c.extended_error)
             .map(|e| e.to_string()),
+    };
+    let mut summary = Summary {
+        level,
+        state_level: level,
+        state,
+        detail: None,
+        model,
         issue_url: None,
         warnings: report.warnings.iter().map(ToString::to_string).collect(),
+        media: MediaSummary::Tape(Box::default()),
+    };
+    let finish = |mut summary: Summary, tape: TapeSummary| {
+        summary.media = MediaSummary::Tape(Box::new(tape));
+        summary
     };
     if level == Level::Error {
         // A stopped printer reports no reliable tape.
-        return summary;
+        return finish(summary, tape);
     }
     let Some(profile) = profile else {
-        return summary;
+        return finish(summary, tape);
     };
     // Media other than Brother tape has no tape to check.
     let check = match tape_check(t, &profile, probe, &report.state) {
         Ok(check) => check,
         Err(e) => {
             summary.detail = Some(e.to_string());
-            return summary;
+            return finish(summary, tape);
         }
     };
-    summary.checks = Some(check.checks.clone());
+    tape.checks = Some(check.checks.clone());
     match check.loaded {
         Err(e) => {
-            summary.tape = probe
+            tape.tape = probe
                 .and_then(|p| p.loaded_width_mm)
                 .map(|w| format!("{} mm, colours unconfirmed", Mm(w)));
-            summary.tape_match = TapeMatch::Unconfirmed(e.to_string());
+            tape.tape_match = TapeMatch::Unconfirmed(e.to_string());
             level = Level::Warn;
         }
         Ok(loaded) => {
@@ -266,7 +446,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
                 TapeSource::Confirmed => "confirmed",
                 TapeSource::Assumed => "assumed",
             };
-            summary.tape = match loaded.source {
+            tape.tape = match loaded.source {
                 TapeSource::Assumed if known_width => {
                     Some(format!("{} mm, colours unknown", Mm(loaded.spec.size)))
                 }
@@ -281,7 +461,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
                     } else {
                         Level::Warn
                     };
-                    summary.tape_match = TapeMatch::Mismatch {
+                    tape.tape_match = TapeMatch::Mismatch {
                         switch_to: switch_text(t, catalogue),
                         loaded: loaded.spec,
                     };
@@ -290,7 +470,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
                     if tape_legend::has_warning(c) && level == Level::Ok {
                         level = Level::Warn;
                     }
-                    summary.tape_match = TapeMatch::Match;
+                    tape.tape_match = TapeMatch::Match;
                 }
             } else {
                 level = Level::Neutral;
@@ -298,7 +478,7 @@ pub fn evaluate(update: Option<&StatusUpdate>, t: &Template, catalogue: &[TapePr
         }
     }
     summary.level = level;
-    summary
+    finish(summary, tape)
 }
 
 /// Action the printer UI asks the app to perform on the document.
@@ -405,9 +585,9 @@ impl PrinterPanel {
     /// Evaluates the last status against template `t` into
     /// [`Self::summary`]; `catalogue` names the target tape's products.
     pub fn evaluate_status(&mut self, t: &Template, catalogue: &[TapeProduct]) {
-        self.summary = self.enabled.then(|| match &self.selected {
-            None => Summary::plain(Level::Neutral, "No printer"),
-            Some(_) => evaluate(self.status.as_deref(), t, catalogue),
+        self.summary = self.enabled.then(|| match self.selected_kind() {
+            None => Summary::plain(Level::Neutral, "No printer", PrinterKind::Ptouch),
+            Some(kind) => evaluate(self.status.as_deref(), kind, t, catalogue),
         });
     }
 
@@ -471,41 +651,77 @@ impl PrinterPanel {
         action
     }
 
-    /// Returns the selected printer's state file from the last status.
-    pub fn state_file(&self) -> Option<&PrinterStateFile> {
+    /// Returns the kind of the selected printer: from its last status,
+    /// else from the configuration. `None` without a selection.
+    pub fn selected_kind(&self) -> Option<PrinterKind> {
+        let name = self.selected.as_ref()?;
+        match self.report() {
+            Some(StatusReport::Ptouch(_)) => Some(PrinterKind::Ptouch),
+            Some(StatusReport::Page(_)) => Some(PrinterKind::Page),
+            None => Some(
+                self.config
+                    .printers
+                    .get(name)
+                    .map_or(PrinterKind::Ptouch, |e| e.kind()),
+            ),
+        }
+    }
+
+    /// Returns the last status report of the selected printer.
+    fn report(&self) -> Option<&StatusReport> {
         self.status
             .as_ref()
+            .filter(|u| self.selected.as_ref() == Some(&u.printer))
             .and_then(|u| u.result.as_ref().ok())
-            .map(|r| &r.state)
+    }
+
+    /// Returns the last status of the selected printer when it is a
+    /// P-touch.
+    pub fn ptouch_report(&self) -> Option<&PtouchStatus> {
+        match self.report()? {
+            StatusReport::Ptouch(r) => Some(r),
+            StatusReport::Page(_) => None,
+        }
+    }
+
+    /// Returns the last status of the selected printer when it is a page
+    /// printer.
+    pub fn page_report(&self) -> Option<&PageStatus> {
+        match self.report()? {
+            StatusReport::Page(r) => Some(r),
+            StatusReport::Ptouch(_) => None,
+        }
+    }
+
+    /// Returns the selected P-touch's state file from the last status.
+    pub fn state_file(&self) -> Option<&PrinterStateFile> {
+        self.ptouch_report().map(|r| &r.state)
     }
 
     /// Returns the probe answer of the last status, `None` when the
     /// printer has no status channel or the probe failed.
     pub fn probe(&self) -> Option<&ProbeResult> {
-        self.status
-            .as_ref()
-            .and_then(|u| u.result.as_ref().ok())
+        self.ptouch_report()
             .and_then(|r| r.probe.as_ref().ok())
             .and_then(Option::as_ref)
     }
 
-    /// Returns the device profile printing uses on the selected printer:
-    /// the model of the last status, else the configured one.
+    /// Returns the device profile printing uses on the selected P-touch:
+    /// the model of the last status, else the configured one. `None` for
+    /// a page printer.
     pub fn profile(&self) -> Option<DeviceProfile> {
         let name = self.selected.as_ref()?;
-        if let Some(report) = self
-            .status
-            .as_ref()
-            .filter(|u| &u.printer == name)
-            .and_then(|u| u.result.as_ref().ok())
-        {
+        if self.selected_kind()? == PrinterKind::Page {
+            return None;
+        }
+        if let Some(report) = self.ptouch_report() {
             return report.profile();
         }
         let device = self
             .config
             .printers
             .get(name)
-            .and_then(|p| p.device.clone())
+            .and_then(|p| p.device().map(str::to_owned))
             .unwrap_or_else(|| stripsmith_model::PT_P750W_ID.to_owned());
         device_profile(&device)
     }
@@ -513,10 +729,7 @@ impl PrinterPanel {
     /// Returns the unsupported model the last status of the selected
     /// printer reports.
     pub fn unsupported_model(&self) -> Option<&UnsupportedModel> {
-        self.status
-            .as_ref()
-            .filter(|u| self.selected.as_ref() == Some(&u.printer))
-            .and_then(|u| u.result.as_ref().ok())
+        self.ptouch_report()
             .and_then(|r| r.model.as_ref())
             .and_then(|m| m.as_ref().err())
     }
@@ -571,15 +784,26 @@ fn level_color(p: &theme::Palette, level: Level) -> Color32 {
     }
 }
 
-/// Short tape text of the pill: product code, else width and colours.
-fn pill_tape(summary: &Summary, t: &Template) -> Option<String> {
-    match &summary.tape_match {
+/// Short media text of the pill: product code, else width and colours of
+/// the tape; the paper size, or the paper mismatch.
+fn pill_media(summary: &Summary, t: &Template) -> Option<String> {
+    let tape = match &summary.media {
+        MediaSummary::Tape(tape) => tape,
+        MediaSummary::Paper(paper) => {
+            return match &paper.paper_match {
+                PaperMatch::Match { paper } => Some(paper.clone()),
+                PaperMatch::NotLoaded(_) => Some("Paper not loaded".to_owned()),
+                PaperMatch::Refused(_) => Some("Paper unsupported".to_owned()),
+                PaperMatch::Unknown => None,
+            };
+        }
+    };
+    match &tape.tape_match {
         TapeMatch::Match | TapeMatch::Mismatch { .. } => Some(
-            summary
-                .products
+            tape.products
                 .first()
                 .cloned()
-                .or_else(|| summary.tape.as_ref().map(|s| short_tape(s)))
+                .or_else(|| tape.tape.as_ref().map(|s| short_tape(s)))
                 .or_else(|| template_cassette(t).map(|c| format!("{} mm", Mm(c.size))))
                 .unwrap_or_default(),
         ),
@@ -612,7 +836,7 @@ pub fn pill(ui: &mut Ui, editor: &mut Editor, panel: &mut PrinterPanel) -> Optio
     let mut text = panel.selected.clone().unwrap_or_default();
     for part in [
         Some(summary.state.clone()),
-        pill_tape(&summary, editor.template()),
+        pill_media(&summary, editor.template()),
     ]
     .into_iter()
     .flatten()
@@ -622,11 +846,23 @@ pub fn pill(ui: &mut Ui, editor: &mut Editor, panel: &mut PrinterPanel) -> Optio
         }
         text.push_str(&part);
     }
-    let glyph = match (&summary.tape_match, summary.level) {
+    let matched = match &summary.media {
+        MediaSummary::Tape(t) => match t.tape_match {
+            TapeMatch::Match => Some(true),
+            TapeMatch::Mismatch { .. } | TapeMatch::Unconfirmed(_) => Some(false),
+            TapeMatch::Unknown => None,
+        },
+        MediaSummary::Paper(p) => match p.paper_match {
+            PaperMatch::Match { .. } => Some(true),
+            PaperMatch::NotLoaded(_) | PaperMatch::Refused(_) => Some(false),
+            PaperMatch::Unknown => None,
+        },
+    };
+    let glyph = match (matched, summary.level) {
         (_, Level::Error) => icon::WARNING_OCTAGON,
-        (TapeMatch::Match, _) => icon::CHECK_CIRCLE,
-        (TapeMatch::Mismatch { .. } | TapeMatch::Unconfirmed(_), _) => icon::WARNING,
-        _ => icon::PRINTER,
+        (Some(true), _) => icon::CHECK_CIRCLE,
+        (Some(false), _) => icon::WARNING,
+        (None, _) => icon::PRINTER,
     };
     let color = level_color(&p, summary.level);
     let galley = ui.painter().layout_no_wrap(
@@ -720,88 +956,49 @@ fn details(
                     ui.add(egui::Label::new(m).wrap());
                     ui.end_row();
                 }
-                if let Some(b) = &summary.battery {
-                    ui.label(RichText::new("Battery").color(p.text_weak));
-                    ui.label(b);
-                    ui.end_row();
+                match &summary.media {
+                    MediaSummary::Tape(tape) => tape_rows(ui, &p, tape),
+                    MediaSummary::Paper(paper) => {
+                        ui.label(RichText::new("Loaded").color(p.text_weak));
+                        let loaded = if paper.loaded.is_empty() {
+                            "Unknown".to_owned()
+                        } else {
+                            paper.loaded.join(", ")
+                        };
+                        ui.add(egui::Label::new(loaded).wrap());
+                        ui.end_row();
+                    }
                 }
-                if let Some(e) = &summary.extended_error {
-                    ui.label(RichText::new("Error").color(p.text_weak));
-                    ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
-                    ui.end_row();
-                }
-                ui.label(RichText::new("Loaded").color(p.text_weak));
-                let mut loaded = summary.tape.clone().unwrap_or_else(|| "Unknown".to_owned());
-                if !summary.products.is_empty() {
-                    loaded.push_str(&format!(" — {}", summary.products.join(", ")));
-                }
-                ui.add(egui::Label::new(loaded).wrap());
-                ui.end_row();
                 ui.label(RichText::new("Template").color(p.text_weak));
-                let target = match editor.template().media.brother_tape() {
-                    Ok(tape) => describe_spec(&tape.cassette()),
-                    Err(e) => e.to_string(),
-                };
-                ui.add(egui::Label::new(target).wrap());
+                ui.add(egui::Label::new(template_media_text(editor.template())).wrap());
                 ui.end_row();
             });
         for w in &summary.warnings {
             ui.add(egui::Label::new(RichText::new(w).small().color(p.warn)).wrap());
         }
         ui.add_space(4.0);
-        if let Some(c) = &summary.checks
-            && summary.tape_match != TapeMatch::Unknown
-        {
-            tape_legend::show(ui, c);
-            ui.add_space(4.0);
-        }
-        match &summary.tape_match {
-            TapeMatch::Match => {}
-            TapeMatch::Mismatch { switch_to, loaded } => {
-                note(ui, &p, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(switch_to).family(theme::semibold())).wrap(),
-                    );
-                    if ui
-                        .button(format!(
-                            "{}  Adapt template to loaded tape",
-                            icon::MAGIC_WAND
-                        ))
-                        .on_hover_text(if editor.inspector.scale_on_width_change {
-                            "Sets the target tape and the printer's resolution, scales the layout (Scale layout is on)"
-                        } else {
-                            "Sets the target tape and the printer's resolution; the layout keeps its size"
-                        })
-                        .clicked()
-                    {
-                        action = Some(PanelAction::AdaptTemplate(loaded.clone()));
-                        ui.close();
-                    }
-                });
+        match &summary.media {
+            MediaSummary::Tape(tape) => {
+                if let Some(a) = tape_notes(ui, editor, panel, &name, tape) {
+                    action = Some(a);
+                }
             }
-            TapeMatch::Unconfirmed(msg) => {
-                note(ui, &p, |ui| {
+            MediaSummary::Paper(paper) => match &paper.paper_match {
+                PaperMatch::NotLoaded(msg) => note(ui, &p, |ui| {
                     ui.add(egui::Label::new(RichText::new(msg).color(p.warn)).wrap());
-                });
-            }
-            TapeMatch::Unknown => {}
-        }
-        if summary.needs_confirmation
-            && summary.state_level != Level::Error
-            && ui
-                .button(format!("{}  Confirm loaded tape…", icon::SCROLL))
-                .on_hover_text("The printer reports no cassette details: pick the loaded tape")
-                .clicked()
-        {
-            let width = panel.probe().and_then(|s| s.loaded_width_mm);
-            let target = template_cassette(editor.template()).unwrap_or_default();
-            panel.confirm = Some(ConfirmTapeDialog::new(name.clone(), width, &target));
-            ui.close();
+                }),
+                PaperMatch::Refused(msg) => note(ui, &p, |ui| {
+                    ui.add(egui::Label::new(RichText::new(msg).color(p.error_text)).wrap());
+                }),
+                PaperMatch::Match { .. } | PaperMatch::Unknown => {}
+            },
         }
         ui.add_space(4.0);
         ui.separator();
-        session_rows(ui, &ctx, panel, summary);
-        ui.separator();
+        if let Some(tape) = summary.tape() {
+            session_rows(ui, &ctx, panel, tape);
+            ui.separator();
+        }
     }
     printers_list(ui, panel);
     if ui
@@ -810,6 +1007,93 @@ fn details(
         .clicked()
     {
         action = Some(PanelAction::OpenPrintDialog);
+        ui.close();
+    }
+    action
+}
+
+/// Shows the grid rows of a P-touch's loaded tape: battery, error and
+/// tape.
+fn tape_rows(ui: &mut Ui, p: &theme::Palette, tape: &TapeSummary) {
+    if let Some(b) = &tape.battery {
+        ui.label(RichText::new("Battery").color(p.text_weak));
+        ui.label(b);
+        ui.end_row();
+    }
+    if let Some(e) = &tape.extended_error {
+        ui.label(RichText::new("Error").color(p.text_weak));
+        ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
+        ui.end_row();
+    }
+    ui.label(RichText::new("Loaded").color(p.text_weak));
+    let mut loaded = tape.tape.clone().unwrap_or_else(|| "Unknown".to_owned());
+    if !tape.products.is_empty() {
+        loaded.push_str(&format!(" — {}", tape.products.join(", ")));
+    }
+    ui.add(egui::Label::new(loaded).wrap());
+    ui.end_row();
+}
+
+/// Shows the tape legend, the mismatch note with its adapt button and the
+/// tape confirmation button of a P-touch. Returns the action of a click.
+fn tape_notes(
+    ui: &mut Ui,
+    editor: &Editor,
+    panel: &mut PrinterPanel,
+    name: &str,
+    tape: &TapeSummary,
+) -> Option<PanelAction> {
+    let p = theme::current(ui);
+    let mut action = None;
+    if let Some(c) = &tape.checks
+        && tape.tape_match != TapeMatch::Unknown
+    {
+        tape_legend::show(ui, c);
+        ui.add_space(4.0);
+    }
+    match &tape.tape_match {
+        TapeMatch::Match => {}
+        TapeMatch::Mismatch { switch_to, loaded } => {
+            note(ui, &p, |ui| {
+                ui.add(egui::Label::new(RichText::new(switch_to).family(theme::semibold())).wrap());
+                if ui
+                    .button(format!(
+                        "{}  Adapt template to loaded tape",
+                        icon::MAGIC_WAND
+                    ))
+                    .on_hover_text(if editor.inspector.scale_on_width_change {
+                        "Sets the target tape and the printer's resolution, scales the layout (Scale layout is on)"
+                    } else {
+                        "Sets the target tape and the printer's resolution; the layout keeps its size"
+                    })
+                    .clicked()
+                {
+                    action = Some(PanelAction::AdaptTemplate(loaded.clone()));
+                    ui.close();
+                }
+            });
+        }
+        TapeMatch::Unconfirmed(msg) => {
+            note(ui, &p, |ui| {
+                ui.add(egui::Label::new(RichText::new(msg).color(p.warn)).wrap());
+            });
+        }
+        TapeMatch::Unknown => {}
+    }
+    let stopped = panel
+        .summary
+        .as_ref()
+        .is_some_and(|s| s.state_level == Level::Error);
+    if tape.needs_confirmation
+        && !stopped
+        && ui
+            .button(format!("{}  Confirm loaded tape…", icon::SCROLL))
+            .on_hover_text("The printer reports no cassette details: pick the loaded tape")
+            .clicked()
+    {
+        let width = panel.probe().and_then(|s| s.loaded_width_mm);
+        let target = template_cassette(editor.template()).unwrap_or_default();
+        panel.confirm = Some(ConfirmTapeDialog::new(name.to_owned(), width, &target));
         ui.close();
     }
     action
@@ -850,9 +1134,9 @@ pub fn session_text(info: &SessionInfo) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-fn session_rows(ui: &mut Ui, ctx: &egui::Context, panel: &mut PrinterPanel, summary: &Summary) {
+fn session_rows(ui: &mut Ui, ctx: &egui::Context, panel: &mut PrinterPanel, tape: &TapeSummary) {
     let p = theme::current(ui);
-    let info = summary.session.clone();
+    let info = tape.session.clone();
     match info.as_ref().and_then(session_text) {
         Some(text) => {
             ui.label(text);
@@ -903,18 +1187,18 @@ fn printers_list(ui: &mut Ui, panel: &mut PrinterPanel) {
     if let Some(e) = &panel.config_error {
         ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
     }
-    let names: Vec<(String, String)> = panel
+    let names: Vec<(String, String, PrinterKind)> = panel
         .config
         .printers
         .iter()
-        .map(|(n, e)| (n.clone(), e.uri.clone()))
+        .map(|(n, e)| (n.clone(), e.uri().to_owned(), e.kind()))
         .collect();
     if names.is_empty() {
         ui.label(RichText::new("No printers configured").color(p.text_weak));
     }
     let default = panel.config.default_printer.clone();
     let mut pick = None;
-    for (name, uri) in &names {
+    for (name, uri, kind) in &names {
         let selected = panel.selected.as_ref() == Some(name);
         let star = if default.as_ref() == Some(name) {
             format!("  {}", icon::STAR)
@@ -926,10 +1210,16 @@ fn printers_list(ui: &mut Ui, panel: &mut PrinterPanel) {
                 egui::Button::selectable(selected, format!("{name}{star}"))
                     .shortcut_text(RichText::new(short_uri(uri)).small()),
             )
-            .on_hover_text(if star.is_empty() {
-                uri.clone()
-            } else {
-                format!("{uri}\nDefault printer")
+            .on_hover_text({
+                let kind = match kind {
+                    PrinterKind::Ptouch => "P-touch",
+                    PrinterKind::Page => "Page printer",
+                };
+                if star.is_empty() {
+                    format!("{kind}: {uri}")
+                } else {
+                    format!("{kind}: {uri}\nDefault printer")
+                }
             });
         if r.clicked() {
             pick = Some(name.clone());
@@ -999,15 +1289,15 @@ fn short_uri(uri: &str) -> String {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use stripsmith_app::{CheckState, StatusReport, Target};
+    use stripsmith_app::{CheckState, PtouchTarget};
     use stripsmith_model::Color;
     use stripsmith_printer::ProbeSource;
 
     fn report(probe: Option<ProbeResult>) -> StatusUpdate {
         StatusUpdate {
             printer: "p".into(),
-            result: Ok(StatusReport {
-                target: Target {
+            result: Ok(StatusReport::Ptouch(PtouchStatus {
+                target: PtouchTarget {
                     name: "p".into(),
                     uri: "file:///tmp/x.bin".parse().unwrap(),
                     device: stripsmith_model::PT_P750W_ID.into(),
@@ -1017,9 +1307,17 @@ mod tests {
                 products: Vec::new(),
                 model: None,
                 warnings: Vec::new(),
-            }),
+            })),
             at: Instant::now(),
         }
+    }
+
+    fn evaluate_ptouch_update(
+        update: Option<&StatusUpdate>,
+        t: &Template,
+        catalogue: &[TapeProduct],
+    ) -> Summary {
+        evaluate(update, PrinterKind::Ptouch, t, catalogue)
     }
 
     #[test]
@@ -1028,22 +1326,22 @@ mod tests {
         let mut probe = ProbeResult::new(PrinterState::Idle, ProbeSource::Snmp);
         probe.loaded_tape = Some(Cassette::laminated(12.0, Color::White, Color::Black));
         probe.loaded_width_mm = Some(12.0);
-        let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
+        let s = evaluate_ptouch_update(Some(&report(Some(probe.clone()))), &t, &[]);
         assert_eq!(
-            (s.level, s.tape_match.clone()),
+            (s.level, s.tape_match().clone()),
             (Level::Ok, TapeMatch::Match)
         );
 
         // Another print width: red.
         probe.loaded_tape = Some(Cassette::laminated(9.0, Color::Yellow, Color::Black));
         probe.loaded_width_mm = Some(9.0);
-        let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
+        let s = evaluate_ptouch_update(Some(&report(Some(probe.clone()))), &t, &[]);
         assert_eq!(s.level, Level::Error);
-        let TapeMatch::Mismatch { switch_to, .. } = s.tape_match else {
+        let TapeMatch::Mismatch { switch_to, .. } = s.tape_match().clone() else {
             panic!("mismatch expected");
         };
         assert_eq!(switch_to, "Switch tape to 12 mm laminated, black on white");
-        let c = s.checks.unwrap();
+        let c = s.checks().unwrap();
         assert_eq!(
             (c.width.state, c.colour.state),
             (CheckState::Wrong, CheckState::Wrong)
@@ -1052,21 +1350,21 @@ mod tests {
         // Same width, other colour: amber.
         probe.loaded_tape = Some(Cassette::laminated(12.0, Color::Yellow, Color::Black));
         probe.loaded_width_mm = Some(12.0);
-        let s = evaluate(Some(&report(Some(probe.clone()))), &t, &[]);
+        let s = evaluate_ptouch_update(Some(&report(Some(probe.clone()))), &t, &[]);
         assert_eq!(s.level, Level::Warn);
-        assert!(matches!(s.tape_match, TapeMatch::Mismatch { .. }));
+        assert!(matches!(s.tape_match(), TapeMatch::Mismatch { .. }));
 
         probe.state = PrinterState::Stopped;
         probe.reasons = vec!["cover-open".into()];
-        let s = evaluate(Some(&report(Some(probe))), &t, &[]);
+        let s = evaluate_ptouch_update(Some(&report(Some(probe))), &t, &[]);
         assert_eq!(
             (s.level, s.state.as_str()),
             (Level::Error, "Stopped: cover open")
         );
 
-        let s = evaluate(Some(&report(None)), &t, &[]);
-        assert!(s.needs_confirmation);
-        assert_eq!(s.tape_match, TapeMatch::Unknown);
+        let s = evaluate_ptouch_update(Some(&report(None)), &t, &[]);
+        assert!(s.tape().unwrap().needs_confirmation);
+        assert_eq!(s.tape_match(), &TapeMatch::Unknown);
     }
 
     #[test]

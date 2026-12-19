@@ -8,11 +8,11 @@
 
 use std::time::Instant;
 
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, ColorImage, TextureHandle};
 use stripsmith_model::{Command, Template};
 use stripsmith_render::PreviewOptions;
 
-use crate::mapping::LabelLayout;
+use crate::mapping::{LabelLayout, preview_scale};
 use crate::resolved::Resolved;
 use crate::state::Editor;
 
@@ -75,21 +75,17 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, commands: &[Command]) ->
     let data = editor.data.selected_data();
     let profile = editor.profile();
     let label = editor.ws().render_template(&editor.doc, &template, &data);
-    let layout = label
-        .as_ref()
-        .ok()
-        .zip(profile.as_ref())
-        .and_then(|(l, p)| {
-            LabelLayout::with_length(&template, p, l.length_mm)
-                .map(|layout| (layout, Resolved::new(l.length_mm, &l.bounds)))
-        });
+    let layout = label.as_ref().ok().and_then(|l| {
+        LabelLayout::of(&template, profile.as_ref(), l.length_mm)
+            .map(|layout| (layout, Resolved::new(l.length_mm, &l.bounds)))
+    });
     let (Ok(label), Some((layout, resolved))) = (label, layout) else {
         editor.live.off = true;
         return editor.live.is_showing();
     };
     editor.live.resolved = Some(resolved);
     let img = label.preview(&PreviewOptions {
-        scale: 1.0,
+        scale: preview_scale(&template.media),
         show_printable_area: false,
         show_margins: false,
         show_bounds: false,
@@ -98,11 +94,15 @@ pub fn update(ctx: &egui::Context, editor: &mut Editor, commands: &[Command]) ->
     let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     match &mut editor.live.texture {
         Some((t, l)) => {
-            t.set(image, TextureOptions::NEAREST);
+            t.set(image, crate::canvas::texture_filter(&template.media));
             *l = layout;
         }
         None => {
-            let t = ctx.load_texture("label-live", image, TextureOptions::NEAREST);
+            let t = ctx.load_texture(
+                "label-live",
+                image,
+                crate::canvas::texture_filter(&template.media),
+            );
             editor.live.texture = Some((t, layout));
         }
     }

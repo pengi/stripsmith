@@ -1,10 +1,13 @@
 //! Renders stripsmith templates to the 1-bit print raster and to colour
 //! previews.
 //!
-//! Drawing happens at device resolution into a coverage buffer the size of
-//! the printable area (raster lines × printable pins), thresholded at 50 %
-//! and placed into a head-wide [`Bitmap`] at the tape's pin offset. The
-//! preview is produced from that bitmap, so preview equals print.
+//! Drawing happens at device resolution into a coverage buffer, thresholded
+//! at 50 % into the [`Bitmap`] the printer takes ([`RenderTarget`]). On a
+//! tape printer the buffer is the printable area (raster lines × printable
+//! pins), placed into a head-wide bitmap at the tape's pin offset. On a page
+//! printer it is the page in the design view, clipped to the area inside
+//! the margins and turned into feed order. The preview is produced from
+//! that bitmap, so preview equals print.
 //!
 //! Dots are treated as square: content renders at `dpi_y`. Profiles with
 //! `dpi_x != dpi_y` print rotated content distorted by that ratio.
@@ -32,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_model::{
     Axis, Bitmap, Bounds, Cassette, DeviceProfile, ElementKind, ElementRef, FontRef, FontSize,
-    TapeMargins, TapeMedia, TapeWidth, Template, bind, outside_printable_area,
+    ModelError, Orientation, Padding, PageMedia, TapeMargins, TapeMedia, TapeWidth, Template, bind,
+    dots_to_mm, mm_to_dots, outside_printable_area,
 };
 
 pub use facts::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
@@ -43,7 +47,7 @@ pub use resources::{MemoryResources, Resources};
 pub use text::FontSample;
 
 use facts::round2;
-use raster::{Coverage, DotBounds, to_bitmap};
+use raster::{Coverage, DotBounds, to_bitmap, to_page_bitmap};
 use text::{BoxPx, SizeRule, TextSpec, draw_sample, draw_text};
 
 /// Largest element content rasterised, in dots (about 24 mm × 3 m bounds).
@@ -65,9 +69,87 @@ impl Default for RendererOptions {
     }
 }
 
-/// Physical layout a rendered label was drawn for.
+/// Printer a template renders for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RenderTarget<'a> {
+    /// Tape printer: the profile gives the tape widths, head pins, length
+    /// limits and resolution. Takes horizontal `brother_ptouch` tape.
+    Tape(&'a DeviceProfile),
+    /// Page printer printing `dpi` dots per inch on both axes. Takes
+    /// `page` media.
+    Page { dpi: u32 },
+}
+
+impl<'a> From<&'a DeviceProfile> for RenderTarget<'a> {
+    fn from(profile: &'a DeviceProfile) -> Self {
+        RenderTarget::Tape(profile)
+    }
+}
+
+/// Resolution of the design axes: `x` along the tape, `y` across it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dpi {
+    pub x: u32,
+    pub y: u32,
+}
+
+impl Dpi {
+    fn of(profile: &DeviceProfile) -> Self {
+        Self {
+            x: profile.dpi_x,
+            y: profile.dpi_y,
+        }
+    }
+
+    fn square(dpi: u32) -> Self {
+        Self { x: dpi, y: dpi }
+    }
+
+    pub fn x_mm_to_dots(self, mm: f64) -> f64 {
+        mm_to_dots(mm, self.x)
+    }
+
+    pub fn y_mm_to_dots(self, mm: f64) -> f64 {
+        mm_to_dots(mm, self.y)
+    }
+
+    pub fn x_dots_to_mm(self, dots: f64) -> f64 {
+        dots_to_mm(dots, self.x)
+    }
+
+    pub fn y_dots_to_mm(self, dots: f64) -> f64 {
+        dots_to_mm(dots, self.y)
+    }
+}
+
+/// Physical layout a rendered label was drawn for, per [`RenderTarget`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct LabelGeometry {
+pub enum LabelGeometry {
+    Tape(TapeGeometry),
+    Page(PageGeometry),
+}
+
+impl LabelGeometry {
+    /// Returns the tape geometry; `None` for a page.
+    pub fn as_tape(&self) -> Option<&TapeGeometry> {
+        match self {
+            LabelGeometry::Tape(g) => Some(g),
+            LabelGeometry::Page(_) => None,
+        }
+    }
+
+    /// Returns the page geometry; `None` for tape.
+    pub fn as_page(&self) -> Option<&PageGeometry> {
+        match self {
+            LabelGeometry::Page(g) => Some(g),
+            LabelGeometry::Tape(_) => None,
+        }
+    }
+}
+
+/// Tape a label was drawn on and the head that prints it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TapeGeometry {
     /// Cassette of the template's tape media.
     pub cassette: Cassette,
     /// Pin table entry of the tape size.
@@ -78,11 +160,91 @@ pub struct LabelGeometry {
     pub margins: TapeMargins,
 }
 
+/// Page a label was drawn on, in the design view.
+///
+/// The bitmap holds the page in feed order, as the portrait sheet reads:
+/// line 0 is its top row, the edge the printer takes first, and pin 0 its
+/// left column. A vertical page feeds its top edge first, so lines are
+/// design rows and pins design columns. A horizontal (landscape) page feeds
+/// its left edge first: lines are design columns from the left, pins design
+/// rows from the bottom, so the design lies turned 90° clockwise on the
+/// sheet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageGeometry {
+    /// Horizontal size in the design view, mm.
+    pub width_mm: f64,
+    /// Vertical size in the design view, mm.
+    pub height_mm: f64,
+    /// Unprintable edges in the design view, mm.
+    pub margins: Padding,
+    /// Direction the page feeds in the design view.
+    pub orientation: Orientation,
+    /// Dots per inch on both axes.
+    pub dpi: u32,
+}
+
+impl PageGeometry {
+    fn new(page: &PageMedia, dpi: u32) -> Self {
+        Self {
+            width_mm: page.width,
+            height_mm: page.height,
+            margins: page.margins,
+            orientation: page.orientation(),
+            dpi,
+        }
+    }
+
+    fn dots(&self, mm: f64) -> usize {
+        mm_to_dots(mm, self.dpi).round().max(0.0) as usize
+    }
+
+    /// Returns the page size in dots in the design view (width, height).
+    pub fn size_dots(&self) -> (usize, usize) {
+        (
+            self.dots(self.width_mm).max(1),
+            self.dots(self.height_mm).max(1),
+        )
+    }
+
+    /// Returns the printable area inside the margins in dots in the design
+    /// view: left, top, right, bottom (exclusive).
+    pub fn content_dots(&self) -> (usize, usize, usize, usize) {
+        let (w, h) = self.size_dots();
+        let m = &self.margins;
+        let x0 = self.dots(m.left).min(w);
+        let y0 = self.dots(m.top).min(h);
+        let x1 = self.dots(self.width_mm - m.right).clamp(x0, w);
+        let y1 = self.dots(self.height_mm - m.bottom).clamp(y0, h);
+        (x0, y0, x1, y1)
+    }
+
+    /// Returns the bitmap size: (pins across the feed, lines along it).
+    pub fn feed_size(&self) -> (usize, usize) {
+        let (w, h) = self.size_dots();
+        match self.orientation {
+            Orientation::Vertical => (w, h),
+            Orientation::Horizontal => (h, w),
+        }
+    }
+
+    /// Returns the bitmap line and pin of design dot `x`, `y`.
+    pub fn to_feed(&self, x: usize, y: usize) -> (usize, usize) {
+        let (_, h) = self.size_dots();
+        match self.orientation {
+            Orientation::Vertical => (y, x),
+            Orientation::Horizontal => (x, (h - 1).saturating_sub(y)),
+        }
+    }
+}
+
 /// Result of [`Renderer::render`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedLabel {
-    /// Print raster: head-wide lines at device resolution, margins included.
+    /// Print raster at device resolution, margins included: head-wide
+    /// lines on tape, the whole page in feed order on a page printer (see
+    /// [`PageGeometry`]).
     pub bitmap: Bitmap,
+    /// Length along the feed in mm, margins included.
     pub length_mm: f64,
     /// Raster lines, equal to `bitmap.length()`.
     pub length_dots: usize,
@@ -133,7 +295,8 @@ impl MeasuredLabel {
 
 /// Resolved box of an element in mm, in label coordinates: `x` along the
 /// tape from the end of the leading margin, `y` across the tape from the
-/// top of the printable area.
+/// top of the printable area; on a page, from the top-left corner inside
+/// the margins.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ElementBounds {
     pub element_id: String,
@@ -142,15 +305,26 @@ pub struct ElementBounds {
 
 /// Bound template with its resolved layout and the label geometry derived
 /// from it, shared by rendering and measuring.
-struct Prepared {
+struct Prepared<'a> {
     template: Template,
-    tape_width: TapeWidth,
+    sheet: Sheet<'a>,
     length_mm: f64,
     /// Resolved box of every element in the order of [`Template::walk`].
     boxes: Vec<Bounds>,
 }
 
-impl Prepared {
+/// Printer-specific part of a [`Prepared`] label.
+enum Sheet<'a> {
+    Tape {
+        profile: &'a DeviceProfile,
+        tape_width: TapeWidth,
+    },
+    Page {
+        dpi: u32,
+    },
+}
+
+impl Prepared<'_> {
     /// Returns the resolved boxes with their element ids.
     fn element_bounds(&self) -> impl Iterator<Item = ElementBounds> + '_ {
         self.template
@@ -167,6 +341,15 @@ impl Prepared {
 /// `brother_ptouch` tape.
 fn brother_tape(t: &Template) -> Result<&TapeMedia, RenderError> {
     t.media.brother_tape().map_err(RenderError::Media)
+}
+
+/// Returns the page of `t`, which page printers take.
+fn page_media(t: &Template) -> Result<&PageMedia, RenderError> {
+    t.media
+        .as_page()
+        .ok_or(RenderError::Media(ModelError::UnsupportedPageMedia(
+            t.media.type_name(),
+        )))
 }
 
 /// Template renderer. Holds the font database and glyph cache; create one
@@ -222,13 +405,26 @@ impl Renderer {
     }
 
     /// Binds `data`, lays out the tree and computes the label length.
-    fn prepare(
+    fn prepare<'a>(
         &mut self,
         template: &Template,
         data: &Map<String, Value>,
-        profile: &DeviceProfile,
+        target: RenderTarget<'a>,
         resources: &dyn Resources,
-    ) -> Result<Prepared, RenderError> {
+    ) -> Result<Prepared<'a>, RenderError> {
+        match target {
+            RenderTarget::Tape(profile) => self.prepare_tape(template, data, profile, resources),
+            RenderTarget::Page { dpi } => self.prepare_page(template, data, dpi, resources),
+        }
+    }
+
+    fn prepare_tape<'a>(
+        &mut self,
+        template: &Template,
+        data: &Map<String, Value>,
+        profile: &'a DeviceProfile,
+        resources: &dyn Resources,
+    ) -> Result<Prepared<'a>, RenderError> {
         let tape = brother_tape(template)?;
         let cassette = tape.cassette();
         // Heat-shrink tubes and flat tape of the same nominal size differ in
@@ -243,7 +439,13 @@ impl Renderer {
         self.fonts.sync(resources);
         // The stored printable size is the design canvas; the raster keeps
         // the profile's pin count.
-        let boxes = resolve::resolve(&t, profile, tape.printable.size, &mut self.fonts);
+        let boxes = resolve::resolve(
+            &t,
+            Dpi::of(profile),
+            None,
+            tape.printable.size,
+            &mut self.fonts,
+        );
         let extent = t
             .walk()
             .zip(&boxes)
@@ -259,25 +461,65 @@ impl Renderer {
         }
         Ok(Prepared {
             template: t,
-            tape_width,
+            sheet: Sheet::Tape {
+                profile,
+                tape_width,
+            },
             length_mm,
+            boxes,
+        })
+    }
+
+    fn prepare_page(
+        &mut self,
+        template: &Template,
+        data: &Map<String, Value>,
+        dpi: u32,
+        resources: &dyn Resources,
+    ) -> Result<Prepared<'static>, RenderError> {
+        if dpi == 0 {
+            return Err(RenderError::InvalidResolution { dpi });
+        }
+        let page = page_media(template)?;
+        let inner = [Axis::X, Axis::Y].map(|axis| page.inner(axis));
+        if !inner.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err(RenderError::InvalidPageSize {
+                width_mm: page.width,
+                height_mm: page.height,
+            });
+        }
+        let t = bind(template, data)?.template;
+        self.fonts.sync(resources);
+        let boxes = resolve::resolve(
+            &t,
+            Dpi::square(dpi),
+            Some(inner[0]),
+            inner[1],
+            &mut self.fonts,
+        );
+        Ok(Prepared {
+            template: t,
+            sheet: Sheet::Page { dpi },
+            length_mm: page.outer(page.orientation().feed_axis()),
             boxes,
         })
     }
 
     /// Binds each row of `rows` into the template and returns the label
     /// length and resolved element boxes [`Renderer::render`] would use,
-    /// without drawing. Fails per row where `render` fails.
-    pub fn measure_labels(
+    /// without drawing. Fails per row where `render` fails. A page's length
+    /// is its size along the feed.
+    pub fn measure_labels<'a>(
         &mut self,
         template: &Template,
         rows: &[Map<String, Value>],
-        profile: &DeviceProfile,
+        target: impl Into<RenderTarget<'a>>,
         resources: &dyn Resources,
     ) -> Vec<Result<MeasuredLabel, RenderError>> {
+        let target = target.into();
         rows.iter()
             .map(|row| {
-                let p = self.prepare(template, row, profile, resources)?;
+                let p = self.prepare(template, row, target, resources)?;
                 Ok(MeasuredLabel {
                     length: p.length_mm,
                     bounds: p.element_bounds().collect(),
@@ -287,17 +529,34 @@ impl Renderer {
     }
 
     /// Binds `data` into the template's placeholders, lays out the tree
-    /// and renders the label for `profile`. Problems with single elements
+    /// and renders the label for `target`. Problems with single elements
     /// become issues; only media, binding and geometry failures are
-    /// errors.
-    pub fn render(
+    /// errors. Tape media need a tape target, page media a page target.
+    pub fn render<'a>(
         &mut self,
         template: &Template,
         data: &Map<String, Value>,
-        profile: &DeviceProfile,
+        target: impl Into<RenderTarget<'a>>,
         resources: &dyn Resources,
     ) -> Result<RenderedLabel, RenderError> {
-        let prepared = self.prepare(template, data, profile, resources)?;
+        let prepared = self.prepare(template, data, target.into(), resources)?;
+        match &prepared.sheet {
+            Sheet::Tape {
+                profile,
+                tape_width,
+            } => self.render_tape(template, &prepared, profile, tape_width, resources),
+            Sheet::Page { dpi } => self.render_page(template, &prepared, *dpi, resources),
+        }
+    }
+
+    fn render_tape(
+        &mut self,
+        template: &Template,
+        prepared: &Prepared<'_>,
+        profile: &DeviceProfile,
+        tape_width: &TapeWidth,
+        resources: &dyn Resources,
+    ) -> Result<RenderedLabel, RenderError> {
         let t = &prepared.template;
         let tape = brother_tape(t)?;
         let cassette = tape.cassette();
@@ -314,80 +573,125 @@ impl Renderer {
                 ),
             ));
         }
-
         let printable_h = profile.printable_height_for(&cassette);
         let content_len = tape.fixed_content_length();
-        for (n, b) in t.walk().zip(&prepared.boxes) {
-            // Validation checks boxes that do not depend on layout.
-            let e = n.element;
-            let stored = n.absolute.is_some()
-                && e.known_size(Axis::X).is_some()
-                && e.known_size(Axis::Y).is_some();
-            if stored {
-                continue;
-            }
-            if let Some(message) = outside_printable_area(e.id(), b, printable_h, content_len) {
-                issues.push(RenderIssue::new(
-                    RenderIssueCode::OutsidePrintableArea,
-                    Some(e.id()),
-                    message,
-                ));
-            }
-        }
+        check_outside(prepared, printable_h, content_len, &mut issues);
 
-        let mut canvas = Coverage::new(length_dots, prepared.tape_width.pin_count as usize);
-        let scale = Scale {
-            dots_per_mm: f64::from(profile.dpi_y) / 25.4,
-            px_per_pt: f64::from(profile.dpi_y) / 72.0,
-        };
-        let leading = tape.margins.leading;
+        let mut canvas = Coverage::new(length_dots, tape_width.pin_count as usize);
         // From the template's media, not the loaded tape, so preview and
         // print stay identical.
         let inverted_codes = preview::inverts_codes(&cassette.material);
+        let facts = self.draw_all(
+            template,
+            prepared,
+            (tape.margins.leading, 0.0),
+            Dpi::of(profile),
+            inverted_codes,
+            resources,
+            &mut canvas,
+            &mut issues,
+        );
+        Ok(RenderedLabel {
+            bitmap: to_bitmap(&canvas, tape_width, profile.head_pins as usize),
+            length_mm,
+            length_dots,
+            geometry: LabelGeometry::Tape(TapeGeometry {
+                cassette,
+                tape_width: tape_width.clone(),
+                dpi_x: profile.dpi_x,
+                dpi_y: profile.dpi_y,
+                head_pins: profile.head_pins,
+                margins: tape.margins,
+            }),
+            issues,
+            facts,
+            bounds: finite_bounds(prepared),
+        })
+    }
+
+    fn render_page(
+        &mut self,
+        template: &Template,
+        prepared: &Prepared<'_>,
+        dpi: u32,
+        resources: &dyn Resources,
+    ) -> Result<RenderedLabel, RenderError> {
+        let page = page_media(&prepared.template)?;
+        let geometry = PageGeometry::new(page, dpi);
+        let mut issues = Vec::new();
+        check_outside(
+            prepared,
+            Some(page.inner(Axis::Y)),
+            Some(page.inner(Axis::X)),
+            &mut issues,
+        );
+        let (w, h) = geometry.size_dots();
+        let mut canvas = Coverage::new(w, h);
+        let inverted_codes = preview::inverts_codes(PageMedia::material());
+        let facts = self.draw_all(
+            template,
+            prepared,
+            (page.margins.left, page.margins.top),
+            Dpi::square(dpi),
+            inverted_codes,
+            resources,
+            &mut canvas,
+            &mut issues,
+        );
+        let bitmap = to_page_bitmap(&canvas, &geometry);
+        Ok(RenderedLabel {
+            length_mm: prepared.length_mm,
+            length_dots: bitmap.length(),
+            bitmap,
+            geometry: LabelGeometry::Page(geometry),
+            issues,
+            facts,
+            bounds: finite_bounds(prepared),
+        })
+    }
+
+    /// Draws every element of the prepared template onto `canvas`, the
+    /// label origin `origin` mm (along, across) from the canvas corner, and
+    /// returns the element facts.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_all(
+        &mut self,
+        source: &Template,
+        prepared: &Prepared<'_>,
+        origin: (f64, f64),
+        dpi: Dpi,
+        inverted_codes: bool,
+        resources: &dyn Resources,
+        canvas: &mut Coverage,
+        issues: &mut Vec<RenderIssue>,
+    ) -> Vec<ElementFacts> {
+        let scale = Scale {
+            dots_per_mm: f64::from(dpi.y) / 25.4,
+            px_per_pt: f64::from(dpi.y) / 72.0,
+        };
         let mut facts = Vec::new();
-        let bounds = prepared
-            .element_bounds()
-            .filter(|b| {
-                let f = b.bounds;
-                [f.x, f.y, f.width, f.height].iter().all(|v| v.is_finite())
-            })
-            .collect();
         // Binding keeps the element tree, so the walks of the bound and the
         // source template visit the same elements in the same order.
-        for ((node, source), b) in t.walk().zip(template.walk()).zip(&prepared.boxes) {
+        let t = &prepared.template;
+        for ((node, src), b) in t.walk().zip(source.walk()).zip(&prepared.boxes) {
             let mut out = Drawn {
-                issues: &mut issues,
+                issues: &mut *issues,
                 facts: &mut facts,
             };
             self.draw_element(
                 node.element,
                 b,
-                source.element,
-                leading,
-                profile,
+                src.element,
+                origin,
+                dpi,
                 &scale,
                 inverted_codes,
                 resources,
-                &mut canvas,
+                canvas,
                 &mut out,
             );
         }
-        Ok(RenderedLabel {
-            bitmap: to_bitmap(&canvas, &prepared.tape_width, profile.head_pins as usize),
-            length_mm,
-            length_dots,
-            geometry: LabelGeometry {
-                cassette,
-                tape_width: prepared.tape_width.clone(),
-                dpi_x: profile.dpi_x,
-                dpi_y: profile.dpi_y,
-                head_pins: profile.head_pins,
-                margins: tape.margins,
-            },
-            issues,
-            facts,
-            bounds,
-        })
+        facts
     }
 
     /// Draws one bound element at `f`, its box in label coordinates;
@@ -400,8 +704,8 @@ impl Renderer {
         element: ElementRef<'_>,
         f: &Bounds,
         source: ElementRef<'_>,
-        leading_mm: f64,
-        profile: &DeviceProfile,
+        origin: (f64, f64),
+        dpi: Dpi,
         scale: &Scale,
         inverted_codes: bool,
         resources: &dyn Resources,
@@ -418,10 +722,10 @@ impl Renderer {
         let issues = &mut *out.issues;
         let id = element.id();
         let edges = [
-            profile.x_mm_to_dots(leading_mm + f.x),
-            profile.y_mm_to_dots(f.y),
-            profile.x_mm_to_dots(leading_mm + f.right()),
-            profile.y_mm_to_dots(f.bottom()),
+            dpi.x_mm_to_dots(origin.0 + f.x),
+            dpi.y_mm_to_dots(origin.1 + f.y),
+            dpi.x_mm_to_dots(origin.0 + f.right()),
+            dpi.y_mm_to_dots(origin.1 + f.bottom()),
         ];
         if !edges.iter().all(|v| v.is_finite()) {
             // Validation reports non-finite sizes and positions.
@@ -567,6 +871,44 @@ impl Renderer {
         }
         bounds.composite(&cov, canvas);
     }
+}
+
+/// Reports resolved boxes that leave the printable area: `printable_h`
+/// across, `content_len` along.
+fn check_outside(
+    prepared: &Prepared<'_>,
+    printable_h: Option<f64>,
+    content_len: Option<f64>,
+    issues: &mut Vec<RenderIssue>,
+) {
+    for (n, b) in prepared.template.walk().zip(&prepared.boxes) {
+        // Validation checks boxes that do not depend on layout.
+        let e = n.element;
+        let stored = n.absolute.is_some()
+            && e.known_size(Axis::X).is_some()
+            && e.known_size(Axis::Y).is_some();
+        if stored {
+            continue;
+        }
+        if let Some(message) = outside_printable_area(e.id(), b, printable_h, content_len) {
+            issues.push(RenderIssue::new(
+                RenderIssueCode::OutsidePrintableArea,
+                Some(e.id()),
+                message,
+            ));
+        }
+    }
+}
+
+/// Returns the resolved boxes with finite coordinates.
+fn finite_bounds(prepared: &Prepared<'_>) -> Vec<ElementBounds> {
+    prepared
+        .element_bounds()
+        .filter(|b| {
+            let f = b.bounds;
+            [f.x, f.y, f.width, f.height].iter().all(|v| v.is_finite())
+        })
+        .collect()
 }
 
 /// Issues and facts collected while drawing elements.
@@ -989,6 +1331,211 @@ mod tests {
         // Centred: quiet zone 7 modules = 21 dots plus (283 - 243) / 2 = 20.
         assert!(!out.bitmap.get(lead + 40, pin));
         assert!(out.bitmap.get(lead + 41, pin));
+    }
+
+    fn a4_page(elements: Vec<FreeChild>) -> Template {
+        let a4 = stripsmith_model::PageSize::from_pwg("iso_a4_210x297mm").unwrap();
+        let mut t = Template::new("page", Media::page(a4));
+        t.elements = elements;
+        t
+    }
+
+    fn filled(id: &str, b: Bounds) -> FreeChild {
+        el(
+            id,
+            b,
+            ElementKind::Frame(FrameProps {
+                fill: true,
+                ..FrameProps::default()
+            }),
+        )
+    }
+
+    /// Returns the inked (line, pin) dots of a bitmap.
+    fn ink(b: &Bitmap) -> Vec<(usize, usize)> {
+        (0..b.length())
+            .flat_map(|line| (0..b.width()).map(move |pin| (line, pin)))
+            .filter(|&(line, pin)| b.get(line, pin))
+            .collect()
+    }
+
+    /// A4 at 300 dpi is 2480 × 3508 dots in feed order, ink only inside the
+    /// 5 mm (59 dot) margins, element boxes relative to the content area.
+    #[test]
+    fn page_renders_whole_page_in_feed_order() {
+        let mut r = renderer();
+        let res = test_util::fixture_resources();
+        let text = ElementKind::Text(stripsmith_model::TextProps {
+            content: "Hello".into(),
+            size: FontSize::Fixed(24.0),
+            ..Default::default()
+        });
+        let qr = ElementKind::Qr(stripsmith_model::QrProps {
+            data: "page".into(),
+            ..Default::default()
+        });
+        let t = a4_page(vec![
+            el("text", Bounds::new(0.0, 0.0, 60.0, 12.0), text),
+            el("qr", Bounds::new(150.0, 237.0, 50.0, 50.0), qr),
+        ]);
+        let out = r
+            .render(&t, &Map::new(), RenderTarget::Page { dpi: 300 }, &res)
+            .unwrap();
+        assert!(out.issues.is_empty(), "{:?}", out.issues);
+        assert_eq!((out.bitmap.width(), out.bitmap.length()), (2480, 3508));
+        assert_eq!((out.length_mm, out.length_dots), (297.0, 3508));
+        let g = out.geometry.as_page().unwrap();
+        assert_eq!((g.dpi, g.orientation), (300, Orientation::Vertical));
+        assert_eq!(g.content_dots(), (59, 59, 2421, 3449));
+        assert_eq!(
+            out.bounds_of("qr"),
+            Some(Bounds::new(150.0, 237.0, 50.0, 50.0))
+        );
+        let dots = ink(&out.bitmap);
+        assert!(!dots.is_empty());
+        assert!(
+            dots.iter()
+                .all(|&(line, pin)| (59..3449).contains(&line) && (59..2421).contains(&pin)),
+            "ink in margins"
+        );
+        // Text at the top-left of the content area, the QR code at its
+        // bottom-right corner.
+        assert!(
+            dots.iter()
+                .any(|&(line, pin)| line < 59 + 142 && pin < 59 + 709)
+        );
+        assert!(
+            dots.iter()
+                .any(|&(line, pin)| line > 3449 - 591 && pin > 2421 - 591)
+        );
+
+        let m = r.measure_labels(&t, &[Map::new()], RenderTarget::Page { dpi: 300 }, &res);
+        let m = m[0].as_ref().unwrap();
+        assert_eq!(m.length, 297.0);
+        assert_eq!(m.bounds_of("qr"), out.bounds_of("qr"));
+    }
+
+    /// Content past the margins clips and is reported like tape's
+    /// printable band.
+    #[test]
+    fn page_clips_to_margins() {
+        let mut r = renderer();
+        let res = MemoryResources::default();
+        let row = FrameProps {
+            arrangement: Arrangement::Auto {
+                layout: stripsmith_model::AutoLayout::default(),
+                children: vec![stripsmith_model::AutoChild {
+                    size: Size::<stripsmith_model::SizeRule>::fixed(250.0, 10.0),
+                    node: Node::new(
+                        "wide",
+                        ElementKind::Frame(FrameProps {
+                            fill: true,
+                            ..FrameProps::default()
+                        }),
+                    ),
+                }],
+            },
+            ..FrameProps::default()
+        };
+        let t = a4_page(vec![FreeChild {
+            position: Point::new(0.0, 0.0),
+            size: Size::<stripsmith_model::FreeRule>::both(stripsmith_model::FreeRule::hug()),
+            node: Node::new("row", ElementKind::Frame(row)),
+        }]);
+        let out = r
+            .render(&t, &Map::new(), RenderTarget::Page { dpi: 300 }, &res)
+            .unwrap();
+        let outside: Vec<_> = out
+            .issues
+            .iter()
+            .filter(|i| i.code == RenderIssueCode::OutsidePrintableArea)
+            .collect();
+        assert!(!outside.is_empty(), "{:?}", out.issues);
+        let dots = ink(&out.bitmap);
+        assert!(dots.iter().any(|&(_, pin)| pin == 2420));
+        assert!(dots.iter().all(|&(_, pin)| pin < 2421));
+    }
+
+    /// A landscape page feeds its left edge first: the design lies turned
+    /// 90° clockwise on the portrait sheet.
+    #[test]
+    fn landscape_page_turns_into_portrait_feed() {
+        let mut r = renderer();
+        let res = MemoryResources::default();
+        let media = PageMedia::new(297.0, 210.0, Padding::uniform(5.0), 300);
+        let mut t = Template::new("landscape", Media::Page(media));
+        // 5 mm square at the top-left corner of the content area.
+        t.elements = vec![filled("corner", Bounds::new(0.0, 0.0, 5.0, 5.0))];
+        let out = r
+            .render(&t, &Map::new(), RenderTarget::Page { dpi: 300 }, &res)
+            .unwrap();
+        assert_eq!((out.bitmap.width(), out.bitmap.length()), (2480, 3508));
+        assert_eq!(out.length_mm, 297.0);
+        // Design x 59..118, y 59..118: lines 59..118, pins from the right.
+        let dots = ink(&out.bitmap);
+        let lines = dots.iter().map(|d| d.0);
+        let pins = dots.iter().map(|d| d.1);
+        assert_eq!((lines.clone().min(), lines.max()), (Some(59), Some(117)));
+        assert_eq!(
+            (pins.clone().min(), pins.max()),
+            (Some(2479 - 117), Some(2479 - 59))
+        );
+
+        // The preview shows the design view again.
+        let img = out.preview(&PreviewOptions {
+            scale: 0.5,
+            ..PreviewOptions::default()
+        });
+        assert_eq!(img.dimensions(), (1754, 1240));
+        let ink_px = image::Rgba([24, 24, 24, 255]);
+        assert_eq!(*img.get_pixel(44, 44), ink_px);
+        assert_eq!(
+            *img.get_pixel(1754 - 44, 44),
+            image::Rgba([255, 255, 255, 255])
+        );
+    }
+
+    #[test]
+    fn media_and_target_must_match() {
+        let mut r = renderer();
+        let res = MemoryResources::default();
+        let page = RenderTarget::Page { dpi: 300 };
+        let err = r
+            .render(&template(vec![]), &Map::new(), page, &res)
+            .unwrap_err();
+        assert!(matches!(err, RenderError::Media(_)));
+        assert_eq!(
+            err.to_string(),
+            "[media error]: Unsupported media `tape` for page printer, expected `page`"
+        );
+        let err = r
+            .render(&a4_page(vec![]), &Map::new(), &pt_p750w(), &res)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[media error]: Unsupported media `page`, expected `tape`"
+        );
+        let mut t = a4_page(vec![]);
+        t.media =
+            serde_json::from_value(serde_json::json!({"type": "label", "width": 50, "height": 30}))
+                .unwrap();
+        let m = r.measure_labels(&t, &[Map::new()], page, &res);
+        assert_eq!(
+            m[0].as_ref().unwrap_err().to_string(),
+            "[media error]: Unsupported media `label` for page printer, expected `page`"
+        );
+        let err = r
+            .render(
+                &a4_page(vec![]),
+                &Map::new(),
+                RenderTarget::Page { dpi: 0 },
+                &res,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "[render error]: Invalid resolution 0 dpi, expected positive"
+        );
     }
 
     #[test]

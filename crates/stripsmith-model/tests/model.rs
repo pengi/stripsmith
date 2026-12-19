@@ -1253,7 +1253,7 @@ fn media_validation() {
     // A resolution without pin table, as `set_media` may store.
     let mut t = sample();
     let mut media = t.media.clone();
-    media.common_mut().resolution = 300;
+    media.common_mut().unwrap().resolution = 300;
     Command::SetMedia { media }.apply(&mut t).unwrap();
     let issues = validate(&t, &p, None);
     assert!(
@@ -1304,6 +1304,63 @@ fn media_validation() {
     assert_eq!(
         issues[1].message,
         "Outside printable area: `rect-1` bottom edge at 9.80 mm, printable height 8.00 mm"
+    );
+}
+
+/// Page media validate their own dimensions and the content area, without
+/// the tape checks; tape commands refuse them.
+#[test]
+fn page_media_validation() {
+    let p = pt_p750w();
+    let mut t = sample();
+    t.elements.clear();
+    let a4 = PageSize::from_pwg("iso_a4_210x297mm").unwrap();
+    Command::SetMedia {
+        media: Media::page(a4),
+    }
+    .apply(&mut t)
+    .unwrap();
+    assert!(
+        validate(&t, &p, None).is_empty(),
+        "{:#?}",
+        validate(&t, &p, None)
+    );
+    // `update_media` switches type by merge patch, keys of the old type
+    // dropped.
+    let mut tape = sample();
+    tape.elements.clear();
+    update_media(
+        &mut tape,
+        json!({"type": "page", "width": 210, "height": 297}),
+    );
+    assert_eq!(tape.media, t.media);
+    assert!(tape_command(&t, cassette(&sample()), 180, false).is_err());
+
+    // The content area bounds stored boxes as on tape.
+    let mut far = sample();
+    far.media = t.media.clone();
+    let id = far.elements[0].node.id.clone();
+    far.elements[0].position = Point::new(195.0, 0.0);
+    let issues = validate(&far, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::OutsidePrintableArea]);
+    assert_eq!(issues[0].element_id.as_deref(), Some(id.as_str()));
+
+    let mut t = sample();
+    t.elements.clear();
+    t.media = serde_json::from_value(json!({"type": "page", "width": 100, "height": -1,
+        "margins": {"left": 60, "right": 40, "top": 0, "bottom": -2}}))
+    .unwrap();
+    let messages: Vec<String> = validate(&t, &p, None)
+        .into_iter()
+        .map(|i| i.message)
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "Invalid media margins across width: 100 mm, expected less than 100 mm",
+            "Invalid media height -1 mm, expected positive",
+            "Invalid media margin -2 mm, expected non-negative",
+        ]
     );
 }
 
