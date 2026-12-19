@@ -18,6 +18,7 @@ pub struct Harness {
 }
 
 /// Starts a server on the DejaVu fixture fonts, without system fonts.
+#[allow(dead_code)] // unused by some test crates
 pub async fn start(options: ServerOptions) -> Harness {
     let fonts =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../stripsmith-render/tests/fixtures/fonts");

@@ -332,7 +332,8 @@ enum SizeMode {
     },
 }
 
-/// Object form of a size rule in a free parent.
+/// Object form of a size rule in a free parent. Schema only: the
+/// `skip_serializing_if` conditions mirror `SizeMode`, which serializes.
 #[derive(JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(dead_code)]
@@ -341,9 +342,9 @@ enum FreeSizeMode {
     /// with a fixed module size, frames with children. Other elements act
     /// as fixed at `min`, or 0.
     Hug {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         min: Option<f64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         max: Option<f64>,
     },
 }
@@ -437,14 +438,17 @@ pub struct AutoChild {
     pub node: Node,
 }
 
-/// Element object of a free parent, as in the file.
+/// Element object of a free parent, as in the file. Only Deserialize and the
+/// schema derive from it; `skip_serializing_if` mirrors what
+/// `serialize_element` omits, because output schemas follow the serialize
+/// contract.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename = "FreeChild")]
 struct FreeChildRepr {
     /// Unique id in the whole tree, prefixed by kind (`text-1`).
     id: String,
     /// Display name for the outline.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     /// Top-left corner in mm, relative to the parent's top-left corner.
     position: Point,
@@ -460,7 +464,7 @@ struct AutoChildRepr {
     /// Unique id in the whole tree, prefixed by kind (`text-1`).
     id: String,
     /// Display name for the outline.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     size: Size<SizeRule>,
     kind: ElementKind,

@@ -751,13 +751,15 @@ impl Arrangement {
     }
 }
 
-/// Frame object as in the file.
+/// Frame object as in the file. The `skip_serializing_if` conditions mirror
+/// what the `FrameProps` serializer omits, because output schemas follow the
+/// serialize contract.
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields, rename = "FrameProps")]
 #[allow(dead_code)]
 struct FrameSchema {
     /// Outline drawn inside the box. Absent: no outline.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stroke: Option<Stroke>,
     /// Fills the box.
     #[serde(default)]
@@ -767,11 +769,11 @@ struct FrameSchema {
     corner_radius: f64,
     /// Auto layout of the children. Absent: the children carry a
     /// `position`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     layout: Option<AutoLayout>,
     /// Child elements in draw order: with `position` without `layout`,
     /// without `position` with `layout`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     children: Vec<Element>,
 }
 

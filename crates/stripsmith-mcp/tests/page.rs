@@ -709,7 +709,8 @@ async fn paper_from_page_printer() {
         .iter()
         .find(|t| t.name == "use_printer_paper")
         .unwrap();
-    let schema = tool.output_schema.as_ref().unwrap();
+    let schema = Value::Object(tool.output_schema.as_deref().unwrap().clone());
+    let validator = jsonschema::validator_for(&schema).unwrap();
 
     for label_sheet in [false, true] {
         let args = if label_sheet {
@@ -734,9 +735,11 @@ async fn paper_from_page_printer() {
                 json!({"doc": doc, "expected_revision": 0}),
             )
             .await;
-        for key in schema["required"].as_array().unwrap() {
-            assert!(used.get(key.as_str().unwrap()).is_some(), "{key}");
-        }
+        let errors: Vec<String> = validator
+            .iter_errors(&used)
+            .map(|e| format!("{e} at {}", e.instance_path()))
+            .collect();
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
         assert_eq!(used["changed"], true);
         assert_eq!(used["revision"], 1);
         assert_eq!(used["paper"]["name"], "A4");
