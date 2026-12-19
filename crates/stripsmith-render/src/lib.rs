@@ -35,12 +35,14 @@ pub mod scene;
 mod shapes;
 mod text;
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_model::{
-    Axis, Bitmap, Bounds, Cassette, DeviceProfile, FontRef, ModelError, Orientation, Padding,
-    PageMedia, TapeMargins, TapeMedia, TapeWidth, Template, bind, dots_to_mm, mm_to_dots,
+    Axis, Bitmap, BoundTemplate, Bounds, Cassette, DeviceProfile, FontRef, ModelError, Orientation,
+    Padding, PageMedia, TapeMargins, TapeMedia, TapeWidth, Template, bind, dots_to_mm, mm_to_dots,
     outside_printable_area,
 };
 
@@ -49,7 +51,9 @@ pub use fonts::{Embedding, FaceInfo, FontFamilyInfo, FontFile, FontSource};
 pub use issue::{RenderError, RenderIssue, RenderIssueCode};
 pub use preview::{Overlays, PreviewMode, PreviewOptions, color_rgb, encode_png, preview};
 pub use resources::{MemoryResources, Resources};
-pub use scene::{LabelScene, PixelRect, RasterMode, RasterScale, Rasterizer, Scene, pdf};
+pub use scene::{
+    GroupContent, LabelScene, PixelRect, RasterMode, RasterScale, Rasterizer, Scene, pdf,
+};
 pub use text::FontSample;
 
 use text::draw_sample;
@@ -290,6 +294,10 @@ pub struct MeasuredLabel {
     pub length: f64,
     /// Resolved boxes of all elements, depth-first in draw order.
     pub bounds: Vec<ElementBounds>,
+    /// Required fields the row has no value for, in field order; length and
+    /// boxes then hold for their stand-ins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 impl MeasuredLabel {
@@ -316,6 +324,10 @@ pub struct ElementBounds {
 /// from it, shared by rendering and measuring.
 struct Prepared<'a> {
     template: Template,
+    /// Required fields without a value, see [`BoundTemplate::missing`].
+    missing: Vec<String>,
+    /// Missing fields per element id, see [`BoundTemplate::incomplete`].
+    incomplete: BTreeMap<String, Vec<String>>,
     sheet: Sheet<'a>,
     length_mm: f64,
     /// Resolved box of every element in the order of [`Template::walk`].
@@ -440,7 +452,12 @@ impl Renderer {
                 device: profile.id.clone(),
             }
         })?;
-        let t = bind(template, data)?.template;
+        let BoundTemplate {
+            template: t,
+            missing,
+            incomplete,
+            ..
+        } = bind(template, data)?;
         self.fonts.sync(resources);
         // The stored printable size is the design canvas; the raster keeps
         // the profile's pin count.
@@ -466,6 +483,8 @@ impl Renderer {
         }
         Ok(Prepared {
             template: t,
+            missing,
+            incomplete,
             sheet: Sheet::Tape {
                 profile,
                 tape_width,
@@ -493,7 +512,12 @@ impl Renderer {
                 height_mm: page.height,
             });
         }
-        let t = bind(template, data)?.template;
+        let BoundTemplate {
+            template: t,
+            missing,
+            incomplete,
+            ..
+        } = bind(template, data)?;
         self.fonts.sync(resources);
         let boxes = resolve::resolve(
             &t,
@@ -504,6 +528,8 @@ impl Renderer {
         );
         Ok(Prepared {
             template: t,
+            missing,
+            incomplete,
             sheet: Sheet::Page { dpi },
             length_mm: page.outer(page.orientation().feed_axis()),
             boxes,
@@ -512,8 +538,8 @@ impl Renderer {
 
     /// Binds each row of `rows` into the template and returns the label
     /// length and resolved element boxes [`Renderer::render`] would use,
-    /// without drawing. Fails per row where `render` fails. A page's length
-    /// is its size along the feed.
+    /// without drawing. Fails per row where [`Renderer::scene`] fails. A
+    /// page's length is its size along the feed.
     pub fn measure_labels<'a>(
         &mut self,
         template: &Template,
@@ -528,15 +554,19 @@ impl Renderer {
                 Ok(MeasuredLabel {
                     length: p.length_mm,
                     bounds: p.element_bounds().collect(),
+                    missing: p.missing,
                 })
             })
             .collect()
     }
 
     /// Binds `data` into the template's placeholders, lays out the tree
-    /// and renders the label for `target`. Problems with single elements
-    /// become issues; only media, binding and geometry failures are
-    /// errors. Tape media need a tape target, page media a page target.
+    /// and renders the label as printed on `target`. Problems with single
+    /// elements become issues; media, binding and geometry failures are
+    /// errors, and so is a missing required value an element shows
+    /// ([`RenderError::MissingValue`]): [`Renderer::scene`] builds that
+    /// label for previews. Tape media need a tape target, page media a page
+    /// target.
     pub fn render<'a>(
         &mut self,
         template: &Template,
@@ -545,12 +575,20 @@ impl Renderer {
         resources: &dyn Resources,
     ) -> Result<RenderedLabel, RenderError> {
         let label = self.scene(template, data, target, resources)?;
-        Ok(label.into_rendered(&mut self.rasterizer))
+        self.rasterize(label)
+    }
+
+    /// Rasterizes the print bitmap of `label`, the second half of
+    /// [`Renderer::render`]: callers check the issues of all labels first.
+    pub fn rasterize(&mut self, label: LabelScene) -> Result<RenderedLabel, RenderError> {
+        label.into_rendered(&mut self.rasterizer)
     }
 
     /// Binds `data`, lays out the tree and builds the label's [`Scene`] for
     /// `target`, with the issues, facts and bounds [`Renderer::render`]
-    /// reports. Fails where `render` fails.
+    /// reports. A missing required value gives
+    /// [`RenderIssueCode::MissingValue`] issues and stand-ins; `render`'s
+    /// other errors fail here too.
     pub fn scene<'a>(
         &mut self,
         template: &Template,

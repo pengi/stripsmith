@@ -139,8 +139,8 @@ pub struct ApplyParams {
     /// Data row, `{field: value}`, whose layout supplies the values the
     /// commands leave out: `placements` of set_layout, ungroup and
     /// group_elements, `position` and `size` of move_to_parent, `bounds` of
-    /// auto_layout. Fields without a value use their default, else their
-    /// name for a required field.
+    /// auto_layout. Fields without a value use their default; a missing
+    /// required value counts as its placeholder text, `{{ name }}`.
     row: Option<Row>,
 }
 
@@ -348,7 +348,12 @@ pub struct MeasuredRow {
     /// margin, `y` across from the top of the printable area (the
     /// coordinates of top-level positions).
     bounds: Vec<ElementBounds>,
-    /// Why the row cannot render, e.g. a missing field value.
+    /// Required fields the row has no value for; `length` and `bounds`
+    /// then hold for their placeholder text, and the row does not print.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
+    /// Why the row cannot render, e.g. a label longer than the printer
+    /// takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -1114,7 +1119,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "Render label preview",
-        description = "Renders the label (for page media, the sheet) as a PNG image (image content) and returns its `length` in mm, pixel size (`width_px`, `height_px`), the look drawn (`mode`: `dots` shows printer dots as printed, `smooth` shows antialiased coverage at the preview scale and is the fast one for large pages; request one with `mode`, default `auto`), render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields; the document's own data rows take no part (see get_data_rows). Look at the image after edits.",
+        description = "Renders the label (for page media, the sheet) as a PNG image (image content) and returns its `length` in mm, pixel size (`width_px`, `height_px`), the look drawn (`mode`: `dots` shows printer dots as printed, `smooth` shows antialiased coverage at the preview scale and is the fast one for large pages; request one with `mode`, default `auto`), render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields; the document's own data rows take no part (see get_data_rows). A required field without a value does not stop the preview: text shows the placeholder (`{{ name }}`), codes and images stay blank, a red frame marks each affected element, and `issues` has a `missing_value` error for it; printing refuses such a row. Look at the image after edits.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {
@@ -1157,7 +1162,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "Measure label layout",
-        description = "Resolves the layout of each data row without drawing: hugged text and QR codes take their content size, fill and auto-layout frames place their children. Returns per row the label length (`length` in mm) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates: x along the feed from the end of the leading margin, y across from the top of the printable area), or `error` when the row cannot render. Same values as render_preview and printing use. For page media `length` is the sheet's long side (the feed length), and x runs across the page, y down it as in the design view.",
+        description = "Resolves the layout of each data row without drawing: hugged text and QR codes take their content size, fill and auto-layout frames place their children. Returns per row the label length (`length` in mm) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates: x along the feed from the end of the leading margin, y across from the top of the printable area), or `error` when the row cannot render. A row without a value for a required field names it in `missing`; its length and bounds hold for the placeholder text. Same values as render_preview and printing use. For page media `length` is the sheet's long side (the feed length), and x runs across the page, y down it as in the design view.",
         output_schema = schema_for_output::<MeasureOutcome>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1173,12 +1178,14 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
                         row: i + 1,
                         length: Some(m.length),
                         bounds: m.bounds,
+                        missing: m.missing,
                         error: None,
                     },
                     Err(e) => MeasuredRow {
                         row: i + 1,
                         length: None,
                         bounds: Vec::new(),
+                        missing: Vec::new(),
                         error: Some(e.to_string()),
                     },
                 })
@@ -1189,7 +1196,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "Check label template",
-        description = "Checks a document: template validation against the device and an optional loaded `tape` cassette ({size, material {type, color, text_color}}), missing assets, and a render of each data row. Returns `issues` (severity, code, element id, row) and, per data row that rendered, the resolved element sizes (`rows[].elements`, as in render_preview).",
+        description = "Checks a document: template validation against the device and an optional loaded `tape` cassette ({size, material {type, color, text_color}}), missing assets, and a render of each data row. Returns `issues` (severity, code, element id, row; `missing_value` for a required field without a value, per affected element) and, per data row that rendered, the resolved element sizes (`rows[].elements`, as in render_preview).",
         output_schema = schema_for_output::<ValidateOutcome>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]

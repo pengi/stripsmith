@@ -79,8 +79,8 @@ and, for the tape, `update_media`, `set_media` and `convert_media`. Values
 that depend on layout (`placements` of `set_layout`, `ungroup` and
 `group_elements`, `position` and `size` of `move_to_parent`, `bounds` of
 `auto_layout`) are optional: the server lays the label out for `row`
-(`{field: value}`; fields without a value use their default, else their
-name for a required field) and fills them in. Each step carries the undo label `AI: <label>`
+(`{field: value}`; fields without a value use their default, and a missing
+required value counts as its placeholder text) and fills them in. Each step carries the undo label `AI: <label>`
 (the server adds the prefix, once), or `AI edit` without one;
 `expected_revision` refuses the change with `[conflict error]` when the
 document is at another revision. `undo {doc}`,
@@ -152,6 +152,16 @@ drawing and returns its `length` and the resolved boxes of every element
 (`bounds`: `element_id` and `bounds {x, y, width, height}`, absolute mm from the end of the leading margin and the top of the
 printable area), or `error` for a row that cannot render. Hugged text and
 QR codes, and auto-layout frames, change bounds and length per row.
+
+Missing values: a field with `when_missing` `required` has no value when the
+row lacks it, or holds `null` or blank text. `render_preview` still draws the
+label: text shows the placeholder (`{{ name }}`), codes and images stay
+blank, a red frame marks each affected element, and `issues` has one
+`missing_value` error per element (without `element_id` for a field no
+element uses). `validate` reports the same issues per row.
+`measure_labels` returns the length and boxes for the placeholder text and
+names the fields in `missing`. `print_labels` and `print_auto` refuse the
+whole job, with the issues and their rows, before anything is sent.
 
 Every tool has a `title`. `open_template`, `new_template`,
 `get_template`, `apply_commands`, `show_in_editor`, `get_data_rows`,

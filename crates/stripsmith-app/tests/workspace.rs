@@ -218,7 +218,7 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
     // Scenes rasterize outside the workspace into the same labels.
     let mut rasterizer = stripsmith_render::Rasterizer::new();
     let scene = ws.template_scene(&id, &edited, &data).unwrap();
-    assert_eq!(scene.into_rendered(&mut rasterizer), label);
+    assert_eq!(scene.into_rendered(&mut rasterizer).unwrap(), label);
     let scenes = ws.label_scenes(&id, &[data.clone()]).unwrap();
     assert_eq!(scenes.len(), 1);
     assert_eq!(
@@ -226,19 +226,26 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
             .into_iter()
             .next()
             .unwrap()
-            .into_rendered(&mut rasterizer),
+            .into_rendered(&mut rasterizer)
+            .unwrap(),
         own
     );
-    assert!(ws.template_scene(&id, &edited, &Map::new()).is_err());
+    // A missing required value builds a scene for previews.
+    let partial = ws.template_scene(&id, &edited, &Map::new()).unwrap();
+    assert_eq!(partial.issues.len(), 1);
+    assert_eq!(partial.issues[0].code.as_str(), "missing_value");
 
     assert_eq!(ws.template(&id).unwrap(), &before);
     assert_eq!(ws.list()[0].revision, revision);
     assert!(!ws.list()[0].dirty);
     assert!(!ws.list()[0].can_undo);
 
-    // Missing required value fails like a document render.
+    // It has no printed form.
     let err = ws.render_template(&id, &edited, &Map::new()).unwrap_err();
-    assert!(err.to_string().contains("name"), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "[render error]: Missing value for required field `name`"
+    );
     let err = ws
         .render_template(&DocId::from("doc-9"), &edited, &data)
         .unwrap_err();
@@ -779,9 +786,60 @@ fn measure_labels_follow_hugged_text_per_row() {
         .map(|m| m.as_ref().unwrap().length)
         .collect();
     assert!(lengths[0] < lengths[1] && lengths[1] < 34.0, "{lengths:?}");
-    // No rows: one row of field defaults, which fails without a default.
+    // No rows: one row of field defaults; the required field has none, and
+    // its placeholder text stands in.
     let empty = ws.measure_labels(&id, &[]).unwrap();
-    assert!(matches!(empty.as_slice(), [Err(AppError::Render(_))]));
+    let empty = empty[0].as_ref().unwrap();
+    assert_eq!(empty.missing, ["name"]);
+    assert!(empty.length > lengths[0]);
+    let scene = ws.label_scenes(&id, &[]).unwrap().remove(0);
+    assert_eq!(scene.bounds, empty.bounds);
+    assert_eq!(scene.scene.length_mm(), empty.length);
+}
+
+#[test]
+fn validate_reports_missing_values_per_row() {
+    let mut ws = workspace();
+    let id = ws.new_document(12.0, 180, "t").unwrap();
+    let add = |name: &str| Command::AddField {
+        field: Field::new(name),
+        index: None,
+    };
+    let content = text("{{ name }}", "DejaVu Sans");
+    ws.apply(&id, vec![add("name"), add("spare"), content])
+        .unwrap();
+    let rows = [
+        data_row(json!({"name": "Ada", "spare": "x"})),
+        data_row(json!({"name": "  ", "spare": 1})),
+        data_row(json!({"name": "Alan"})),
+    ];
+    let out = ws.validate(&id, &rows, None).unwrap();
+    let issues: Vec<_> = out
+        .issues
+        .iter()
+        .map(|i| (i.code.as_str(), i.element_id.as_deref(), i.to_string()))
+        .collect();
+    let message = |f: &str, n: u32| {
+        format!("[render error]: Missing value for required field `{f}` (row {n})")
+    };
+    assert_eq!(
+        issues,
+        [
+            ("missing_value", Some("text-1"), message("name", 2)),
+            ("missing_value", None, message("spare", 3)),
+        ]
+    );
+    assert_eq!(out.rows.len(), 3);
+    // A saved bundle gets a thumbnail without data.
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("t.strip");
+    ws.save(&id, Some(&path)).unwrap();
+    assert!(
+        stripsmith_bundle::Bundle::load(&path)
+            .unwrap()
+            .thumbnail
+            .is_some()
+    );
 }
 
 fn example_path(name: &str) -> PathBuf {

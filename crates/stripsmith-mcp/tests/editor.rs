@@ -430,8 +430,8 @@ async fn data_rows_read_set_append_and_show() {
     assert_eq!(read["rows"], json!([{}]));
 
     // Rendering takes rows per call, never the document's.
-    let r = h.call("render_preview", json!({"doc": "editor"})).await;
-    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    let r = h.ok("render_preview", json!({"doc": "editor"})).await;
+    assert_eq!(r["issues"][0]["code"], "missing_value", "{r}");
     let out = h
         .ok(
             "measure_labels",

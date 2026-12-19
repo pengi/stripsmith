@@ -3,7 +3,7 @@ use stripsmith_model::Template;
 
 use super::*;
 use crate::raster::Coverage;
-use crate::{MemoryResources, RenderTarget, Renderer, RendererOptions};
+use crate::{MemoryResources, PreviewMode, RenderTarget, Renderer, RendererOptions};
 
 fn renderer() -> Renderer {
     Renderer::new(RendererOptions {
@@ -125,7 +125,7 @@ fn render_rasterizes_scene_at_design_grid() {
         .render(&t, &Map::new(), &profile, &resources())
         .unwrap();
     assert_eq!(
-        label.clone().into_rendered(&mut Rasterizer::new()),
+        label.clone().into_rendered(&mut Rasterizer::new()).unwrap(),
         rendered
     );
     let design = Rasterizer::new()
@@ -258,7 +258,7 @@ fn dot_previews_equal_rendered_preview() {
     let labels = [tape_scene(&mixed_tape()), tape_scene(&clear), page_scene()];
     let mut r = Rasterizer::new();
     for label in labels {
-        let rendered = label.clone().into_rendered(&mut Rasterizer::new());
+        let rendered = label.clone().into_rendered(&mut Rasterizer::new()).unwrap();
         for scale in [0.5, 1.0, 2.5] {
             let expected = rendered.preview(&crate::PreviewOptions {
                 scale: scale as f32,
@@ -430,5 +430,229 @@ fn zoomed_smooth_window_matches_design_grid() {
         // The design grid rounds baselines to whole dots, so text edges
         // move by up to one dot.
         assert!(off <= n * n / 20, "window at {x}, {y}: {off} dots differ");
+    }
+}
+
+/// Returns elements that use the required fields `name` and `code`, plain
+/// text that uses none, and a required field `spare` no element uses.
+fn required_fields(media: Value) -> Template {
+    let font = json!({"family": "DejaVu Sans"});
+    serde_json::from_value(json!({
+        "name": "required",
+        "media": media,
+        "fields": [{"name": "name", "when_missing": "required"},
+                   {"name": "code", "when_missing": "required"},
+                   {"name": "spare", "when_missing": "required"}],
+        "elements": [
+            {"id": "plain", "position": {"x": 1, "y": 1}, "size": {"width": 20, "height": 4},
+             "kind": {"type": "text", "content": "God Jul", "font": font, "size": 8}},
+            {"id": "to", "position": {"x": 1, "y": 5}, "size": {"width": 30, "height": 4},
+             "kind": {"type": "text", "content": "Till {{ name }}", "font": font, "size": 8}},
+            {"id": "turned", "position": {"x": 32, "y": 1}, "size": {"width": 5, "height": 8},
+             "kind": {"type": "text", "content": "{{ name }} {{ code }}", "font": font,
+                      "size": {"mode": "fit_box", "max": 8}, "rotation": 90}},
+            {"id": "ean", "position": {"x": 40, "y": 1}, "size": {"width": 8, "height": 8},
+             "kind": {"type": "barcode", "symbology": "ean13", "data": "{{ code }}"}},
+            {"id": "qr", "position": {"x": 50, "y": 1}, "size": {"width": 8, "height": 8},
+             "kind": {"type": "qr", "data": "{{ name }}"}},
+            {"id": "icon", "position": {"x": 60, "y": 1}, "size": {"width": 8, "height": 8},
+             "kind": {"type": "image", "asset": "assets/{{ name }}.svg"}}
+        ]
+    }))
+    .unwrap()
+}
+
+fn required_tape() -> Template {
+    required_fields(
+        json!({"type": "tape", "size": 12, "printable": {"size": 9.87},
+        "length": 80, "system": {"type": "brother_ptouch"}}),
+    )
+}
+
+fn required_page() -> Template {
+    required_fields(
+        json!({"type": "page", "width": 90, "height": 40, "resolution": 150,
+        "margins": {"left": 3, "right": 3, "top": 3, "bottom": 3}}),
+    )
+}
+
+/// Returns the scenes of the tape and the page with `data` bound.
+fn required_scenes(data: Value) -> [LabelScene; 2] {
+    let data: Map<String, Value> = serde_json::from_value(data).unwrap();
+    let tape = required_tape();
+    let profile = tape.reference_profile().unwrap();
+    let (mut r, res) = (renderer(), resources());
+    [
+        r.scene(&tape, &data, &profile, &res).unwrap(),
+        r.scene(
+            &required_page(),
+            &data,
+            RenderTarget::Page { dpi: 150 },
+            &res,
+        )
+        .unwrap(),
+    ]
+}
+
+#[test]
+fn missing_values_leave_stand_ins_and_one_issue_each() {
+    for label in required_scenes(json!({})) {
+        let issues: Vec<(Option<&str>, String)> = label
+            .issues
+            .iter()
+            .map(|i| (i.element_id.as_deref(), i.to_string()))
+            .collect();
+        let one = |f: &str| format!("[render error]: Missing value for required field `{f}`");
+        assert_eq!(
+            issues,
+            [
+                (Some("to"), one("name")),
+                (
+                    Some("turned"),
+                    "[render error]: Missing values for required fields `name`, `code`".to_owned()
+                ),
+                (Some("ean"), one("code")),
+                (Some("qr"), one("name")),
+                (Some("icon"), one("name")),
+                (None, one("spare")),
+            ]
+        );
+        for g in label.scene.groups() {
+            let GroupContent::Incomplete { missing, stand_in } = g.content() else {
+                assert_eq!(g.element_id(), "plain");
+                continue;
+            };
+            let text = matches!(g.element_id(), "to" | "turned");
+            assert_eq!(!stand_in.is_empty(), text, "{}", g.element_id());
+            assert!(!missing.is_empty());
+        }
+        assert_eq!(label.scene.groups().len(), 6);
+        assert_eq!(label.facts.len(), 3, "facts of text only");
+    }
+}
+
+#[test]
+fn scenes_with_stand_ins_do_not_print() {
+    let error = RenderError::MissingValue {
+        fields: vec!["name".into(), "code".into()],
+    };
+    let paper = pdf::Paper {
+        width_mm: 40.0,
+        height_mm: 90.0,
+    };
+    let [tape, page] = required_scenes(json!({"code": " "}));
+    let mut r = Rasterizer::new();
+    assert_eq!(tape.scene.bitmap(&mut r).unwrap_err(), error);
+    assert_eq!(page.scene.bitmap(&mut r).unwrap_err(), error);
+    assert_eq!(pdf::write(&[page.scene], paper).unwrap_err(), error);
+    let t = required_tape();
+    let rendered = renderer().render(
+        &t,
+        &Map::new(),
+        &t.reference_profile().unwrap(),
+        &resources(),
+    );
+    assert_eq!(rendered.unwrap_err(), error);
+
+    let [tape, page] = required_scenes(json!({"name": "arrow", "code": "590123412345"}));
+    assert!(tape.scene.bitmap(&mut r).is_ok());
+    assert!(pdf::write(&[page.scene], paper).is_ok());
+}
+
+/// Returns the preview pixels of `window`.
+fn preview_of(label: &LabelScene, scale: f64, w: PixelRect, mode: PreviewMode) -> RgbaImage {
+    let scale = RasterScale::new(scale).unwrap();
+    label
+        .scene
+        .preview(&mut Rasterizer::new(), scale, w, mode)
+        .unwrap()
+}
+
+fn whole(label: &LabelScene, scale: f64) -> PixelRect {
+    let (w, h) = label.scene.preview_size(RasterScale::new(scale).unwrap());
+    window(0, 0, w as usize, h as usize)
+}
+
+/// Every box with a missing value has a closed frame and a tinted inside,
+/// rotated elements included; the rest of the image stays the same.
+#[test]
+fn previews_highlight_missing_values() {
+    const FRAME: image::Rgba<u8> = image::Rgba([220, 20, 40, 255]);
+    for label in required_scenes(json!({})) {
+        let (canvas_w, canvas_h) = label.scene.size_dots();
+        for (mode, scale, line) in [
+            (PreviewMode::Smooth, 0.4, 1),
+            (PreviewMode::Dots, 1.0, 1),
+            (PreviewMode::Dots, 4.0, 2),
+            (PreviewMode::Smooth, 8.0, 3),
+        ] {
+            let full = whole(&label, scale);
+            let img = preview_of(&label, scale, full, mode);
+            // Tape beyond the printable band, half above and half below.
+            let page = label.scene.geometry().as_page().is_some();
+            let band = (canvas_h as f64 * scale).round();
+            let top = if page {
+                0
+            } else {
+                ((f64::from(img.height()) - band) / 2.0).round() as i64
+            };
+            let px = |dots: i64| (dots as f64 * scale).round() as i64;
+            let mut inside = vec![false; (img.width() * img.height()) as usize];
+            for g in label.scene.groups().iter() {
+                if matches!(g.content(), GroupContent::Complete(_)) {
+                    continue;
+                }
+                let b = g.bounds();
+                assert!(b.x1 <= canvas_w as i64 && b.y1 <= canvas_h as i64);
+                let (x0, x1) = (px(b.x0), px(b.x1));
+                let (y0, y1) = (top + px(b.y0), top + px(b.y1));
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let frame =
+                            x < x0 + line || x >= x1 - line || y < y0 + line || y >= y1 - line;
+                        let p = img.get_pixel(x as u32, y as u32);
+                        if frame {
+                            assert_eq!(*p, FRAME, "{} {mode:?} {scale}", g.element_id());
+                        } else {
+                            assert!(p[0] > p[1] && *p != FRAME, "{p:?}");
+                        }
+                        inside[(y * i64::from(img.width()) + x) as usize] = true;
+                    }
+                }
+            }
+            for (i, p) in img.pixels().enumerate() {
+                assert!(inside[i] || (p[0] == p[1] && p[1] == p[2]), "{p:?} outside");
+            }
+        }
+    }
+}
+
+#[test]
+fn highlight_windows_equal_crops() {
+    for label in required_scenes(json!({})) {
+        for (mode, scale) in [
+            (PreviewMode::Dots, 1.0),
+            (PreviewMode::Dots, 2.5),
+            (PreviewMode::Smooth, 0.37),
+            (PreviewMode::Smooth, 1.7),
+        ] {
+            let full = whole(&label, scale);
+            let img = preview_of(&label, scale, full, mode);
+            let (w, h) = (full.width as i64, full.height as i64);
+            for y in (-5..h).step_by(29) {
+                for x in (-3..w).step_by(61) {
+                    let part = preview_of(&label, scale, window(x, y, 61, 29), mode);
+                    for (px, py, p) in part.enumerate_pixels() {
+                        let (fx, fy) = (x + i64::from(px), y + i64::from(py));
+                        let expected = if fx < 0 || fy < 0 || fx >= w || fy >= h {
+                            image::Rgba([0; 4])
+                        } else {
+                            *img.get_pixel(fx as u32, fy as u32)
+                        };
+                        assert_eq!(*p, expected, "{fx},{fy} {mode:?} {scale}");
+                    }
+                }
+            }
+        }
     }
 }

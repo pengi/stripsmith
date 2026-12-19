@@ -74,6 +74,9 @@ every command); call render_preview to look at the result and fix issues; \
 save_template writes it. Elements are text, barcode, qr, image, frame and \
 line; a frame is a box with optional outline (`stroke` {`width`}) and \
 fill, drawn as a rectangle, and the only element that holds children; text can use `{{ field }}` placeholders filled from `data`. \
+A field with `when_missing` `required` needs a value in every printed row \
+(blank text counts as none): previews show the placeholder in a red frame \
+and a `missing_value` issue, and printing refuses the whole job. \
 Data rows: each open document has data rows beside its template, one label \
 per row. Those of the `editor` document are the rows of the editor's Data \
 panel: the user sees a change live, and the print dialog prints them. A \

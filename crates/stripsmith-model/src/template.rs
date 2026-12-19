@@ -137,7 +137,8 @@ pub enum WhenMissing {
     /// Empty text.
     #[default]
     Empty,
-    /// The row fails to bind.
+    /// Previews mark the missing value, and the row does not print. Blank
+    /// text counts as missing.
     Required,
     /// This text; previews use it as well.
     Default(String),

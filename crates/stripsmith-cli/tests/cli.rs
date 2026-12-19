@@ -172,3 +172,33 @@ fn new_then_validate() {
         assert_eq!(code(&o), 0, "{}", stderr(&o));
     }
 }
+
+/// Writes the sample with `name` required and returns its path.
+fn required_sample(dir: &TempDir) -> PathBuf {
+    let raw = std::fs::read_to_string(sample().join("template.json")).unwrap();
+    let mut t: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    t["fields"][0]["when_missing"] = "required".into();
+    let path = dir.path().join("required.json");
+    std::fs::write(&path, t.to_string()).unwrap();
+    path
+}
+
+#[test]
+fn missing_required_value_previews_and_fails_validation() {
+    const ERROR: &str = "[render error]: Missing value for required field `name`";
+    let dir = TempDir::new().unwrap();
+    let template = required_sample(&dir);
+    let out = dir.path().join("a.png");
+    let o = run(&["preview", s(&template), "-o", s(&out)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(is_png(&out));
+    assert!(stderr(&o).lines().any(|l| l == ERROR), "{}", stderr(&o));
+
+    let o = run(&["validate", s(&template)]);
+    assert_eq!(code(&o), 1);
+    assert!(stderr(&o).lines().all(|l| l == ERROR), "{}", stderr(&o));
+    let csv = dir.path().join("n.csv");
+    std::fs::write(&csv, "name\nAda\n").unwrap();
+    let o = run(&["validate", s(&template), "--data", s(&csv)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+}

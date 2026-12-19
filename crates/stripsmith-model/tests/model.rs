@@ -479,16 +479,86 @@ fn bind_is_strict() {
     );
 
     let mut t = sample();
-    t.fields[0].when_missing = WhenMissing::Required;
-    let err = bind(&t, &data(json!({"name": null}))).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "[bind error]: Missing value for required field `name`"
-    );
-
     t.fields[0].when_missing = WhenMissing::Empty;
     let bound = bind(&t, &Map::new()).unwrap();
     assert_eq!(bound.values["name"], json!(""));
+    assert!(bound.missing.is_empty() && bound.incomplete.is_empty());
+}
+
+/// Returns the sample with a required `name`, a required `n` and `content`
+/// in `text-1`.
+fn required_sample(content: &str) -> Template {
+    let mut t = sample();
+    t.fields[0].when_missing = WhenMissing::Required;
+    t.fields.push(Field::new("n"));
+    Command::UpdateElement {
+        id: "text-1".into(),
+        properties: props(json!({"content": content})),
+    }
+    .apply(&mut t)
+    .unwrap();
+    t
+}
+
+fn bound_text(bound: &stripsmith_model::BoundTemplate) -> &str {
+    match kind(&bound.template, "text-1") {
+        ElementKind::Text(p) => &p.content,
+        _ => panic!("expected text"),
+    }
+}
+
+#[test]
+fn bind_puts_stand_ins_for_missing_values() {
+    let t = required_sample("Till {{ name }}");
+    for blank in [
+        json!({}),
+        json!({"name": null}),
+        json!({"name": ""}),
+        json!({"name": " \t"}),
+    ] {
+        let row = data(blank);
+        assert_eq!(missing_fields(&t, &row), ["name", "n"]);
+        let bound = bind(&t, &row).unwrap();
+        assert_eq!(bound_text(&bound), "Till {{ name }}");
+        // `n` is missing, but no element uses it.
+        assert_eq!(bound.missing, ["name", "n"]);
+        assert_eq!(bound.incomplete["text-1"], ["name"]);
+        assert_eq!(bound.incomplete["qr-1"], ["name"]);
+        assert_eq!(bound.incomplete.len(), 2);
+    }
+    // Any value that is not blank text counts.
+    for value in [json!("Ada"), json!(0), json!(false)] {
+        let row = data(json!({"name": value, "n": 1}));
+        assert!(missing_fields(&t, &row).is_empty());
+        let bound = bind(&t, &row).unwrap();
+        assert!(bound.missing.is_empty() && bound.incomplete.is_empty());
+    }
+}
+
+#[test]
+fn bind_shows_source_where_stand_in_cannot_render() {
+    let source = "{{ name }}: {{ n - 1 }}";
+    let t = required_sample(source);
+    let bound = bind(&t, &data(json!({"name": "Ada"}))).unwrap();
+    assert_eq!(bound_text(&bound), source);
+    assert_eq!(bound.incomplete["text-1"], ["n"]);
+
+    // The same failure without a missing field stays an error.
+    let err = bind(&t, &data(json!({"name": "Ada", "n": "x"}))).unwrap_err();
+    assert!(matches!(err, ModelError::PlaceholderRender { .. }), "{err}");
+    // So do errors the values have no part in.
+    for (content, syntax) in [
+        ("{{ n }} {{ nope }}", false),
+        ("{{ n | nope }}", false),
+        ("{{ n ", true),
+    ] {
+        let err = bind(&required_sample(content), &Map::new()).unwrap_err();
+        assert_eq!(
+            matches!(err, ModelError::PlaceholderSyntax { .. }),
+            syntax,
+            "{content}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -539,13 +609,10 @@ fn validation_checks() {
     assert!(c.contains(&IssueCode::UnknownPlaceholder));
     assert!(c.contains(&IssueCode::InvalidPlaceholderSyntax));
 
-    // Required field without default.
+    // A required field is no problem of the template.
     let mut t = sample();
     t.fields[0].when_missing = WhenMissing::Required;
-    let issues = validate(&t, &p, None);
-    assert_eq!(codes(&issues), [IssueCode::RequiredFieldWithoutDefault]);
-    assert_eq!(issues[0].severity, Severity::Warning);
-    assert!(!has_errors(&issues));
+    assert_eq!(codes(&validate(&t, &p, None)), []);
 
     // Unsupported tape width.
     let mut t = sample();

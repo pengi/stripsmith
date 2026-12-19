@@ -989,3 +989,30 @@ fn warnings_before_a_failure_reach_stderr() {
     );
     assert!(e.dump_bytes().is_empty());
 }
+
+#[test]
+fn missing_required_value_refuses_print_and_auto() {
+    let env = Env::new();
+    env.add_printer();
+    let raw = std::fs::read_to_string(sample().join("template.json")).unwrap();
+    let mut t: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    t["fields"][0]["when_missing"] = "required".into();
+    let template = env.path("required.json");
+    std::fs::write(&template, t.to_string()).unwrap();
+    let data = env.path("rows.json");
+    std::fs::write(&data, r#"[{"name": "Ada"}, {"name": "  "}]"#).unwrap();
+    let error = "[render error]: Missing value for required field `name` (row 2)";
+
+    let o = env.run(&["auto", s(&template), "--data", s(&data)]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).lines().any(|l| l == error), "{}", stderr(&o));
+    assert!(!env.dump().exists(), "nothing sent");
+
+    assert_eq!(code(&env.run(&["start"])), 0);
+    let before = env.state_json();
+    let o = env.run(&["print", s(&template), "--data", s(&data)]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).lines().any(|l| l == error), "{}", stderr(&o));
+    assert!(!env.dump().exists(), "nothing sent");
+    assert_eq!(env.state_json(), before);
+}

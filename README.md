@@ -7,7 +7,7 @@ Designs and prints labels on Brother P-touch label printers. Supports the P-touc
 ![The stripsmith editor with the asset-tag example: the auto-layout frame selected, its Position & size table and Auto layout section in the inspector, and three data rows with previews of different lengths](docs/screenshots/editor.png)
 
 - Template editor with text, QR codes, barcodes, images, rectangles and lines.
-- Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON. A field's `when_missing` sets what a row without a value gets: empty text, a default, or a binding failure.
+- Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON. A field's `when_missing` sets what a row without a value gets: empty text or a default. A row that lacks a required value still shows in previews, with the affected elements marked in red, but does not print.
 - Dynamic layout: frames arrange their children in rows or columns, and text and QR codes hug their content, so each row's label length follows its data. See [docs/template_format.md](docs/template_format.md) and the `room-label` and `asset-tag` examples.
 - Live preview of every row, with warnings for QR codes that are too small to scan; on dark tape, QR codes and barcodes print inverted so they scan.
 - Target `media` picked by tape type, width and colour from the Brother tape catalogue, or searched by order code.

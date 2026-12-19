@@ -232,7 +232,7 @@ impl Rasterizer {
             content: px.content_size(),
             mode,
         };
-        self.draw_items(&group.items, place, &mut buffer);
+        self.draw_items(group.items(), place, &mut buffer);
         for v in 0..buffer.height() {
             for (u, &c) in buffer.row(v).iter().enumerate() {
                 if c != 0 {

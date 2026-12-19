@@ -32,7 +32,8 @@ pub mod validate;
 
 pub use arrange::{AutoLayoutProposal, propose_auto_layout};
 pub use binding::{
-    BoundTemplate, bind, element_placeholders, placeholders, resolve_values, template_placeholders,
+    BoundTemplate, bind, element_placeholders, missing_fields, placeholders, resolve_values,
+    template_placeholders,
 };
 pub use bitmap::Bitmap;
 pub use catalogue::{

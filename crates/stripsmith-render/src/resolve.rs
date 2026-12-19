@@ -779,8 +779,23 @@ mod tests {
             assert_eq!(m.length, out.length_mm);
             assert_eq!(m.bounds, out.bounds);
         }
-        // A row that fails to bind fails alone.
-        let mixed = [row(&[("room", "A")]), rows[0].clone()];
+        // Missing values measure as their stand-ins and draw in those boxes.
+        let partial = row(&[("room", "A"), ("shelf", " ")]);
+        let filled = row(&[
+            ("room", "A"),
+            ("rack", "{{ rack }}"),
+            ("shelf", "{{ shelf }}"),
+        ]);
+        let out = r.measure_labels(&t, &[partial.clone(), filled], &p, &res);
+        let [partial_m, filled_m] = [0, 1].map(|i| out[i].as_ref().unwrap());
+        assert_eq!(partial_m.missing, ["rack", "shelf"]);
+        assert!(filled_m.missing.is_empty());
+        assert_eq!(partial_m.bounds, filled_m.bounds);
+        assert_eq!(partial_m.length, filled_m.length);
+        let scene = r.scene(&t, &partial, &p, &res).unwrap();
+        assert_eq!(scene.bounds, partial_m.bounds);
+        // A row that cannot render fails alone.
+        let mixed = [row(&[("room", &"W".repeat(1000))]), rows[0].clone()];
         let out = r.measure_labels(&t, &mixed, &p, &res);
         assert!(out[0].is_err() && out[1].is_ok());
     }

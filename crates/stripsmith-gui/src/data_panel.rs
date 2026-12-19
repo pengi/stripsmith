@@ -23,7 +23,7 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use serde_json::Value;
 use stripsmith_app::{DataRows, DocId, Row, import_rows, read_rows};
-use stripsmith_model::{Field, Template, WhenMissing};
+use stripsmith_model::{Field, WhenMissing, missing_fields};
 
 use crate::field_drag::FieldDrag;
 use crate::preview::{PreviewImage, Region};
@@ -105,7 +105,8 @@ impl Thumb {
 pub struct Lengths {
     /// Document and revision the lengths belong to.
     of: (DocId, u64),
-    /// Length in mm by row hash, or the message of a failed measurement.
+    /// Length in mm by row hash, or the message why the row has none: a
+    /// failed measurement or a missing required value.
     by_row: HashMap<u64, Result<f64, String>>,
 }
 
@@ -227,16 +228,6 @@ pub fn refresh_lengths(editor: &mut Editor) {
             rows: todo,
         },
     );
-}
-
-/// Returns the required fields without default that `row` leaves empty;
-/// binding the row fails on them.
-pub fn missing_fields<'a>(t: &'a Template, row: &Row) -> Vec<&'a str> {
-    t.fields
-        .iter()
-        .filter(|f| f.when_missing == WhenMissing::Required && cell(row, &f.name).trim().is_empty())
-        .map(|f| f.name.as_str())
-        .collect()
 }
 
 impl DataState {
@@ -570,8 +561,7 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                         }
                         for f in &fields {
                             let mut value = cell(row, &f.name);
-                            let missing =
-                                f.when_missing == WhenMissing::Required && value.trim().is_empty();
+                            let missing = f.is_missing(row);
                             let mut edit = TextEdit::singleline(&mut value)
                                 .id_salt(("data-cell", i, &f.name))
                                 .desired_width(CELL_WIDTH);
@@ -622,8 +612,8 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
 /// Width of the length column, points.
 const LENGTH_WIDTH: f32 = 64.0;
 
-/// Shows the label length of a row, or a warning icon with the error of
-/// its measurement on hover.
+/// Shows the label length of a row, or a warning icon with the reason it
+/// has none on hover.
 fn length_cell(ui: &mut Ui, length: Option<&Result<f64, String>>, p: &theme::Palette) {
     let size = [LENGTH_WIDTH, 24.0];
     match length {
@@ -647,7 +637,7 @@ fn length_cell(ui: &mut Ui, length: Option<&Result<f64, String>>, p: &theme::Pal
 }
 
 /// Shows the page number of a row on a page template, or a warning icon
-/// with the error of its measurement on hover.
+/// with the reason it does not print on hover.
 fn page_cell(ui: &mut Ui, page: usize, length: Option<&Result<f64, String>>, p: &theme::Palette) {
     let size = [LENGTH_WIDTH, 24.0];
     match length {

@@ -66,7 +66,8 @@ impl Paper {
 }
 
 /// Writes `scenes` as a PDF document, one page per scene on `paper`.
-/// Fails for tape scenes, no scenes and a sheet without area.
+/// Fails for tape scenes, no scenes, a sheet without area, and with
+/// [`RenderError::MissingValue`] for a scene that shows stand-ins.
 pub fn write(scenes: &[Scene], paper: Paper) -> Result<Vec<u8>, RenderError> {
     if scenes.is_empty() {
         return Err(RenderError::MissingPages);
@@ -83,7 +84,7 @@ pub fn write(scenes: &[Scene], paper: Paper) -> Result<Vec<u8>, RenderError> {
     let pages = scenes
         .iter()
         .map(|s| match s.geometry() {
-            LabelGeometry::Page(g) => Ok((s, g)),
+            LabelGeometry::Page(g) => s.check_complete().map(|()| (s, g)),
             LabelGeometry::Tape(_) => Err(RenderError::TapeSceneInPdf),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -373,7 +374,7 @@ impl Writer {
         c.0.push_str("q ");
         c.transform(&group_matrix(&group.bounds));
         c.rect(0.0, 0.0, cw as f64, ch as f64, "re W n");
-        for item in &group.items {
+        for item in group.items() {
             match item {
                 Item::Glyphs(run) => self.glyphs(run, c, used),
                 Item::Path(path) => draw_path(path, c),
@@ -695,7 +696,7 @@ fn draw_modules(modules: &Modules, c: &mut Content) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{ContentRect, Modules as ModuleRects};
+    use crate::scene::{ContentRect, GroupContent, Modules as ModuleRects};
     use stripsmith_model::Padding;
 
     fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -721,14 +722,14 @@ mod tests {
                 y1: 30,
                 rotation: Rotation::R90,
             },
-            items: vec![Item::Modules(ModuleRects {
+            content: GroupContent::Complete(vec![Item::Modules(ModuleRects {
                 rects: vec![ContentRect {
                     x0: 0,
                     y0: 0,
                     x1: 5,
                     y1: 5,
                 }],
-            })],
+            })]),
         };
         Scene::new(geometry, 50.0, vec![group])
     }

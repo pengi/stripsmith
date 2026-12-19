@@ -601,15 +601,101 @@ fn data_panel_imports_rows_and_previews_selection() {
     assert_eq!(editor.preview.data(), Some(&second), "canvas renders row 2");
     assert_eq!(editor.preview.error(), None);
 
-    // Row 3 binds the default name and fails on `dept`.
+    // Row 3 takes the default name and lacks `dept`: it renders, its length
+    // cell names the field.
     h.get_by_label("Preview of row 3").click();
     h.run();
     let editor = &h.state().editor;
     assert_eq!(editor.rows().shown(), 2);
-    let err = editor.preview.error().unwrap_or_default();
-    assert!(err.contains("dept"), "{err}");
+    assert_eq!(editor.preview.error(), None);
+    assert!(editor.bounds("text-1").is_some());
+    assert_eq!(
+        editor.row_length(2),
+        Some(&Err(
+            "[render error]: Missing value for required field `dept`".to_owned()
+        ))
+    );
+    assert_eq!(editor.length_range().unwrap().2, 2, "rows with a length");
     // Rows are session data: the template stays unchanged.
     assert_eq!(undo_len(&h), 1);
+}
+
+/// Returns the sample app with the field `name` of its text and QR code
+/// required, and two rows; row 2, shown on the canvas, lacks the value.
+fn missing_name(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
+    let mut h = harness(theme);
+    let editor = &mut h.state_mut().editor;
+    assert!(editor.apply(vec![Command::UpdateField {
+        name: "name".into(),
+        properties: serde_json::from_value(json!({"when_missing": "required"})).unwrap(),
+    }]));
+    let row = |v| serde_json::from_value(v).unwrap();
+    editor.set_rows(vec![row(json!({"name": "Grace Hopper"})), row(json!({}))]);
+    editor.show_row(1);
+    // Thumbnails render a few per frame.
+    for _ in 0..4 {
+        h.run();
+    }
+    h
+}
+
+/// A row that lacks a required value shows its label: no error text, and
+/// the elements stay selectable and editable.
+#[test]
+fn canvas_shows_label_with_missing_value() {
+    const ERROR: &str = "[render error]: Missing value for required field `name`";
+    let mut h = missing_name(ThemePreference::Light);
+    let editor = &h.state().editor;
+    assert_eq!(editor.rows().shown(), 1);
+    assert_eq!(editor.preview.error(), None);
+    assert!(h.query_by_label_contains("Missing value for").is_none());
+    assert!(
+        h.query_by_label_contains("Cannot render").is_none(),
+        "thumbnails show the label"
+    );
+    h.get_by_label("Preview of row 2");
+    h.get_by_label_contains("1 missing value");
+    h.get_by_label_contains("2 issues");
+    let editor = &h.state().editor;
+    assert!(matches!(editor.row_length(0), Some(Ok(_))));
+    assert_eq!(editor.row_length(1), Some(&Err(ERROR.to_owned())));
+    assert_eq!(editor.length_range().unwrap().2, 1);
+
+    let before = position_of(&h, "text-1");
+    let center = center_of(&h, "text-1");
+    click(&mut h, center, Modifiers::NONE);
+    assert!(h.state().editor.is_selected("text-1"));
+    drag(&mut h, center, vec2(30.0, 0.0));
+    h.run();
+    assert!(position_of(&h, "text-1").x > before.x);
+    assert_eq!(h.state().editor.preview.error(), None);
+
+    // The value completes the label.
+    h.state_mut().editor.set_rows(vec![
+        serde_json::from_value(json!({"name": "Ada"})).unwrap(),
+    ]);
+    for _ in 0..4 {
+        h.run();
+    }
+    assert!(h.query_by_label_contains("missing value").is_none());
+    assert!(matches!(h.state().editor.row_length(0), Some(Ok(_))));
+}
+
+fn snapshot_missing_value(theme: ThemePreference, name: &str) {
+    let mut h = missing_name(theme);
+    h.remove_cursor();
+    h.run();
+    common::snapshot(&mut h, name);
+}
+
+#[test]
+fn snapshot_missing_value_light() {
+    snapshot_missing_value(ThemePreference::Light, "missing_value_light");
+}
+
+#[test]
+fn snapshot_missing_value_dark() {
+    snapshot_missing_value(ThemePreference::Dark, "missing_value_dark");
 }
 
 #[test]

@@ -471,6 +471,56 @@ fn refused_print_shows_mismatch_and_sends_nothing() {
     assert!(!dump_path(&dir).exists(), "no bytes written");
 }
 
+/// The dialog previews a row that lacks a required value and keeps Print
+/// disabled; a job started anyway opens no session and sends nothing.
+#[test]
+fn missing_required_value_disables_print() {
+    let Some(dir) = in_child(
+        "missing_required_value_disables_print",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let mut h = setup(&dir, 2);
+    let row = serde_json::from_value(json!({"x": " "})).unwrap();
+    h.state_mut().editor.edit_rows(|r| {
+        r.append(vec![row]);
+        Ok(())
+    });
+    h.run();
+    let warnings = |h: &Harness<'_, StripsmithApp>| h.query_all_by_label(icon::WARNING).count();
+    let before = warnings(&h);
+    open_print_dialog(&mut h);
+    let missing = "[data error]: Missing value `x` (row 3)";
+    h.get_by_label_contains(missing);
+    h.get_by_label_contains("Ready: 12 mm laminated");
+    assert_eq!(warnings(&h), before, "no preview failed");
+    assert!(
+        h.get_by_role_and_label(Role::Button, "Print")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    let editor = &h.state().editor;
+    let rows: Vec<_> = (1..).zip(editor.rows().rows().to_vec()).collect();
+    for chain in [ChainPrinting::Disabled, ChainPrinting::Enabled] {
+        let snapshot = editor
+            .ws()
+            .print_snapshot(&editor.doc, rows.clone())
+            .unwrap();
+        let mode = JobMode::Tape {
+            half_cut: true,
+            chain,
+        };
+        let report = run_job(PRINTER, snapshot, mode, true);
+        assert_eq!(report.result, JobResult::Refused);
+        assert_eq!(report.notes, [missing]);
+    }
+    let state = PrinterStore::unlocked(PRINTER).load().unwrap();
+    assert!(state.session.is_none());
+    assert!(!dump_path(&dir).exists(), "no bytes written");
+}
+
 #[test]
 fn refused_print_keeps_dialog_open_with_error_toast() {
     let Some(dir) = in_child(
@@ -535,14 +585,12 @@ fn failed_print_keeps_dialog_open_with_one_error_toast() {
     open_print_dialog(&mut h);
     print_and_wait(&mut h);
     assert!(h.state().print.open, "the dialog stays open");
-    // The notes, then one error toast.
     let t = toasts(&h);
-    assert_eq!(t.len(), 2, "{t:?}");
-    assert_eq!(t[0].0, Level::Warning, "{t:?}");
-    assert_eq!(t[1].0, Level::Error, "{t:?}");
-    assert!(t[1].1.starts_with("[io error]: Cannot open "), "{t:?}");
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].0, Level::Error, "{t:?}");
+    assert!(t[0].1.starts_with("[io error]: Cannot open "), "{t:?}");
     h.run();
-    h.get_by_label(&t[1].1);
+    h.get_by_label(&t[0].1);
 }
 
 #[test]

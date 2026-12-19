@@ -21,12 +21,12 @@ use stripsmith_model::{
 };
 use stripsmith_render::{
     ElementBounds, ElementFacts, FontFamilyInfo, FontSample, LabelScene, MeasuredLabel,
-    MemoryResources, PreviewMode, PreviewOptions, Rasterizer, RenderedLabel, Renderer,
+    MemoryResources, Overlays, PreviewMode, RasterScale, Rasterizer, RenderedLabel, Renderer,
     RendererOptions, Resources, encode_png,
 };
 
 use crate::check::{ValidateOutcome, check_template_rows};
-use crate::complete::{complete_commands, layout_row};
+use crate::complete::complete_commands;
 use crate::data::{Row, write_csv};
 use crate::error::{AppError, Failure, Result};
 use crate::issue::Issue;
@@ -171,7 +171,7 @@ pub struct ApplyOptions {
     pub expected_revision: Option<u64>,
     /// Data row whose layout fills in the layout-derived values the
     /// commands leave out (see [`crate::complete`]); absent fields take
-    /// [`layout_row`] values.
+    /// the values previews show.
     pub row: Option<Row>,
 }
 
@@ -584,15 +584,19 @@ impl Workspace {
         Ok(path)
     }
 
-    /// Renders the preview at scale 1 with field defaults; `None` when the
-    /// template does not render that way.
+    /// Draws the preview at scale 1 with field defaults, missing required
+    /// values highlighted; `None` when the template does not render that
+    /// way.
     fn thumbnail(&mut self, idx: usize) -> Option<Vec<u8>> {
-        let label = self.render_at(idx, &Map::new()).ok()?;
-        encode_png(&label.preview(&PreviewOptions {
-            scale: 1.0,
-            ..PreviewOptions::default()
-        }))
-        .ok()
+        let label = self.scene_with(idx, None, &Map::new()).ok()?;
+        let image = label.scene.preview_image(
+            &mut self.rasterizer,
+            RasterScale::DESIGN,
+            PreviewMode::Dots,
+            Overlays::default(),
+            &label.bounds,
+        );
+        encode_png(&image.ok()?).ok()
     }
 
     /// Closes a document; unsaved changes and data rows are discarded.
@@ -800,10 +804,10 @@ impl Workspace {
     }
 
     /// Returns `commands` with the layout-derived values they leave out
-    /// filled in from the document's layout for `row` (absent fields:
-    /// [`layout_row`] values), without applying them: placements of
-    /// children that leave an auto-layout frame, positions and fill sizes
-    /// of `move_to_parent`, and boxes of `auto_layout`. See
+    /// filled in from the document's layout for `row`, laid out as its
+    /// preview shows it, without applying them: placements of children that
+    /// leave an auto-layout frame, positions and fill sizes of
+    /// `move_to_parent`, and boxes of `auto_layout`. See
     /// [`crate::complete`]. [`Workspace::apply_with`] calls this itself.
     pub fn complete_commands(
         &mut self,
@@ -823,7 +827,7 @@ impl Workspace {
     ) -> Result<Vec<Command>> {
         let doc = &self.docs[idx].1;
         let template = &doc.document.template;
-        let row = layout_row(template, row);
+        let row = row.cloned().unwrap_or_default();
         let resources = Layered {
             doc: &doc.resources,
             extra: &self.extra_fonts,
@@ -1016,9 +1020,10 @@ impl Workspace {
         self.scene_with(idx, Some(template), data)
     }
 
-    /// Renders `template` with `data` bound, using the assets and embedded
-    /// fonts of document `id`. The document stays unchanged; front ends
-    /// render edits in progress (a drag) this way before applying them.
+    /// Renders `template` as printed with `data` bound, using the assets
+    /// and embedded fonts of document `id`. The document stays unchanged.
+    /// Fails for a missing required value an element shows;
+    /// [`Workspace::template_scene`] builds that label for previews.
     pub fn render_template(
         &mut self,
         id: &DocId,
@@ -1096,8 +1101,9 @@ impl Workspace {
         layout_of(self.template(id)?)
     }
 
-    /// Renders one label per row (no rows: one label with field defaults).
-    /// Render issues stay on each [`RenderedLabel`].
+    /// Renders one label per row as printed (no rows: one label with field
+    /// defaults). Render issues stay on each [`RenderedLabel`]. Fails for
+    /// a missing required value an element shows.
     pub fn render_labels(&mut self, id: &DocId, rows: &[Row]) -> Result<Vec<RenderedLabel>> {
         let idx = self.index(id)?;
         numbered(rows)
@@ -1108,8 +1114,8 @@ impl Workspace {
 
     /// Builds the scene of one label per row like
     /// [`Workspace::render_labels`] (no rows: one label with field
-    /// defaults), without rasterizing. Render issues stay on each
-    /// [`LabelScene`].
+    /// defaults), without rasterizing. Render issues, missing required
+    /// values among them, stay on each [`LabelScene`].
     pub fn label_scenes(&mut self, id: &DocId, rows: &[Row]) -> Result<Vec<LabelScene>> {
         let idx = self.index(id)?;
         numbered(rows)
@@ -1119,8 +1125,8 @@ impl Workspace {
     }
 
     /// Returns the label length and resolved element bounds of each row
-    /// (no rows: one row of field defaults) as [`Workspace::render_labels`]
-    /// would render them, without drawing. A row that cannot render fails
+    /// (no rows: one row of field defaults) as [`Workspace::label_scenes`]
+    /// lays them out, without drawing. A row that cannot render fails
     /// alone. See [`Renderer::measure_labels`] for the bounds coordinates.
     pub fn measure_labels(
         &mut self,

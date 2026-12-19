@@ -422,13 +422,39 @@ async fn measure_labels_resolves_layout_per_row() {
         assert!((f(&label["length"]) - (4.0 + 1.0 + f(&group["width"]))).abs() < 1e-9);
     }
     assert!(f(&labels[1]["length"]) > f(&labels[0]["length"]));
+    // A missing value lays out as its placeholder text.
     assert_eq!(labels[2]["row"], 3);
-    assert!(labels[2].get("length").is_none());
-    assert!(
-        labels[2]["error"].as_str().unwrap().starts_with('['),
-        "{}",
-        labels[2]["error"]
-    );
+    assert_eq!(labels[2]["missing"], json!(["x"]));
+    assert!(labels[2].get("error").is_none());
+    assert!(labels[0].get("missing").is_none());
+    assert!(f(&bounds(&labels[2], "text-1")["width"]) > 0.0);
+    let out = h
+        .ok(
+            "measure_labels",
+            json!({"doc": doc, "rows": [{"x": "{{ x }}"}]}),
+        )
+        .await;
+    assert_eq!(out["labels"][0]["length"], labels[2]["length"]);
+    assert_eq!(out["labels"][0]["bounds"], labels[2]["bounds"]);
+
+    // Its preview is an image with an issue, and validation names the row.
+    let preview = h.call("render_preview", json!({"doc": doc})).await;
+    assert_ne!(preview.is_error, Some(true), "{}", text(&preview));
+    assert!(preview.content[0].as_image().is_some());
+    let info: Value = serde_json::from_str(&text(&preview)).unwrap();
+    assert_eq!(info["length"], labels[2]["length"]);
+    let issue = json!({"severity": "error", "source": "render", "code": "missing_value",
+        "element_id": "text-1", "message": "Missing value for required field `x`"});
+    assert_eq!(info["issues"], json!([issue]));
+    let checked = h
+        .ok(
+            "validate",
+            json!({"doc": doc, "data": [{"x": "Hi"}, {"x": " "}]}),
+        )
+        .await;
+    let mut in_row = issue;
+    in_row["row"] = json!(2);
+    assert_eq!(checked["issues"], json!([in_row]));
 
     // The preview renders the same length.
     let preview = h

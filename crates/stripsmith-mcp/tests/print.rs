@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 use std::process::Command as Process;
 
-use common::{start, text_and_rect};
+use common::{start, text, text_and_rect};
 use serde_json::{Value, json};
 use stripsmith_mcp::ServerOptions;
 use stripsmith_printer::PrinterUri;
@@ -577,4 +577,65 @@ fn print_waiting_for_printer_leaves_runtime_free() {
     let (in_time, bytes) = reader.join().unwrap();
     assert!(in_time, "released by timeout");
     assert_eq!(count_jobs(&bytes), 1);
+}
+
+/// A row that lacks a required value refuses the whole job, in a session
+/// too; the reply names the field and the row.
+#[test]
+fn missing_required_value_refuses_job() {
+    let Some(dump) = child_with_probe(
+        "missing_required_value_refuses_job",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let h = start(ServerOptions {
+            allow_print: true,
+            printer: Some(uri),
+            ..ServerOptions::default()
+        })
+        .await;
+        let doc = h.ok("new_template", json!({"size": 12})).await["doc"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut commands = text_and_rect();
+        commands[0]["field"]["when_missing"] = json!("required");
+        h.ok("apply_commands", json!({"doc": doc, "commands": commands}))
+            .await;
+        let args = json!({"doc": doc, "rows": [{"x": "Ada"}, {"x": ""}]});
+        let refused = |r: rmcp::model::CallToolResult| {
+            assert_eq!(r.is_error, Some(true));
+            assert_eq!(
+                text(&r),
+                "[print error]: Refused job, nothing printed: fix the issues below"
+            );
+            let out = &r.content[1].as_text().unwrap().text;
+            let out: serde_json::Value = serde_json::from_str(out).unwrap();
+            let errors: Vec<_> = out["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|n| n["severity"] == "error")
+                .map(|n| (&n["code"], &n["message"], &n["row"]))
+                .collect();
+            assert_eq!(
+                errors,
+                [(
+                    &json!("missing_value"),
+                    &json!("Missing value for required field `x`"),
+                    &json!(2)
+                )]
+            );
+        };
+        refused(h.call("print_auto", args.clone()).await);
+        h.ok("start_session", json!({})).await;
+        let before = h.ok("printer_status", json!({})).await;
+        refused(h.call("print_labels", args).await);
+        let after = h.ok("printer_status", json!({})).await;
+        assert_eq!(after["state"], before["state"]);
+        assert!(!dump.exists(), "nothing sent");
+    });
 }

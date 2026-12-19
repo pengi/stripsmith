@@ -38,15 +38,32 @@ pub enum RenderError {
     },
     #[error("[render error]: Cannot encode PNG: {0}")]
     Png(String),
+    /// Printed output of a scene that shows stand-ins (see
+    /// [`crate::scene::GroupContent::Incomplete`]).
+    #[error("[render error]: {}", missing_value_message(fields))]
+    MissingValue { fields: Vec<String> },
     #[error("[render error]: Missing pages for PDF output")]
     MissingPages,
     #[error("[render error]: Unsupported tape scene in PDF output, expected page scene")]
     TapeSceneInPdf,
 }
 
+/// Returns the headline for missing values of the required `fields`.
+pub(crate) fn missing_value_message(fields: &[String]) -> String {
+    let plural = if fields.len() == 1 { "" } else { "s" };
+    let names: Vec<String> = fields.iter().map(|f| format!("`{f}`")).collect();
+    format!(
+        "Missing value{plural} for required field{plural} {}",
+        names.join(", ")
+    )
+}
+
 /// Stable identifier of a render issue; serialized in snake_case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RenderIssueCode {
+    /// The data row has no value for a required field; the label renders
+    /// with a stand-in and does not print.
+    MissingValue,
     /// Text does not fit its bounds and is clipped.
     TextOverflow,
     /// Requested font family is not installed or embedded.
@@ -85,6 +102,7 @@ impl RenderIssueCode {
     /// Returns the snake_case code.
     pub fn as_str(self) -> &'static str {
         match self {
+            RenderIssueCode::MissingValue => "missing_value",
             RenderIssueCode::TextOverflow => "text_overflow",
             RenderIssueCode::UnknownFontFamily => "unknown_font_family",
             RenderIssueCode::FontFaceSubstituted => "font_face_substituted",
@@ -106,7 +124,8 @@ impl RenderIssueCode {
     /// Returns the severity: errors mean the printed label lacks content.
     pub fn severity(self) -> Severity {
         match self {
-            RenderIssueCode::InvalidBarcodeData
+            RenderIssueCode::MissingValue
+            | RenderIssueCode::InvalidBarcodeData
             | RenderIssueCode::BarcodeTooSmall
             | RenderIssueCode::MissingAsset
             | RenderIssueCode::InvalidImage
@@ -143,6 +162,16 @@ pub struct RenderIssue {
 }
 
 impl RenderIssue {
+    /// Reports required `fields` without a value, which `element_id` uses
+    /// or, for `None`, no element.
+    pub(crate) fn missing_value(element_id: Option<&str>, fields: &[String]) -> Self {
+        Self::new(
+            RenderIssueCode::MissingValue,
+            element_id,
+            missing_value_message(fields),
+        )
+    }
+
     /// Returns an issue with the code's default severity.
     pub fn new(code: RenderIssueCode, element_id: Option<&str>, message: String) -> Self {
         Self {

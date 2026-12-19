@@ -206,7 +206,10 @@ mod tests {
 
     #[test]
     fn render_failure_keeps_error_text() {
-        let e = RenderError::Bind(ModelError::MissingValue("name".into()));
+        let e = RenderError::Bind(ModelError::PlaceholderSyntax {
+            element: "text-1".into(),
+            reason: "unexpected end".into(),
+        });
         let issue = Issue::render_failed(&e, Some(3));
         assert_eq!(issue.source, "bind");
         assert_eq!(issue.to_string(), format!("{e} (row 3)"));

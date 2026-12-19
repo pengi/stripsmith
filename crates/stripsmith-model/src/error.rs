@@ -73,8 +73,6 @@ pub enum ModelError {
         #[source]
         source: Box<ModelError>,
     },
-    #[error("[bind error]: Missing value for required field `{0}`")]
-    MissingValue(String),
     #[error("[bind error]: Invalid placeholder syntax in `{element}`: {reason}")]
     PlaceholderSyntax { element: String, reason: String },
     #[error("[bind error]: Cannot render placeholders in `{element}`: {reason}")]

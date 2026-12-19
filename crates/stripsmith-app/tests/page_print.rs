@@ -262,3 +262,40 @@ fn raster_page_is_unchanged() {
     );
     assert_eq!(doc.extension().unwrap(), "pwg");
 }
+
+/// A missing required value refuses the whole page job in both outputs;
+/// the printer gets no document.
+#[test]
+fn missing_required_value_refuses_pages() {
+    for output in ["vector", "raster"] {
+        let Some(eve) = EvePrinter::start(&format!("missing-{output}")) else {
+            return;
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("a4.json");
+        let mut template: serde_json::Value =
+            serde_json::from_str(&page_template(210.0, 297.0, output)).unwrap();
+        template["fields"][0]["when_missing"] = json!("required");
+        std::fs::write(&path, template.to_string()).unwrap();
+        let mut ws = workspace();
+        let id = ws.open(&path).unwrap();
+        let out = ws
+            .print(
+                &id,
+                Some(&eve.uri()),
+                &rows(&["Ada", "", " "]),
+                &opts_plain(),
+            )
+            .unwrap();
+        assert!(out.job.is_none());
+        let errors: Vec<String> = out.issues().map(ToString::to_string).collect();
+        assert_eq!(
+            errors,
+            [
+                "[render error]: Missing value for required field `name` (row 2)",
+                "[render error]: Missing value for required field `name` (row 3)",
+            ]
+        );
+        assert!(eve.documents().is_empty(), "{:?}", eve.documents());
+    }
+}

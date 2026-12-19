@@ -6,7 +6,7 @@ use serde::Serialize;
 use stripsmith_model::{Color, Material, PageMedia, mm_to_dots};
 
 use crate::issue::RenderError;
-use crate::raster::{Coverage, INK_THRESHOLD, row_to_pin};
+use crate::raster::{Coverage, DotBounds, INK_THRESHOLD, row_to_pin};
 use crate::scene::{MAX_RASTER_PIXELS, PixelRect, RasterMode, RasterScale, Rasterizer, Scene};
 use crate::{ElementBounds, LabelGeometry, PageGeometry, RenderedLabel, TapeGeometry};
 
@@ -63,6 +63,9 @@ pub struct Overlays {
 const PRINTABLE_OUTLINE: [u8; 4] = [0, 140, 255, 170];
 const MARGIN_MARK: [u8; 4] = [230, 0, 120, 190];
 const BOUNDS_OUTLINE: [u8; 4] = [0, 170, 80, 200];
+/// Frame and fill over the box of an element with missing values.
+const MISSING_FRAME: [u8; 4] = [220, 20, 40, 255];
+const MISSING_FILL: [u8; 4] = [220, 20, 40, 40];
 const CLEAR_LIGHT: [u8; 3] = [246, 246, 246];
 const CLEAR_DARK: [u8; 3] = [222, 222, 222];
 
@@ -503,6 +506,58 @@ impl Frame<'_> {
             Frame::Page(f) => (f.width, f.height),
         }
     }
+
+    /// Returns the preview pixels per printer dot across the media.
+    fn scale(&self) -> f64 {
+        match self {
+            Frame::Tape(f) => f.s,
+            Frame::Page(f) => f.s,
+        }
+    }
+
+    /// Returns the preview pixels a box in canvas dots covers: x0, y0, x1,
+    /// y1 exclusive; at least one pixel per axis. Rotation turns the
+    /// content inside the box, not the box.
+    fn pixels(&self, b: &DotBounds) -> [i64; 4] {
+        let (sx, sy, top) = match self {
+            Frame::Tape(f) => (f.sx, f.s, f.top as i64),
+            Frame::Page(f) => (f.s, f.s, 0),
+        };
+        let edge = |dots: i64, s: f64| (dots as f64 * s).round() as i64;
+        let (x0, y0) = (edge(b.x0, sx), top + edge(b.y0, sy));
+        [
+            x0,
+            y0,
+            edge(b.x1, sx).max(x0 + 1),
+            (top + edge(b.y1, sy)).max(y0 + 1),
+        ]
+    }
+}
+
+/// Returns the width in preview pixels of the highlight frame at `scale`
+/// pixels per dot: one pixel up to 2 px per dot, so thumbnails show it, and
+/// at most three, so it covers little of an enlarged element.
+fn highlight_width(scale: f64) -> i64 {
+    ((scale / 2.0).round() as i64).clamp(1, 3)
+}
+
+/// Draws the highlight of an element with missing values over its box `b`
+/// on `img`, which shows `window` of the preview image `frame`.
+fn highlight(img: &mut RgbaImage, window: PixelRect, frame: &Frame<'_>, b: &DotBounds) {
+    let [x0, y0, x1, y1] = frame.pixels(b);
+    let (w, h) = frame.size();
+    let line = highlight_width(frame.scale());
+    let end = |start: i64, len: usize| start + len as i64;
+    let xs = x0.max(window.x).max(0)..x1.min(end(window.x, window.width)).min(w.into());
+    let ys = y0.max(window.y).max(0)..y1.min(end(window.y, window.height)).min(h.into());
+    for y in ys {
+        let edge_row = y < y0 + line || y >= y1 - line;
+        for x in xs.clone() {
+            let edge = edge_row || x < x0 + line || x >= x1 - line;
+            let c = if edge { MISSING_FRAME } else { MISSING_FILL };
+            blend(img, (x - window.x) as u32, (y - window.y) as u32, c);
+        }
+    }
 }
 
 /// Returns the smallest range `start..end` that holds every value of
@@ -592,9 +647,10 @@ impl Scene {
 
     /// Draws `window` (preview pixels) of the scene's preview image at
     /// `scale` (see [`Scene::preview_size`]): the media colour, or a
-    /// checkerboard for clear tape, with the ink as `mode` says. Pixels
-    /// outside the image are transparent. Fails for windows over
-    /// [`MAX_RASTER_PIXELS`].
+    /// checkerboard for clear tape, with the ink as `mode` says. Boxes of
+    /// elements with missing values are highlighted: a red frame and a
+    /// translucent red fill. Pixels outside the image are transparent.
+    /// Fails for windows over [`MAX_RASTER_PIXELS`].
     pub fn preview(
         &self,
         rasterizer: &mut Rasterizer,
@@ -646,6 +702,9 @@ impl Scene {
                 };
                 img.put_pixel(x as u32, y as u32, colour);
             }
+        }
+        for (group, _) in self.incomplete() {
+            highlight(&mut img, window, &frame, &group.bounds());
         }
         Ok(img)
     }

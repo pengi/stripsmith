@@ -17,7 +17,7 @@ use stripsmith_printer::{
     JobMedia, Margins, PageCapabilities, page_capabilities, print_pages, print_pdf,
 };
 use stripsmith_render::pdf::{self, Paper};
-use stripsmith_render::{RenderIssue, RenderTarget, Renderer};
+use stripsmith_render::{LabelScene, RenderTarget, Renderer};
 
 use crate::error::{AppError, Result};
 use crate::issue::{Issue, Note, Warning, row_tag};
@@ -367,15 +367,33 @@ fn fit_bitmap(src: Bitmap, width: usize, length: usize) -> Bitmap {
     out
 }
 
-/// Adds render issues of one row to `notes`; returns whether none is an
-/// error.
-fn note_issues(issues: Vec<RenderIssue>, row: Option<usize>, notes: &mut Vec<Note>) -> bool {
-    let mut ok = true;
-    for issue in issues {
-        ok &= issue.severity != Severity::Error;
-        notes.push(Note::Issue(Issue::from_render(issue, row)));
+/// Builds the scene of every row for a page at `dpi` and adds the render
+/// issues to `notes`. Returns `None` when an issue is an error or the
+/// template checks before already refuse the job (`ok` false).
+fn checked_scenes(
+    input: &PrintInput<'_>,
+    dpi: u32,
+    mut ok: bool,
+    renderer: &mut Renderer,
+    notes: &mut Vec<Note>,
+) -> Result<Option<Vec<LabelScene>>> {
+    let total = input.rows.len();
+    let mut labels = Vec::with_capacity(total);
+    for (n, row) in &input.rows {
+        let label = renderer.scene(
+            input.template.as_ref(),
+            row,
+            RenderTarget::Page { dpi },
+            input.resources.as_ref(),
+        )?;
+        for issue in &label.issues {
+            ok &= issue.severity != Severity::Error;
+            let issue = Issue::from_render(issue.clone(), row_tag(*n, total));
+            notes.push(Note::Issue(issue));
+        }
+        labels.push(label);
     }
-    ok
+    Ok(ok.then_some(labels))
 }
 
 /// Validates a page template: the profile is irrelevant to page media
@@ -443,20 +461,13 @@ pub(crate) fn print_page<'a>(
     let (dpi, outcome) = match plan.output {
         PlannedOutput::Raster { dpi, .. } => {
             let (width, length) = plan.media.size_dots(dpi);
-            let mut pages = Vec::with_capacity(total);
-            for (n, row) in &input.rows {
-                let label = renderer.render(
-                    template,
-                    row,
-                    RenderTarget::Page { dpi },
-                    input.resources.as_ref(),
-                )?;
-                ok &= note_issues(label.issues, row_tag(*n, total), notes);
-                pages.push(fit_bitmap(label.bitmap, width, length));
-            }
-            if !ok {
+            let Some(labels) = checked_scenes(&input, dpi, ok, renderer, notes)? else {
                 return Ok(None);
-            }
+            };
+            let pages = labels
+                .into_iter()
+                .map(|label| Ok(fit_bitmap(renderer.rasterize(label)?.bitmap, width, length)))
+                .collect::<Result<Vec<_>>>()?;
             (
                 dpi,
                 print_pages(&target.uri, &pages, dpi, &plan.media, job_name)?,
@@ -464,20 +475,10 @@ pub(crate) fn print_page<'a>(
         }
         PlannedOutput::Vector => {
             let dpi = page.resolution;
-            let mut scenes = Vec::with_capacity(total);
-            for (n, row) in &input.rows {
-                let label = renderer.scene(
-                    template,
-                    row,
-                    RenderTarget::Page { dpi },
-                    input.resources.as_ref(),
-                )?;
-                ok &= note_issues(label.issues, row_tag(*n, total), notes);
-                scenes.push(label.scene);
-            }
-            if !ok {
+            let Some(labels) = checked_scenes(&input, dpi, ok, renderer, notes)? else {
                 return Ok(None);
-            }
+            };
+            let scenes: Vec<_> = labels.into_iter().map(|label| label.scene).collect();
             let paper = Paper {
                 width_mm: f64::from(plan.media.width) / 100.0,
                 height_mm: f64::from(plan.media.height) / 100.0,

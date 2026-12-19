@@ -11,7 +11,7 @@ use crate::media::{LabelLength, LabelMedia, Media, TapeMedia};
 use crate::placement::{Axis, Bounds, ElementRef, Point, SizeRule};
 use crate::profile::{DeviceProfile, ceil_mm, floor_mm, format_mm, resolutions};
 use crate::tape::{Cassette, TapeFamily};
-use crate::template::{Template, WhenMissing, is_valid_field_name};
+use crate::template::{Template, is_valid_field_name};
 
 /// Slack for float comparisons against the printable area, in mm. Bounds
 /// produced by `convert_media` land on the boundary up to rounding error.
@@ -69,7 +69,6 @@ pub enum IssueCode {
     InvalidFieldName,
     InvalidPlaceholderSyntax,
     UnknownPlaceholder,
-    RequiredFieldWithoutDefault,
     UnsupportedTapeWidth,
     /// Media the render and print paths do not support yet: labels,
     /// vertical tape, tape without `brother_ptouch` system, a resolution
@@ -109,7 +108,6 @@ impl IssueCode {
             IssueCode::InvalidFieldName => "invalid_field_name",
             IssueCode::InvalidPlaceholderSyntax => "invalid_placeholder_syntax",
             IssueCode::UnknownPlaceholder => "unknown_placeholder",
-            IssueCode::RequiredFieldWithoutDefault => "required_field_without_default",
             IssueCode::UnsupportedTapeWidth => "unsupported_tape_width",
             IssueCode::UnsupportedMedia => "unsupported_media",
             IssueCode::InvalidMedia => "invalid_media",
@@ -487,16 +485,6 @@ fn check_fields(c: &mut Collector, t: &Template) {
                 IssueCode::DuplicateFieldName,
                 None,
                 format!("Duplicate field name `{}`", f.name),
-            );
-        }
-        if f.when_missing == WhenMissing::Required {
-            c.warning(
-                IssueCode::RequiredFieldWithoutDefault,
-                None,
-                format!(
-                    "Missing default for required field `{}`: preview needs data",
-                    f.name
-                ),
             );
         }
     }

@@ -17,10 +17,10 @@ use stripsmith_app::{
     AppError, Completion, DocId, PageJob, PagePlan, PrintOptions, PrintOutcome, PrintSnapshot,
     PrintedJob, PrinterKind, PrinterStore, Row, TapeCheck, job_warnings, plan_page_job, tape_check,
 };
-use stripsmith_model::{PageOutput, Severity, Template, page_display_name};
+use stripsmith_model::{PageOutput, Severity, Template, missing_fields, page_display_name};
 use stripsmith_printer::error::Mm;
 
-use crate::data_panel::{missing_fields, row_hash};
+use crate::data_panel::row_hash;
 use crate::files::{dialog_frame, primary_button, secondary_button};
 use crate::preview::{PreviewImage, Region};
 use crate::preview_worker::{Job, Reply, SceneKey, Slot};
@@ -339,13 +339,24 @@ pub enum JobMode {
 /// cut, and inside an open session that job also ends the session, so no
 /// blank finish page follows. A page job prints all rows as one job.
 /// `allow_mismatch` prints despite a tape type or colour mismatch, or
-/// paper the printer reports as not loaded.
+/// paper the printer reports as not loaded. Rows with missing required
+/// values refuse the job before the printer or its session is touched.
 pub fn run_job(
     printer: &str,
     snapshot: PrintSnapshot,
     mode: JobMode,
     allow_mismatch: bool,
 ) -> JobReport {
+    let rows = snapshot.rows.iter().map(|(n, row)| (*n, row));
+    let missing = missing_values(&snapshot.template, rows);
+    if !missing.is_empty() {
+        // Before `start`, so a refused job opens no session.
+        return JobReport {
+            notes: missing,
+            result: JobResult::Refused,
+            issue_url: None,
+        };
+    }
     let mut notes = Vec::new();
     let mut started = false;
     let fail = |notes: Vec<String>, e: stripsmith_app::AppError| JobReport {
@@ -712,16 +723,25 @@ fn rows_row(ui: &mut Ui, d: &mut PrintDialog, selected: usize, rows_total: usize
     ui.end_row();
 }
 
-/// Missing required values of the rows to print, one error line each.
-fn missing_values(template: &Template, editor: &Editor, indices: &[usize]) -> Vec<String> {
-    indices
-        .iter()
-        .flat_map(|i| {
-            missing_fields(template, &editor.rows().rows()[*i])
+/// Missing required values of `rows` (row number, row), one error line
+/// each.
+fn missing_values<'a>(
+    template: &Template,
+    rows: impl IntoIterator<Item = (usize, &'a Row)>,
+) -> Vec<String> {
+    rows.into_iter()
+        .flat_map(|(n, row)| {
+            missing_fields(template, row)
                 .into_iter()
-                .map(move |f| format!("[data error]: Missing value `{f}` (row {})", i + 1))
+                .map(move |f| format!("[data error]: Missing value `{f}` (row {n})"))
         })
         .collect()
+}
+
+/// Missing required values of the rows `indices` of the data panel.
+fn missing_in_panel(template: &Template, editor: &Editor, indices: &[usize]) -> Vec<String> {
+    let rows = editor.rows().rows();
+    missing_values(template, indices.iter().map(|&i| (i + 1, &rows[i])))
 }
 
 /// Result of the paper check of a page job before printing.
@@ -811,7 +831,7 @@ fn show_page(
         d.allow_mismatch = false;
     }
     let refused = matches!(check, PaperCheck::Refused { .. });
-    let missing = missing_values(&template, editor, indices);
+    let missing = missing_in_panel(&template, editor, indices);
     let rows_total = editor.rows().count();
     let mut close = false;
     let mut print = false;
@@ -974,7 +994,7 @@ pub fn show(
     }
     let refused =
         check_error.is_some() || check.as_ref().is_some_and(|c| c.refused(d.allow_mismatch));
-    let missing = missing_values(&template, editor, &indices);
+    let missing = missing_in_panel(&template, editor, &indices);
     let rows_total = editor.rows().count();
     let mut close = false;
     let mut print = false;

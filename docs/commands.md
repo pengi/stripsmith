@@ -68,8 +68,8 @@ workspace (the editor, the MCP `apply_commands` tool, `stripsmith-app`) they
 are optional: when absent, the workspace lays the label out for a data row
 and fills them in before the command applies, so the stored inverse holds
 concrete values. The MCP tool takes the row as `row`; without it, each
-field uses its default, else its name for a required field, else empty
-text. The workspace fills in:
+field uses its default, else its placeholder text (`{{ name }}`) for a
+required field, else empty text. The workspace fills in:
 
 - `set_layout` that removes the layout: a placement per child;
 - `ungroup` of an auto-layout frame in a free parent: a placement per

@@ -3,7 +3,7 @@
 
 use stripsmith_model::{Bounds, ElementKind, ElementRef, FontSize, Template};
 
-use super::{Group, Item};
+use super::{Group, GroupContent, Item};
 use crate::facts::{ElementFacts, FactsKind, TextFacts, round2};
 use crate::fonts::FontStore;
 use crate::issue::{RenderIssue, RenderIssueCode};
@@ -36,7 +36,9 @@ struct Found<'a> {
 }
 
 /// Builds the groups of every element of the prepared template and
-/// returns them with the element facts; issues go to `issues`.
+/// returns them with the element facts; issues go to `issues`, among them
+/// one per element with missing values and one per missing field no
+/// element uses.
 pub(crate) fn build_groups(
     fonts: &mut FontStore,
     source: &Template,
@@ -64,10 +66,26 @@ pub(crate) fn build_groups(
             element: node.element,
             bounds: b,
             source: src.element,
+            missing: prepared
+                .incomplete
+                .get(node.element.id())
+                .map_or(&[], Vec::as_slice),
         };
         groups.extend(build_element(
             fonts, &element, canvas, &scale, resources, &mut found,
         ));
+    }
+    for field in &prepared.missing {
+        if !prepared
+            .incomplete
+            .values()
+            .any(|used| used.contains(field))
+        {
+            issues.push(RenderIssue::missing_value(
+                None,
+                std::slice::from_ref(field),
+            ));
+        }
     }
     (groups, facts)
 }
@@ -78,11 +96,15 @@ struct Element<'a> {
     element: ElementRef<'a>,
     bounds: &'a Bounds,
     source: ElementRef<'a>,
+    /// Missing required fields the element references; empty when it has
+    /// all values.
+    missing: &'a [String],
 }
 
-/// Builds the group of one element; `None` when it draws nothing. A frame
-/// draws only its own stroke and fill; its children are groups of their
-/// own.
+/// Builds the group of one element; `None` when it draws nothing, except
+/// that an element with missing values always has a group, which marks its
+/// box. A frame draws only its own stroke and fill; its children are
+/// groups of their own.
 fn build_element(
     fonts: &mut FontStore,
     e: &Element<'_>,
@@ -99,8 +121,11 @@ fn build_element(
         // Invisible: nothing to draw, so no size limit applies either.
         return None;
     }
-    let issues = &mut *out.issues;
     let id = element.id();
+    if !e.missing.is_empty() {
+        out.issues
+            .push(RenderIssue::missing_value(Some(id), e.missing));
+    }
     let (origin, dpi, f) = (canvas.origin, canvas.dpi, e.bounds);
     let edges = [
         dpi.x_mm_to_dots(origin.0 + f.x),
@@ -119,9 +144,49 @@ fn build_element(
         y1: edges[3].round() as i64,
         rotation: element.node().rotation(),
     };
+    let content = if e.missing.is_empty() {
+        let items = build_items(fonts, e, bounds, canvas, scale, resources, out);
+        if items.is_empty() {
+            return None;
+        }
+        GroupContent::Complete(items)
+    } else {
+        let stand_in = match element.kind() {
+            ElementKind::Text(_) => build_items(fonts, e, bounds, canvas, scale, resources, out),
+            // A code of stand-in text would scan as real content, and no
+            // asset has its name.
+            _ => Vec::new(),
+        };
+        GroupContent::Incomplete {
+            missing: e.missing.to_vec(),
+            stand_in,
+        }
+    };
+    Some(Group {
+        element_id: id.to_owned(),
+        bounds,
+        content,
+    })
+}
+
+/// Builds the items of one element in its box; empty when it draws
+/// nothing.
+fn build_items(
+    fonts: &mut FontStore,
+    e: &Element<'_>,
+    bounds: DotBounds,
+    canvas: &Canvas,
+    scale: &Scale,
+    resources: &dyn Resources,
+    out: &mut Found<'_>,
+) -> Vec<Item> {
+    let element = e.element;
+    let id = element.id();
+    let issues = &mut *out.issues;
+    let mut items = Vec::new();
     let (cw, ch) = bounds.content_size();
     if cw == 0 || ch == 0 {
-        return None;
+        return items;
     }
     if cw.saturating_mul(ch) > MAX_CONTENT_DOTS {
         issues.push(RenderIssue::new(
@@ -131,9 +196,8 @@ fn build_element(
                 "Invalid size of `{id}`: {cw} x {ch} dots, expected at most {MAX_CONTENT_DOTS} dots"
             ),
         ));
-        return None;
+        return items;
     }
-    let mut items = Vec::new();
     let push = |issues: &mut Vec<RenderIssue>, (code, msg): (RenderIssueCode, String)| {
         issues.push(RenderIssue::new(code, Some(id), msg));
     };
@@ -239,7 +303,7 @@ fn build_element(
             // An empty path, typically an optional field left blank,
             // means no image, as empty content means no text.
             if p.asset.trim().is_empty() {
-                return None;
+                return items;
             }
             let result = match resources.asset(&p.asset) {
                 Some(data) => picture::image_item(p, data, cw, ch, id),
@@ -263,11 +327,7 @@ fn build_element(
             items.extend(shapes::line(cw, ch, p, scale.dots_per_mm).map(Item::Path));
         }
     }
-    (!items.is_empty()).then(|| Group {
-        element_id: id.to_owned(),
-        bounds,
-        items,
-    })
+    items
 }
 
 /// Names the resolved path and, when a placeholder produced it, the

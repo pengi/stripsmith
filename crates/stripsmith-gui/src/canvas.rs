@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 use stripsmith_app::{DocId, ElementFacts, Issue, Row};
 use stripsmith_model::{Bounds, Media, Severity};
+use stripsmith_render::RenderIssueCode;
 
 use crate::auto_layout::{self, Preview};
 use crate::canvas_text::{self, TextSession};
@@ -671,8 +672,16 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
         };
         let r = mapping.bounds_rect(&b);
         if editor.preview.has_error(id) {
-            // Outside the bounds, so a selection outline stays visible.
-            bounds_stroke(painter, r.expand(2.0), error);
+            // The preview image itself frames an element with missing values.
+            let framed = editor
+                .preview
+                .issues_of(id)
+                .filter(|i| i.severity == Severity::Error)
+                .all(|i| i.code == RenderIssueCode::MissingValue.as_str());
+            if !framed {
+                // Outside the bounds, so a selection outline stays visible.
+                bounds_stroke(painter, r.expand(2.0), error);
+            }
         } else if !editor.is_selected(id) && !context.iter().any(|c| c == id) {
             bounds_stroke(painter, r, thin);
         }

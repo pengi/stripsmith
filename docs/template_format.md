@@ -241,7 +241,19 @@ Attributes checked against the loaded media at print time.
 |-----|---------|---------|
 | `name` | required | Identifier in placeholders: letters, digits and `_`, not starting with a digit. |
 | `description` | `""` | Note on the field, such as the values it takes. |
-| `when_missing` | `"empty"` | Value when a data row has none: `"empty"` (empty text), `"required"` (the row fails to bind), or `{"default": "<text>"}`. Previews use the default when there is one. |
+| `when_missing` | `"empty"` | Value when a data row has none: `"empty"` (empty text), `"required"` (the row does not print, see below), or `{"default": "<text>"}`. Previews use the default when there is one. |
+
+A required field has no value when the row lacks it, or holds `null`, empty
+text or only white space. Such a row renders but does not print:
+
+- Text shows the placeholder, `{{ room }}`, in place of the value, and its
+  source where a filter or operator cannot take text. Barcodes, QR codes and
+  images stay blank.
+- Previews draw a red frame with a light red fill over the box of each
+  affected element.
+- Rendering and validation report a `missing_value` error per affected
+  element.
+- A print job with such a row is refused as a whole, before anything is sent.
 
 Older files may contain a `label` in a field. Reading ignores it; saving
 does not write it.

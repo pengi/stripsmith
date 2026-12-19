@@ -26,8 +26,9 @@ pub struct RowFacts {
 }
 
 /// Checks a template: model validation against `target` and, on tape, the
-/// loaded tape, then missing assets, then a render of each data row. A row
-/// that fails to render becomes an error issue naming the row.
+/// loaded tape, then missing assets, then each data row as rendered. A
+/// missing required value gives an error issue; a row that fails to render
+/// becomes one naming the row.
 pub fn check_template(
     renderer: &mut Renderer,
     template: &Template,
@@ -67,7 +68,7 @@ pub fn check_template_rows(
     out.issues
         .extend(missing_assets.iter().map(|p| Issue::missing_asset(p)));
     for (n, row) in rows {
-        match renderer.render(template, row, target.render_target(), resources) {
+        match renderer.scene(template, row, target.render_target(), resources) {
             Ok(label) => {
                 out.issues.extend(
                     label

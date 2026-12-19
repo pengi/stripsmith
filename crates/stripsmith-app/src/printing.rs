@@ -1234,7 +1234,8 @@ fn push_warnings(notes: &mut Vec<Note>, warnings: Vec<Warning>) {
     notes.extend(warnings.into_iter().map(Note::Warning));
 }
 
-/// Renders and checks all rows. Returns `None` when issues refuse the job.
+/// Checks all rows and renders them once none refuses the job. Returns
+/// `None` when issues refuse it.
 fn prepare(
     input: PrintInput<'_>,
     printer: &mut BrotherPt,
@@ -1272,9 +1273,9 @@ fn prepare(
         notes.push(Note::Issue(Issue::missing_asset(path)));
     }
     let total = input.rows.len();
-    let mut rendered = Vec::with_capacity(total);
+    let mut labels = Vec::with_capacity(total);
     for (n, row) in &input.rows {
-        let label = renderer.render(&template, row, &profile, input.resources.as_ref())?;
+        let label = renderer.scene(&template, row, &profile, input.resources.as_ref())?;
         for issue in &label.issues {
             ok &= issue.severity != Severity::Error;
             notes.push(Note::Issue(Issue::from_render(
@@ -1282,7 +1283,7 @@ fn prepare(
                 row_tag(*n, total),
             )));
         }
-        rendered.push(label);
+        labels.push(label);
     }
     let issues: Vec<Issue> = validate(&template, &profile, Some(&loaded))
         .into_iter()
@@ -1296,6 +1297,10 @@ fn prepare(
     if refused {
         return Ok(None);
     }
+    let rendered = labels
+        .into_iter()
+        .map(|label| renderer.rasterize(label))
+        .collect::<std::result::Result<_, _>>()?;
     Ok(Some(Prepared {
         rendered,
         template,

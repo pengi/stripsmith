@@ -23,36 +23,16 @@ use std::collections::HashMap;
 
 use stripsmith_model::{
     Arrangement, Axis, Bounds, ChildBounds, Command, ElementKind, ElementRef, FreeRule, Placement,
-    Point, Size, SizeRule, Template, WhenMissing,
+    Point, Size, SizeRule, Template,
 };
 use stripsmith_render::MeasuredLabel;
 
-use crate::data::Row;
 use crate::error::Result;
 
 /// Rounds to 1e-6 mm: differences of resolved boxes carry float tails that
 /// would otherwise end up in the template.
 fn micro(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
-}
-
-/// Returns the row the layout of filled-in values uses: `row`, completed by
-/// each field's default, else its name for a required field, else nothing
-/// (empty text).
-pub fn layout_row(template: &Template, row: Option<&Row>) -> Row {
-    let mut out = row.cloned().unwrap_or_default();
-    for f in &template.fields {
-        if out.get(&f.name).is_some_and(|v| !v.is_null()) {
-            continue;
-        }
-        let value = match &f.when_missing {
-            WhenMissing::Default(v) => v.clone(),
-            WhenMissing::Required => f.name.clone(),
-            WhenMissing::Empty => continue,
-        };
-        out.insert(f.name.clone(), value.into());
-    }
-    out
 }
 
 /// Resolved boxes of one laid-out state of a template, in label

@@ -20,10 +20,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage, Pos2, Rect, pos2, vec2};
-use stripsmith_app::{DocId, ElementFacts, Issue, LabelScene, Row, template_target};
+use stripsmith_app::{DocId, ElementFacts, Issue, LabelScene, MeasuredLabel, Row, template_target};
 use stripsmith_mcp::SharedWorkspace;
 use stripsmith_model::{Media, Template};
-use stripsmith_render::{PixelRect, RasterScale, Rasterizer, Scene};
+use stripsmith_render::{PixelRect, RasterScale, Rasterizer, RenderError, Scene};
 
 use crate::data_panel::row_hash;
 use crate::preview::{Look, PreviewImage, Region};
@@ -148,7 +148,9 @@ pub enum Reply {
         scene: Arc<SceneInfo>,
         image: Option<Result<PreviewImage, String>>,
     },
-    /// Lengths of a measure job by row hash, for `revision`.
+    /// Lengths of a measure job by row hash, for `revision`; the message
+    /// why for a row without one: it cannot render, or its length depends
+    /// on a missing required value.
     Measured {
         doc: DocId,
         revision: u64,
@@ -516,7 +518,7 @@ impl Worker {
         let results: Vec<Result<f64, String>> = match measured {
             Ok(labels) => labels
                 .into_iter()
-                .map(|m| m.map(|m| m.length).map_err(|e| e.to_string()))
+                .map(|m| label_length(m.map_err(|e| e.to_string())?))
                 .collect(),
             Err(e) => vec![Err(e.to_string()); rows.len()],
         };
@@ -525,6 +527,17 @@ impl Worker {
             revision,
             lengths: rows.into_iter().map(|(h, _)| h).zip(results).collect(),
         }
+    }
+}
+
+/// Returns the length of a measured label, or the message that names its
+/// missing values: the length then holds for stand-ins only.
+fn label_length(label: MeasuredLabel) -> Result<f64, String> {
+    if label.missing.is_empty() {
+        Ok(label.length)
+    } else {
+        let fields = label.missing;
+        Err(RenderError::MissingValue { fields }.to_string())
     }
 }
 

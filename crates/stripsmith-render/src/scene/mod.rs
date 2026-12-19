@@ -50,6 +50,14 @@
 //! Text over 512 px on a raster finer than the design grid draws its
 //! outlines inside the window instead of cached glyph images.
 //!
+//! # Missing values
+//!
+//! An element whose template strings reference a required field without a
+//! value becomes a group with [`GroupContent::Incomplete`]: text draws a
+//! stand-in, codes and images draw nothing. [`Scene::preview`] highlights
+//! the boxes of such groups. [`Scene::bitmap`] and [`pdf::write`] refuse
+//! the scene, so no stand-in prints.
+//!
 //! # Vector output
 //!
 //! [`pdf::write`] writes page scenes as a PDF document with the same
@@ -147,14 +155,40 @@ impl Scene {
         RasterScale::new(px_per_mm * 25.4 / f64::from(self.grid().y))
     }
 
+    /// Returns the groups that show stand-ins for missing values.
+    pub(crate) fn incomplete(&self) -> impl Iterator<Item = (&Group, &[String])> {
+        self.groups.iter().filter_map(|g| match &g.content {
+            GroupContent::Complete(_) => None,
+            GroupContent::Incomplete { missing, .. } => Some((g, missing.as_slice())),
+        })
+    }
+
+    /// Fails with [`RenderError::MissingValue`] when a group shows a
+    /// stand-in: such a scene has no printed form.
+    pub(crate) fn check_complete(&self) -> Result<(), RenderError> {
+        let mut fields: Vec<String> = Vec::new();
+        for f in self.incomplete().flat_map(|(_, missing)| missing) {
+            if !fields.contains(f) {
+                fields.push(f.clone());
+            }
+        }
+        if fields.is_empty() {
+            Ok(())
+        } else {
+            Err(RenderError::MissingValue { fields })
+        }
+    }
+
     /// Rasterizes the scene at the design grid and thresholds it into the
-    /// print bitmap (see [`RenderedLabel::bitmap`]).
-    pub fn bitmap(&self, rasterizer: &mut Rasterizer) -> Bitmap {
+    /// print bitmap (see [`RenderedLabel::bitmap`]). Fails with
+    /// [`RenderError::MissingValue`] for a scene that shows stand-ins.
+    pub fn bitmap(&self, rasterizer: &mut Rasterizer) -> Result<Bitmap, RenderError> {
+        self.check_complete()?;
         let canvas = rasterizer.rasterize_design(self);
-        match &self.geometry {
+        Ok(match &self.geometry {
             LabelGeometry::Tape(g) => to_bitmap(&canvas, &g.tape_width, g.head_pins as usize),
             LabelGeometry::Page(g) => to_page_bitmap(&canvas, g),
-        }
+        })
     }
 }
 
@@ -173,10 +207,10 @@ pub struct LabelScene {
 
 impl LabelScene {
     /// Rasterizes the scene into the print bitmap and returns the rendered
-    /// label.
-    pub fn into_rendered(self, rasterizer: &mut Rasterizer) -> RenderedLabel {
-        let bitmap = self.scene.bitmap(rasterizer);
-        RenderedLabel {
+    /// label. Fails where [`Scene::bitmap`] fails.
+    pub fn into_rendered(self, rasterizer: &mut Rasterizer) -> Result<RenderedLabel, RenderError> {
+        let bitmap = self.scene.bitmap(rasterizer)?;
+        Ok(RenderedLabel {
             length_mm: self.scene.length_mm,
             length_dots: bitmap.length(),
             bitmap,
@@ -184,7 +218,7 @@ impl LabelScene {
             issues: self.issues,
             facts: self.facts,
             bounds: self.bounds,
-        }
+        })
     }
 }
 
@@ -194,7 +228,22 @@ impl LabelScene {
 pub struct Group {
     element_id: String,
     bounds: DotBounds,
-    items: Vec<Item>,
+    content: GroupContent,
+}
+
+/// What a [`Group`] draws.
+#[derive(Debug, Clone)]
+pub enum GroupContent {
+    /// Content with every value in place.
+    Complete(Vec<Item>),
+    /// The data row lacks values the element needs.
+    Incomplete {
+        /// Names of the missing required fields, in field order.
+        missing: Vec<String>,
+        /// Text with stand-ins for the missing values; empty for codes and
+        /// images, where a stand-in would pass for real content.
+        stand_in: Vec<Item>,
+    },
 }
 
 impl Group {
@@ -208,9 +257,20 @@ impl Group {
         self.bounds
     }
 
+    /// Returns the content: complete, or a stand-in with the names of the
+    /// missing fields.
+    pub fn content(&self) -> &GroupContent {
+        &self.content
+    }
+
     /// Returns the items in draw order.
     pub fn items(&self) -> &[Item] {
-        &self.items
+        match &self.content {
+            GroupContent::Complete(items)
+            | GroupContent::Incomplete {
+                stand_in: items, ..
+            } => items,
+        }
     }
 }
 

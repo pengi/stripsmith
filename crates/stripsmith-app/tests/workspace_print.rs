@@ -417,3 +417,103 @@ fn notes_before_a_failure_are_kept() {
     );
     assert!(!dump.exists(), "nothing sent");
 }
+
+/// A missing required value in one of several rows refuses the whole job,
+/// in a session too: nothing is sent and the session stays as it was.
+#[test]
+fn missing_required_value_refuses_job() {
+    let Some(dump) = tape_child(
+        "missing_required_value_refuses_job",
+        "state=idle,tape=12:laminated:white:black",
+    ) else {
+        return;
+    };
+    let uri = PrinterUri::File { path: dump.clone() }.to_string();
+    let printer = Some(uri.as_str());
+    let fonts =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../stripsmith-render/tests/fixtures/fonts");
+    let mut ws = Workspace::new(WorkspaceOptions {
+        system_fonts: false,
+        font_dirs: vec![fonts],
+    })
+    .unwrap();
+    let id = rect_document(&mut ws, 12.0);
+    let code = ElementKind::Qr(stripsmith_model::QrProps {
+        data: "{{ name }}".into(),
+        ..Default::default()
+    });
+    let add_field = |name: &str| Command::AddField {
+        field: stripsmith_model::Field::new(name),
+        index: None,
+    };
+    ws.apply(
+        &id,
+        vec![
+            add_field("name"),
+            add_field("spare"),
+            Command::AddElement {
+                kind: code,
+                size: Size::<SizeRule>::fixed(8.0, 8.0),
+                position: Some(Point::new(12.0, 0.0)),
+                name: None,
+                id: None,
+                index: None,
+                parent: None,
+            },
+        ],
+    )
+    .unwrap();
+    let row = |v: serde_json::Value| v.as_object().unwrap().clone();
+    let rows = [
+        row(json!({"name": "Ada", "spare": "x"})),
+        row(json!({"name": " ", "spare": "x"})),
+        row(json!({"name": "Alan", "spare": null})),
+    ];
+    let refused = |ws: &mut Workspace, opts: &PrintOptions| {
+        let out = ws.print(&id, printer, &rows, opts).unwrap();
+        assert!(out.job.is_none());
+        let errors: Vec<String> = out
+            .issues()
+            .filter(|i| i.severity == stripsmith_model::Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "[render error]: Missing value for required field `name` (row 2)",
+                "[render error]: Missing value for required field `spare` (row 3)",
+            ]
+        );
+    };
+    let auto = PrintOptions {
+        auto: true,
+        allow_tape_mismatch: true,
+        ..PrintOptions::default()
+    };
+    refused(&mut ws, &auto);
+    assert!(!dump.exists(), "nothing sent");
+
+    start(printer).unwrap();
+    let out = ws
+        .print(&id, printer, &rows[..1], &PrintOptions::default())
+        .unwrap();
+    assert!(out.job.is_some());
+    let sent = std::fs::read(&dump).unwrap();
+    let load = || {
+        let state = stripsmith_app::PrinterStore::unlocked(&sanitized(&uri))
+            .load()
+            .unwrap();
+        serde_json::to_value(state).unwrap()
+    };
+    let before = load();
+    refused(&mut ws, &PrintOptions::default());
+    refused(
+        &mut ws,
+        &PrintOptions {
+            finish: true,
+            ..PrintOptions::default()
+        },
+    );
+    assert_eq!(std::fs::read(&dump).unwrap(), sent, "nothing sent");
+    assert_eq!(load(), before, "session unchanged");
+}

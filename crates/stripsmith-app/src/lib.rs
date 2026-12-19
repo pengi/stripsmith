@@ -39,7 +39,7 @@ pub mod target;
 pub mod workspace;
 
 pub use check::{RowFacts, ValidateOutcome, check_template, check_template_rows};
-pub use complete::{complete_commands, layout_row};
+pub use complete::complete_commands;
 pub use config::{
     AddPrinterOutcome, AddedPrinter, Config, DeviceChoice, PrinterEntry, PrinterKind, add_printer,
     default_dpi, remove_printer, valid_name,
