@@ -2,9 +2,9 @@
 
 # stripsmith
 
-Designs and prints labels on Brother P-touch label printers. Supports the P-touch raster models listed in [docs/supported_devices.md](docs/supported_devices.md), tested on the PT-P750W over Wi-Fi. Templates carry a `media` object (tape size, resolution, material, margins and length), not a printer model. Brother P-touch tape in horizontal orientation and `page` media on ordinary page printers (over IPP, including CUPS queues; see [Page printers](#page-printers)) render and print today; the format also describes labels, vertical orientation and other printer systems, which parse and save but report as unsupported. Printers are reached over the network only.
+Designs and prints labels on Brother P-touch label printers, and labels on sheets of adhesive paper on ordinary page printers. Supports the P-touch raster models listed in [docs/supported_devices.md](docs/supported_devices.md), tested on the PT-P750W over Wi-Fi. Templates carry a `media` object (tape size, resolution, material, margins and length), not a printer model. Brother P-touch tape in horizontal orientation and `page` and `label_sheet` media on ordinary page printers (over IPP, including CUPS queues; see [Page printers](#page-printers) and [Label sheets](#label-sheets)) render and print today; the format also describes labels, vertical orientation and other printer systems, which parse and save but report as unsupported. Printers are reached over the network only.
 
-![The stripsmith editor with the asset-tag example: the auto-layout frame selected, its Position & size table and Auto layout section in the inspector, and three data rows with previews of different lengths](docs/screenshots/editor.png)
+![The stripsmith editor with the asset-tag example: Layers, Fields, Data, Properties and Media panels docked around the canvas with rulers, the auto-layout frame selected with its Position & size table and Auto layout section in Properties, and three data rows with previews of different lengths](docs/screenshots/editor.png)
 
 - Template editor with text, QR codes, barcodes, images, rectangles and lines.
 - Placeholders such as `{{ item }}` take their values from data rows. Rows are typed in or loaded from CSV or JSON. A field's `when_missing` sets what a row without a value gets: empty text or a default. A row that lacks a required value still shows in previews, with the affected elements marked in red, but does not print.
@@ -13,12 +13,13 @@ Designs and prints labels on Brother P-touch label printers. Supports the P-touc
 - Target `media` picked by tape type, width and colour from the Brother tape catalogue, or searched by order code.
 - Reads the loaded tape from the printer over the network: sets the template's `media` size, material and `resolution` from it in one click, warns in the editor when the template does not match it, and checks width, type, colour and resolution before printing.
 - Half cut or full cut between labels, and chain printing to save tape.
+- Label sheets: a grid of equal labels on A4, Letter or another paper size, one label per data row, with a reference sheet to check the alignment on the printer before the label sheet goes in.
 - `stripsmith` command line for previews, validation and batch printing.
 - `stripsmith-mcp` server that lets an AI assistant design, preview and print labels, either on the document open in the editor or through stdio.
 
 ![The print dialog with three asset tags of different lengths, cut and chain printing options, and a tape check that reports Ready](docs/screenshots/print-dialog.png)
 
-![The Target tape section of the inspector with the colour list open: swatches and order codes for 24 mm laminated tape](docs/screenshots/tape.png)
+![The Target tape section of the Media panel with the colour list open: swatches and order codes for 24 mm laminated tape](docs/screenshots/tape.png)
 
 ## Install
 
@@ -61,6 +62,14 @@ Adding probes the printer and stores the model it reports; `--device <id>` sets 
 
 A printer that offers several configurations appears once per configuration. Configured printers appear in the print dialog of the editor.
 
+Print one label per data row on the default P-touch printer, then feed and cut:
+
+```sh
+stripsmith auto examples/pantry.strip --data examples/pantry.csv
+```
+
+`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer. `--scale` sets the pixels per printer dot: 4 by default for tape, which shows printer dots; for a page, the default renders its long side at 2000 px (never above 1 pixel per dot). `--pixels-per-mm` sets the size per mm instead (not with `--scale`). `--mode dots|smooth|auto` chooses what the image shows: `dots` draws printer dots as printed, `smooth` draws antialiased coverage at the preview scale and is fast for large pages, and `auto` (default) draws dots for tape, labels and raster pages at 1 or more pixels per dot, and smooth below that and for vector pages at every scale. `--overlays` outlines the printable area and the margins.
+
 ### Page printers
 
 Templates with `page` media (A4, Letter, ...; see [docs/template_format.md](docs/template_format.md)) print on ordinary printers over IPP, one page per data row. Templates with `label_sheet` media print on them too: each data row fills one label, from the first label of a sheet on. The URI scheme sets the kind when adding:
@@ -71,19 +80,34 @@ stripsmith printers add office ipp://localhost:631/printers/<queue>
 
 `stripsmith status` shows the state, model and loaded paper. `print` and `auto` send one job of all rows; sessions (`start`, `finish`, `print --finish`) and tape commands refuse page printers. Before sending, the printer must offer paper of the template's size (either orientation, within 0.5 mm); paper the printer reports as not loaded refuses unless `--allow-media-mismatch` (alias of `--allow-tape-mismatch`) is given. Page media with `output` `vector` (the default) go as a vector PDF, sharp at any printer resolution; a printer without PDF gets a raster instead, with a warning. With `output` `raster`, pages render at the template's resolution when the printer takes it, else at the printer's preferred resolution, with a warning; template margins narrower than the printer's also warn. Jobs ask the printer not to scale; a printer without that control prints anyway, with a warning. Only `ipp://` is supported, not `ipps://`.
 
-Before printing on a label sheet, print a reference sheet on normal paper and hold it against the label sheet; it shows the label borders, numbers and positions where the labels will print. The Media panel of the editor has a button for it, "Print reference sheet":
+#### Label sheets
+
+![The editor with the address-labels example: the Media panel shows the Label sheet section with the sheet drawing, label size and margins, and the canvas shows one label with its rulers](docs/screenshots/label-sheet.png)
+
+A `label_sheet` template designs one label of a sheet with a grid of equal labels; each data row prints one label, from the first label of a sheet on, left to right and then down. The Media panel of the editor chooses Tape, Paper or Label sheet. The example `examples/address-labels.strip` is an A4 sheet of 3 × 8 labels of 70 × 37 mm with 30 addresses, enough for one full sheet and part of a second.
+
+`preview` draws whole sheets, with `--overlays` outlining every label; `--labels` writes one image per label instead:
 
 ```sh
-stripsmith reference-sheet labels.strip
+stripsmith preview examples/address-labels.strip --data examples/address-labels.csv --overlays -o "sheet-{n}.png"
 ```
 
-Print one label per data row, then feed and cut:
+Before printing on a label sheet, print a reference sheet on normal paper and hold it against the label sheet. It shows the label borders, numbers and positions where the labels will print, with the paper, output and scaling of a label job, so a printer offset shows on it as on the labels. The "Print reference sheet" button of the Media panel does the same:
 
 ```sh
-stripsmith auto examples/pantry.strip --data examples/pantry.csv
+stripsmith reference-sheet examples/address-labels.strip
 ```
 
-`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer. `--scale` sets the pixels per printer dot: 4 by default for tape, which shows printer dots; for a page, the default renders its long side at 2000 px (never above 1 pixel per dot). `--pixels-per-mm` sets the size per mm instead (not with `--scale`). `--mode dots|smooth|auto` chooses what the image shows: `dots` draws printer dots as printed, `smooth` draws antialiased coverage at the preview scale and is fast for large pages, and `auto` (default) draws dots for tape, labels and raster pages at 1 or more pixels per dot, and smooth below that and for vector pages at every scale. `--overlays` outlines the printable area and the margins. A `label_sheet` template writes one image per sheet, with the labels where they print: `{n}` is then the sheet number, the default size refers to the whole sheet, and `--overlays` outlines every label. `--labels` writes one image per label instead.
+Print the labels as whole sheets, one label per data row, or only one row:
+
+```sh
+stripsmith auto examples/address-labels.strip --data examples/address-labels.csv
+stripsmith print examples/address-labels.strip --data examples/address-labels.csv --row 3
+```
+
+![The print dialog with 30 address labels on two A4 sheets: a preview of each sheet and a paper check that reports Ready as vector PDF](docs/screenshots/label-sheet-print.png)
+
+### AI assistants
 
 To let an AI assistant work on the label open in the editor, turn on the MCP endpoint in the editor settings and register it:
 
@@ -95,7 +119,7 @@ Tools, stdio setup and print permissions are documented in [crates/stripsmith-mc
 
 ## Dynamic layout
 
-A `frame` element is a box with an optional outline (`stroke`) and fill; the rectangle tool draws one with an outline, and Group selection (Ctrl+G) wraps elements in one without. A frame holds child elements and can arrange them with an auto layout (`layout`): a horizontal row or a vertical column, with `gap`, `padding`, `justify` and `align` (including text baselines). Without `layout`, each child stores a `position`; in a frame with `layout`, the frame places its children and they have none. Each element has a `size` with a rule per axis: a number is fixed, `hug` takes the size of the content (text with a fixed font size, QR codes with a fixed `module_size`, frames with children) and `fill` takes the space the parent leaves. In a hugging parent a `fill` element counts with its content size, then spans the parent. The renderer lays out each data row, and an auto label `length` follows the content. In the Auto layout section of the inspector, the Horizontal and Vertical rows set the justification along the layout direction (start, centre, end or space between; disabled while the frame has no free space, with the reason on hover) and the alignment across it. The Position & size section is a table with a Width and a Height column: the position (or the auto-layout frame that places the element), a size mode per axis (Fixed with its size, or Hug content or Fill with the resulting size, min and max), and the Content of text, QR codes and images: Fixed keeps the content's own size (font size, dots per module) so the box can hug it; Fit box (`fit_box`) scales the content to the box (text up to a maximum size, images by Contain, Cover or Stretch). Hug content on fit-box content first switches it to Fixed at the size it shows, and Fixed or Fit box on a hugging element fixes the box at its shown size, each as one undo step. The examples `examples/room-label.strip` and `examples/asset-tag.strip` use it:
+A `frame` element is a box with an optional outline (`stroke`) and fill; the rectangle tool draws one with an outline, and Group selection (Ctrl+G) wraps elements in one without. A frame holds child elements and can arrange them with an auto layout (`layout`): a horizontal row or a vertical column, with `gap`, `padding`, `justify` and `align` (including text baselines). Without `layout`, each child stores a `position`; in a frame with `layout`, the frame places its children and they have none. Each element has a `size` with a rule per axis: a number is fixed, `hug` takes the size of the content (text with a fixed font size, QR codes with a fixed `module_size`, frames with children) and `fill` takes the space the parent leaves. In a hugging parent a `fill` element counts with its content size, then spans the parent. The renderer lays out each data row, and an auto label `length` follows the content. In the Auto layout section of the Properties panel, the Horizontal and Vertical rows set the justification along the layout direction (start, centre, end or space between; disabled while the frame has no free space, with the reason on hover) and the alignment across it. The Position & size section is a table with a Width and a Height column: the position (or the auto-layout frame that places the element), a size mode per axis (Fixed with its size, or Hug content or Fill with the resulting size, min and max), and the Content of text, QR codes and images: Fixed keeps the content's own size (font size, dots per module) so the box can hug it; Fit box (`fit_box`) scales the content to the box (text up to a maximum size, images by Contain, Cover or Stretch). Hug content on fit-box content first switches it to Fixed at the size it shows, and Fixed or Fit box on a hugging element fixes the box at its shown size, each as one undo step. The examples `examples/room-label.strip` and `examples/asset-tag.strip` use it:
 
 ```sh
 stripsmith preview examples/room-label.strip --data examples/room-label.csv -o "room-{n}.png"

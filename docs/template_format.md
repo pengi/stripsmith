@@ -607,3 +607,6 @@ Examples in the repository:
   and baseline-aligned row, vertically centred.
 - `examples/asset-tag.strip` with `examples/asset-tag.csv`: outlined row
   with a QR code, text and an icon placeholder.
+- `examples/address-labels.strip` with `examples/address-labels.csv`: label
+  sheet of 3 × 8 labels (70 × 37 mm, A4), address in a vertical auto-layout
+  frame; optional fields with `when_missing` `empty`.
