@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use stripsmith_model::Bitmap;
 
-use super::caps::{CAPABILITY_ATTRIBUTES, DocumentFormat, PageCapabilities};
+use super::caps::{CAPABILITY_ATTRIBUTES, DocumentFormat, PageCapabilities, PageScaling};
 use super::{JobMedia, pdf, pwg};
 use crate::error::{Error, Result};
 use crate::ipp::client::JobTicket;
@@ -73,6 +73,8 @@ pub struct JobOutcome {
     /// `job-state-message`, when the printer sent one.
     pub message: Option<String>,
     pub format: DocumentFormat,
+    /// Scaling the printer accepted the job with.
+    pub scaling: PageScaling,
 }
 
 impl JobOutcome {
@@ -168,9 +170,15 @@ fn int(v: u32) -> IppValue {
 }
 
 /// Returns the job template attributes (RFC 8011 section 5.2; PWG 5100.7
-/// for `media-col`, PWG 5100.13 for `print-color-mode`). `sides` and
-/// `print-color-mode` go only to printers that list the value.
-fn template(caps: &PageCapabilities, media: &JobMedia, req: MediaRequest) -> Vec<Attribute> {
+/// for `media-col`, PWG 5100.13 for `print-color-mode` and
+/// `print-scaling`). `sides` and `print-color-mode` go only to printers that
+/// list the value.
+fn template(
+    caps: &PageCapabilities,
+    media: &JobMedia,
+    req: MediaRequest,
+    scaling: PageScaling,
+) -> Vec<Attribute> {
     let mut t = vec![
         Attribute {
             name: "copies".to_owned(),
@@ -190,7 +198,51 @@ fn template(caps: &PageCapabilities, media: &JobMedia, req: MediaRequest) -> Vec
             values: vec![IppValue::Keyword("monochrome".into())],
         });
     }
+    match scaling {
+        PageScaling::Off => t.push(Attribute {
+            name: PRINT_SCALING.to_owned(),
+            values: vec![IppValue::Keyword("none".into())],
+        }),
+        PageScaling::PrinterDefault => {}
+    }
     t
+}
+
+const PRINT_SCALING: &str = "print-scaling";
+
+/// Tells whether a successful response lists `print-scaling` among the
+/// attributes the printer ignored or substituted (RFC 8011 section 4.1.7).
+fn ignores_scaling(resp: &Message) -> bool {
+    resp.groups_of(group::UNSUPPORTED)
+        .any(|g| g.get(PRINT_SCALING).is_some())
+}
+
+/// Returns the attributes the printer named as the reason of a rejection.
+fn rejected_attributes(e: &Error) -> &[String] {
+    match e {
+        Error::IppStatus { unsupported, .. } => unsupported,
+        _ => &[],
+    }
+}
+
+fn rejects_scaling(e: &Error) -> bool {
+    rejected_attributes(e).iter().any(|a| a == PRINT_SCALING)
+}
+
+/// Job ticket with the scaling it asks for.
+#[derive(Debug, Clone, PartialEq)]
+struct PageTicket {
+    ticket: JobTicket,
+    scaling: PageScaling,
+}
+
+impl PageTicket {
+    /// Returns the ticket without `print-scaling`.
+    fn without_scaling(mut self) -> Self {
+        self.ticket.template.retain(|a| a.name != PRINT_SCALING);
+        self.scaling = PageScaling::PrinterDefault;
+        self
+    }
 }
 
 /// Job status from a Print-Job or Get-Job-Attributes response.
@@ -265,7 +317,7 @@ impl PagePrinter {
             DocumentFormat::PwgRaster(kind) => pwg::write(pages, dpi, kind, media),
             DocumentFormat::Pdf => pdf::write(pages, media),
         };
-        self.submit(&ticket, document, format)
+        self.submit(ticket, document, format)
     }
 
     /// Prints a ready PDF document on `media` as one job and waits for it
@@ -290,20 +342,33 @@ impl PagePrinter {
         }
         let format = DocumentFormat::Pdf;
         let ticket = self.accepted_ticket(&caps, media, format, job_name)?;
-        self.submit(&ticket, document, format)
+        self.submit(ticket, document, format)
     }
 
-    /// Sends `document` with `ticket` (Print-Job) and waits for the job.
+    /// Sends `document` with `ticket` (Print-Job) and waits for the job. A
+    /// printer that rejects the job over `print-scaling` gets it again
+    /// without: scaling alone refuses no job.
     fn submit(
         &self,
-        ticket: &JobTicket,
+        mut ticket: PageTicket,
         document: Vec<u8>,
         format: DocumentFormat,
     ) -> Result<JobOutcome> {
-        let resp =
-            self.endpoint
-                .print_job(ticket, &document, self.timeouts.print_for(document.len()))?;
+        let timeout = self.timeouts.print_for(document.len());
+        let send = |t: &PageTicket| self.endpoint.print_job(&t.ticket, &document, timeout);
+        let resp = match (send(&ticket), ticket.scaling) {
+            (Err(e), PageScaling::Off) if rejects_scaling(&e) => {
+                ticket = ticket.without_scaling();
+                send(&ticket)?
+            }
+            (resp, _) => resp?,
+        };
         drop(document);
+        let scaling = if ignores_scaling(&resp) {
+            PageScaling::PrinterDefault
+        } else {
+            ticket.scaling
+        };
         let job_id = resp
             .group(group::JOB)
             .and_then(|g| g.first("job-id"))
@@ -316,6 +381,7 @@ impl PagePrinter {
             reasons,
             message,
             format,
+            scaling,
         };
         self.wait(&mut outcome);
         Ok(outcome)
@@ -324,13 +390,18 @@ impl PagePrinter {
     /// Returns the first ticket Validate-Job accepts, trying `media-col`
     /// with margins, `media-col` with the size alone, then the `media`
     /// keyword. A printer without Validate-Job gets the first ticket.
+    ///
+    /// Every media request keeps `print-scaling` until the printer names it
+    /// as unsupported. A printer that rejects all of them without naming any
+    /// attribute may object to it unnamed, so the requests run once more
+    /// without it.
     fn accepted_ticket(
         &self,
         caps: &PageCapabilities,
         media: &JobMedia,
         format: DocumentFormat,
         job_name: &str,
-    ) -> Result<JobTicket> {
+    ) -> Result<PageTicket> {
         let requests: &[MediaRequest] = if caps.supports_media_col() {
             &[
                 MediaRequest::ColWithMargins,
@@ -340,29 +411,64 @@ impl PagePrinter {
         } else {
             &[MediaRequest::Keyword]
         };
-        let mut last_err = None;
-        for &req in requests {
-            let ticket = JobTicket {
+        let ticket = |req, scaling| PageTicket {
+            ticket: JobTicket {
                 job_name: job_name.to_owned(),
                 document_format: format.mime_type().to_owned(),
-                template: template(caps, media, req),
-            };
-            match self.endpoint.validate_job(&ticket, self.timeouts.request) {
-                Ok(_) => return Ok(ticket),
-                Err(Error::IppStatus {
-                    code: status::OPERATION_NOT_SUPPORTED,
-                    ..
-                }) => return Ok(ticket),
-                Err(
-                    e @ Error::IppStatus {
-                        code: status::ATTRIBUTES_NOT_SUPPORTED | status::CONFLICTING_ATTRIBUTES,
-                        ..
-                    },
-                ) => last_err = Some(e),
-                Err(e) => return Err(e),
+                template: template(caps, media, req, scaling),
+            },
+            scaling,
+        };
+        let mut scaling = caps.scaling();
+        loop {
+            let mut last_err = None;
+            let mut unnamed = false;
+            for &req in requests {
+                let mut result = self.validated(ticket(req, scaling));
+                if let (Err(e), PageScaling::Off) = (&result, scaling)
+                    && rejects_scaling(e)
+                {
+                    scaling = PageScaling::PrinterDefault;
+                    result = self.validated(ticket(req, scaling));
+                }
+                match result {
+                    Ok(t) => return Ok(t),
+                    Err(
+                        e @ Error::IppStatus {
+                            code: status::ATTRIBUTES_NOT_SUPPORTED | status::CONFLICTING_ATTRIBUTES,
+                            ..
+                        },
+                    ) => {
+                        unnamed |= rejected_attributes(&e).is_empty();
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+            if unnamed && scaling == PageScaling::Off {
+                scaling = PageScaling::PrinterDefault;
+                continue;
+            }
+            return Err(last_err.unwrap_or_else(|| Error::Ipp("Missing media request".to_owned())));
         }
-        Err(last_err.unwrap_or_else(|| Error::Ipp("Missing media request".to_owned())))
+    }
+
+    /// Returns `ticket` as the printer accepts it (Validate-Job): without
+    /// `print-scaling` when the printer answers that it ignores it. A
+    /// printer without Validate-Job gets the ticket as it is.
+    fn validated(&self, ticket: PageTicket) -> Result<PageTicket> {
+        match self
+            .endpoint
+            .validate_job(&ticket.ticket, self.timeouts.request)
+        {
+            Ok(resp) if ignores_scaling(&resp) => Ok(ticket.without_scaling()),
+            Ok(_)
+            | Err(Error::IppStatus {
+                code: status::OPERATION_NOT_SUPPORTED,
+                ..
+            }) => Ok(ticket),
+            Err(e) => Err(e),
+        }
     }
 
     /// Polls the job until it ends, the wait runs out, or the printer no

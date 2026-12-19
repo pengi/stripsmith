@@ -9,6 +9,9 @@
 //! exactly [`JobMedia::size_dots`] at the job's dpi; the margins of the
 //! media are blank in the bitmap and also go to the printer in `media-col`.
 //!
+//! Jobs ask the printer not to scale ([`PageScaling`]). A printer without
+//! that control prints anyway; [`JobOutcome::scaling`] tells.
+//!
 //! ```no_run
 //! use stripsmith_printer::{PrinterUri, page};
 //! # fn run(render: impl Fn(usize, usize) -> stripsmith_model::Bitmap) -> stripsmith_printer::Result<()> {
@@ -29,7 +32,7 @@ pub mod pwg;
 
 pub use caps::{
     CAPABILITY_ATTRIBUTES, Dimension, DocumentFormat, MarginsSupported, MediaCol, PageCapabilities,
-    RasterType, Resolution, pwg_media_size,
+    PageScaling, RasterType, Resolution, pwg_media_size,
 };
 pub use cups::{CupsQueue, cups_queues};
 pub use job::{

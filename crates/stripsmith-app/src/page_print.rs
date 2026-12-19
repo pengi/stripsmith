@@ -12,7 +12,9 @@ use stripsmith_model::{
     Bitmap, Media, Padding, PageMedia, PageOutput, Severity, Template, format_mm,
     page_display_name, pt_p750w, pwg_name_for, validate,
 };
-use stripsmith_printer::page::{Dimension, DocumentFormat, JobOutcome, JobState, pwg_media_size};
+use stripsmith_printer::page::{
+    Dimension, DocumentFormat, JobOutcome, JobState, PageScaling, pwg_media_size,
+};
 use stripsmith_printer::{
     JobMedia, Margins, PageCapabilities, page_capabilities, print_pages, print_pdf,
 };
@@ -76,6 +78,9 @@ pub struct PagePlan {
     /// printer in `media-col`.
     pub media: JobMedia,
     pub output: PlannedOutput,
+    /// Scaling the job asks for. The printer may still answer that it does
+    /// not take it ([`JobOutcome::scaling`]).
+    pub scaling: PageScaling,
 }
 
 /// Document a page job sends.
@@ -175,6 +180,14 @@ fn narrower_margins(page: &PageMedia, printer: &Margins) -> Vec<String> {
         .collect()
 }
 
+/// Warns that `printer` offers no way to turn page scaling off.
+fn scaling_warning(printer: &str) -> Warning {
+    Warning::new(
+        "printer",
+        format!("Missing scaling control on printer `{printer}`: page may print scaled"),
+    )
+}
+
 /// Plans a page job of `page` on a printer with `caps`.
 ///
 /// - Paper: the printer's media of the page's size (either orientation,
@@ -191,6 +204,8 @@ fn narrower_margins(page: &PageMedia, printer: &Margins) -> Vec<String> {
 ///   [`PageCapabilities::preferred_dpi`], with a warning for raster media
 ///   (vector media already warn).
 /// - Margins: warns when the printer's margins exceed the template's.
+/// - Scaling: jobs ask for none; warns when the printer does not list that
+///   choice. Scaling never refuses a job.
 pub fn plan_page_job(
     printer: &str,
     page: &PageMedia,
@@ -337,7 +352,15 @@ pub fn plan_page_job(
             ),
         ));
     }
-    Ok(PagePlan { media, output })
+    let scaling = caps.scaling();
+    if scaling == PageScaling::PrinterDefault {
+        warnings.push(scaling_warning(printer));
+    }
+    Ok(PagePlan {
+        media,
+        output,
+        scaling,
+    })
 }
 
 /// Returns `src` on a `width` × `length` bitmap, centred; the printer's
@@ -497,7 +520,12 @@ pub(crate) fn print_page<'a>(
         reasons,
         message,
         format,
+        scaling,
     } = outcome;
+    // The plan already warned about a printer that does not list the choice.
+    if (plan.scaling, scaling) == (PageScaling::Off, PageScaling::PrinterDefault) {
+        notes.push(Note::Warning(scaling_warning(name)));
+    }
     let job = PageJob {
         pages: total,
         media: plan.media.name.clone(),
@@ -581,6 +609,7 @@ mod tests {
             pwg_raster_resolutions: vec![Resolution { x: 600, y: 600 }],
             pwg_raster_types: vec!["black_1".into()],
             color_modes: Vec::new(),
+            scaling_modes: vec!["auto".into(), "none".into()],
             sides: Vec::new(),
         }
     }
@@ -777,6 +806,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A printer that does not list `none` prints with one warning.
+    #[test]
+    fn missing_scaling_control_warns() {
+        let page = vector(210.0, 297.0, 10.0, 300);
+        let mut c = caps();
+        let mut w = Vec::new();
+        let plan = plan_page_job("laser", &page, &c, false, &mut w).unwrap();
+        assert_eq!(plan.scaling, PageScaling::Off);
+        assert!(w.is_empty(), "{w:?}");
+        for modes in [vec![], vec!["auto".to_owned(), "fit".to_owned()]] {
+            c.scaling_modes = modes;
+            let mut w = Vec::new();
+            let plan = plan_page_job("laser", &page, &c, false, &mut w).unwrap();
+            assert_eq!(plan.scaling, PageScaling::PrinterDefault);
+            let shown: Vec<String> = w.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                shown,
+                [
+                    "[printer warning]: Missing scaling control on printer `laser`: page may print scaled"
+                ]
+            );
+        }
     }
 
     /// A landscape design lies turned on the sheet: its left and right

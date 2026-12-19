@@ -1,138 +1,19 @@
 //! Page job flow against an in-process IPP responder on 127.0.0.1: request
 //! bytes, media fallback, format choice, job polling and CUPS listing.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+#[path = "support/responder.rs"]
+mod responder;
+
 use std::time::Duration;
 
+use responder::{Responder, Seen, reply};
+
 use stripsmith_model::Bitmap;
-use stripsmith_printer::ipp::{
-    Endpoint, Group, IppValue, Message, UNIT_DPI, decode_request, group, op,
-};
+use stripsmith_printer::Error;
+use stripsmith_printer::ipp::{Endpoint, Group, IppValue, Message, UNIT_DPI, group, op};
 use stripsmith_printer::page::{
-    DocumentFormat, JobMedia, JobState, Margins, PagePrinter, PageTimeouts, RasterType, cups,
+    DocumentFormat, JobMedia, JobState, Margins, PageScaling, RasterType, cups,
 };
-use stripsmith_printer::{Error, PrinterUri};
-
-/// One request the responder received.
-#[derive(Debug, Clone)]
-struct Seen {
-    path: String,
-    /// The IPP message bytes, without document data.
-    ipp: Vec<u8>,
-    msg: Message,
-    doc: Vec<u8>,
-}
-
-type Handler = dyn Fn(&Message, &[Seen]) -> Message + Send + Sync;
-
-struct Responder {
-    port: u16,
-    seen: Arc<Mutex<Vec<Seen>>>,
-}
-
-impl Responder {
-    /// Serves IPP on 127.0.0.1 from a thread; `handler` answers each request
-    /// given the requests before it. The thread ends with the test process.
-    fn start(handler: impl Fn(&Message, &[Seen]) -> Message + Send + Sync + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
-        let handler: Arc<Handler> = Arc::new(handler);
-        std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(conn) = conn else { continue };
-                serve(conn, &log, handler.as_ref());
-            }
-        });
-        Self { port, seen }
-    }
-
-    fn uri(&self) -> PrinterUri {
-        format!("ipp://127.0.0.1:{}/ipp/print", self.port)
-            .parse()
-            .unwrap()
-    }
-
-    fn printer(&self) -> PagePrinter {
-        let mut p = PagePrinter::new(&self.uri()).unwrap();
-        p.timeouts = PageTimeouts {
-            request: Duration::from_secs(5),
-            print: Duration::from_secs(5),
-            print_per_mib: Duration::from_secs(1),
-            job_wait: Duration::from_secs(5),
-            poll_interval: Duration::from_millis(10),
-        };
-        p
-    }
-
-    fn seen(&self) -> Vec<Seen> {
-        self.seen.lock().unwrap().clone()
-    }
-
-    fn ops(&self) -> Vec<u16> {
-        self.seen().iter().map(|s| s.msg.code).collect()
-    }
-}
-
-fn serve(mut conn: TcpStream, log: &Mutex<Vec<Seen>>, handler: &Handler) {
-    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 65536];
-    let head_end = loop {
-        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break p + 4;
-        }
-        let n = conn.read(&mut chunk).unwrap();
-        assert!(n > 0, "connection closed in header");
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    let path = head.split(' ').nth(1).unwrap().to_owned();
-    assert!(head.contains("Content-Type: application/ipp\r\n"), "{head}");
-    let len: usize = head
-        .lines()
-        .find_map(|l| l.strip_prefix("Content-Length: "))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    while buf.len() < head_end + len {
-        let n = conn.read(&mut chunk).unwrap();
-        assert!(n > 0, "connection closed in body");
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    let body = &buf[head_end..head_end + len];
-    let (msg, doc) = decode_request(body).unwrap();
-    let ipp = body[..body.len() - doc.len()].to_vec();
-    let seen = Seen {
-        path,
-        ipp,
-        msg: msg.clone(),
-        doc: doc.to_vec(),
-    };
-    let before = log.lock().unwrap().clone();
-    let mut resp = handler(&msg, &before);
-    resp.request_id = msg.request_id;
-    log.lock().unwrap().push(seen);
-    let out = resp.encode();
-    let mut reply = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\n\r\n",
-        out.len()
-    )
-    .into_bytes();
-    reply.extend_from_slice(&out);
-    let _ = conn.write_all(&reply);
-}
-
-/// Returns a response with `status` and the operation group.
-fn reply(status: u16) -> Message {
-    let mut m = Message::request(status, 0, None);
-    m.code = status;
-    m
-}
 
 fn kw(v: &[&str]) -> Vec<IppValue> {
     v.iter().map(|s| IppValue::Keyword((*s).into())).collect()
@@ -593,4 +474,208 @@ fn lists_local_cups_queues() {
     let queues = stripsmith_printer::cups_queues().unwrap();
     eprintln!("{} queues", queues.len());
     assert!(queues.iter().filter(|q| q.is_default).count() <= 1);
+}
+
+/// Returns a printer that takes PDF and lists `modes` in
+/// `print-scaling-supported`.
+fn scaling_reply(modes: &[&str]) -> Message {
+    let mut m = printer_reply(&["application/pdf"], true);
+    m.group_mut(group::PRINTER)
+        .push("print-scaling-supported", kw(modes));
+    m
+}
+
+/// Returns `resp` with `names` in the unsupported attributes group.
+fn unsupported(mut resp: Message, names: &[&str]) -> Message {
+    let g = resp.group_mut(group::UNSUPPORTED);
+    for name in names {
+        g.push(name, kw(&["none"]));
+    }
+    resp
+}
+
+/// Returns the media request and the `print-scaling` value of a ticket.
+fn ticket(s: &Seen) -> (&'static str, Option<&str>) {
+    let job = s.msg.group(group::JOB).unwrap();
+    let media = match job.first("media-col") {
+        Some(col) if col.member("media-top-margin").is_some() => "margins",
+        Some(_) => "size",
+        None => "keyword",
+    };
+    (media, job.text("print-scaling"))
+}
+
+/// Prints one page on `r`. Returns the scaling of the outcome and the
+/// Validate-Job and Print-Job tickets sent.
+fn tickets(r: &Responder) -> (PageScaling, Vec<(&'static str, Option<String>)>) {
+    let outcome = r.printer().print(&[page(72)], 72, &a6(), "scale").unwrap();
+    assert!(outcome.is_completed());
+    let sent = r
+        .seen()
+        .iter()
+        .filter(|s| matches!(s.msg.code, op::VALIDATE_JOB | op::PRINT_JOB))
+        .map(|s| {
+            let (media, scaling) = ticket(s);
+            (media, scaling.map(str::to_owned))
+        })
+        .collect();
+    (outcome.scaling, sent)
+}
+
+fn off(media: &'static str) -> (&'static str, Option<String>) {
+    (media, Some("none".to_owned()))
+}
+
+#[test]
+fn asks_for_no_scaling() {
+    let r = Responder::start(|m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => scaling_reply(&["auto", "none"]),
+        op::VALIDATE_JOB => reply(0),
+        op::PRINT_JOB => job_reply(0, 1, 9, &[]),
+        _ => reply(0x0501),
+    });
+    assert_eq!(
+        tickets(&r),
+        (PageScaling::Off, vec![off("margins"), off("margins")])
+    );
+    // Print-Job sends the keyword itself.
+    let print = &r.seen()[2];
+    let job = print.msg.group(group::JOB).unwrap();
+    assert_eq!(
+        job.first("print-scaling"),
+        Some(&IppValue::Keyword("none".into()))
+    );
+}
+
+#[test]
+fn prints_without_scaling_control() {
+    for modes in [&[][..], &["auto", "fit"][..]] {
+        let modes: Vec<String> = modes.iter().map(|m| (*m).to_owned()).collect();
+        let r = Responder::start(move |m, _| match m.code {
+            op::GET_PRINTER_ATTRIBUTES if modes.is_empty() => {
+                printer_reply(&["application/pdf"], true)
+            }
+            op::GET_PRINTER_ATTRIBUTES => {
+                scaling_reply(&modes.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            op::VALIDATE_JOB => reply(0),
+            op::PRINT_JOB => job_reply(0, 1, 9, &[]),
+            _ => reply(0x0501),
+        });
+        assert_eq!(
+            tickets(&r),
+            (
+                PageScaling::PrinterDefault,
+                vec![("margins", None), ("margins", None)]
+            )
+        );
+    }
+}
+
+/// A successful answer may say that the printer ignores the attribute:
+/// from Validate-Job, or first from Print-Job.
+#[test]
+fn reports_ignored_scaling() {
+    let r = Responder::start(|m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => scaling_reply(&["none"]),
+        op::VALIDATE_JOB => unsupported(reply(1), &["print-scaling"]),
+        op::PRINT_JOB => job_reply(0, 1, 9, &[]),
+        _ => reply(0x0501),
+    });
+    assert_eq!(
+        tickets(&r),
+        (
+            PageScaling::PrinterDefault,
+            vec![off("margins"), ("margins", None)]
+        )
+    );
+
+    let r = Responder::start(|m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => scaling_reply(&["none"]),
+        op::PRINT_JOB => unsupported(job_reply(1, 1, 9, &[]), &["print-scaling"]),
+        _ => reply(0x0501),
+    });
+    assert_eq!(
+        tickets(&r),
+        (
+            PageScaling::PrinterDefault,
+            vec![off("margins"), off("margins")]
+        )
+    );
+}
+
+/// The media fallbacks keep `print-scaling`.
+#[test]
+fn keeps_scaling_through_media_fallbacks() {
+    let r = Responder::start(|m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => scaling_reply(&["none"]),
+        op::VALIDATE_JOB if m.group(group::JOB).unwrap().get("media").is_some() => reply(0),
+        op::VALIDATE_JOB => unsupported(reply(0x040B), &["media-col"]),
+        op::PRINT_JOB => job_reply(0, 1, 9, &[]),
+        _ => reply(0x0501),
+    });
+    assert_eq!(
+        tickets(&r),
+        (
+            PageScaling::Off,
+            vec![off("margins"), off("size"), off("keyword"), off("keyword")]
+        )
+    );
+}
+
+/// A printer that rejects `print-scaling` gets the same media without it.
+#[test]
+fn drops_rejected_scaling_only() {
+    let scaled = |m: &Message| m.group(group::JOB).unwrap().get("print-scaling").is_some();
+    // Validate-Job names it.
+    let r = Responder::start(move |m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => scaling_reply(&["none"]),
+        op::VALIDATE_JOB if scaled(m) => unsupported(reply(0x040B), &["print-scaling"]),
+        op::VALIDATE_JOB => reply(0),
+        op::PRINT_JOB => job_reply(0, 1, 9, &[]),
+        _ => reply(0x0501),
+    });
+    let dropped = PageScaling::PrinterDefault;
+    assert_eq!(
+        tickets(&r),
+        (
+            dropped,
+            vec![off("margins"), ("margins", None), ("margins", None)]
+        )
+    );
+    // Validate-Job rejects it without naming it.
+    let r = Responder::start(move |m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => scaling_reply(&["none"]),
+        op::VALIDATE_JOB if scaled(m) => reply(0x040B),
+        op::VALIDATE_JOB => reply(0),
+        op::PRINT_JOB => job_reply(0, 1, 9, &[]),
+        _ => reply(0x0501),
+    });
+    assert_eq!(
+        tickets(&r),
+        (
+            dropped,
+            vec![
+                off("margins"),
+                off("size"),
+                off("keyword"),
+                ("margins", None),
+                ("margins", None)
+            ]
+        )
+    );
+    // No Validate-Job: Print-Job names it.
+    let r = Responder::start(move |m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => scaling_reply(&["none"]),
+        op::PRINT_JOB if scaled(m) => unsupported(reply(0x040B), &["print-scaling"]),
+        op::PRINT_JOB => job_reply(0, 1, 9, &[]),
+        _ => reply(0x0501),
+    });
+    assert_eq!(
+        tickets(&r),
+        (
+            dropped,
+            vec![off("margins"), off("margins"), ("margins", None)]
+        )
+    );
 }

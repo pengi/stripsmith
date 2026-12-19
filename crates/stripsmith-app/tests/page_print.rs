@@ -1,17 +1,22 @@
 //! Page jobs through the entry points the GUI and MCP server use, against
-//! `ippeveprinter`; skipped when it is not installed. No job reaches a real
-//! printer or CUPS queue: the printer is addressed by its own URI.
+//! `ippeveprinter` (skipped when it is not installed) or an in-process IPP
+//! responder. No job reaches a real printer or CUPS queue: the printer is
+//! addressed by its own URI.
 
+#[path = "../../stripsmith-printer/tests/support/responder.rs"]
+mod responder;
 mod support;
 
 use std::path::Path;
 
+use responder::{Responder, reply};
 use serde_json::json;
 use stripsmith_app::{
     Note, PrintOptions, PrintedJob, StatusReport, Workspace, WorkspaceOptions, finish, start,
     status, tape_show,
 };
 use stripsmith_model::PageOutput;
+use stripsmith_printer::ipp::{IppValue, Message, group, op};
 use stripsmith_printer::page::DocumentFormat;
 use stripsmith_printer::page::JobState;
 use support::ippeve::{EvePrinter, a4_template, page_template};
@@ -297,5 +302,98 @@ fn missing_required_value_refuses_pages() {
             ]
         );
         assert!(eve.documents().is_empty(), "{:?}", eve.documents());
+    }
+}
+
+fn keywords(values: &[&str]) -> Vec<IppValue> {
+    values
+        .iter()
+        .map(|v| IppValue::Keyword((*v).into()))
+        .collect()
+}
+
+/// Starts a printer with A4 paper and 5 mm margins that takes `format` and
+/// lists `scaling` in `print-scaling-supported`. Validate-Job answers with
+/// `validate`; jobs complete at once.
+fn fake_printer(
+    format: &'static str,
+    scaling: &'static [&'static str],
+    validate: fn() -> Message,
+) -> Responder {
+    Responder::start(move |m, _| match m.code {
+        op::GET_PRINTER_ATTRIBUTES => {
+            let mut m = reply(0);
+            let g = m.group_mut(group::PRINTER);
+            g.push("printer-state", vec![IppValue::Enum(3)]);
+            g.push(
+                "document-format-supported",
+                vec![IppValue::MimeMediaType(format.into())],
+            );
+            g.push("media-supported", keywords(&["iso_a4_210x297mm"]));
+            g.push("media-ready", keywords(&["iso_a4_210x297mm"]));
+            g.push("media-col-supported", keywords(&["media-size"]));
+            for side in ["top", "bottom", "left", "right"] {
+                g.push(
+                    &format!("media-{side}-margin-supported"),
+                    vec![IppValue::Integer(500)],
+                );
+            }
+            g.push("print-scaling-supported", keywords(scaling));
+            m
+        }
+        op::VALIDATE_JOB => validate(),
+        op::PRINT_JOB => {
+            let mut m = reply(0);
+            let g = m.group_mut(group::JOB);
+            g.push("job-id", vec![IppValue::Integer(1)]);
+            g.push("job-state", vec![IppValue::Enum(9)]);
+            m
+        }
+        _ => reply(0x0501),
+    })
+}
+
+/// Pages print whatever the printer answers about scaling, with one warning
+/// when it may scale.
+#[test]
+fn scaling_warns_once() {
+    fn accept() -> Message {
+        reply(0)
+    }
+    fn ignore_scaling() -> Message {
+        let mut m = reply(1);
+        m.group_mut(group::UNSUPPORTED)
+            .push("print-scaling", keywords(&["none"]));
+        m
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("a4.json");
+    std::fs::write(&path, a4_template(210.0, 297.0)).unwrap();
+    for (scaling, validate, warns) in [
+        (&["auto", "none"][..], accept as fn() -> Message, false),
+        (&["auto", "none"], ignore_scaling, true),
+        (&["auto"], accept, true),
+        (&["auto"], ignore_scaling, true),
+    ] {
+        let printer = fake_printer("application/pdf", scaling, validate);
+        let uri = printer.uri().to_string();
+        let mut ws = workspace();
+        let id = ws.open(&path).unwrap();
+        let out = ws
+            .print(&id, Some(&uri), &rows(&["Ada"]), &PrintOptions::default())
+            .unwrap();
+        assert!(out.job.unwrap().as_page().unwrap().is_completed());
+        let notes: Vec<String> = out.notes.iter().map(ToString::to_string).collect();
+        let mut expected = Vec::new();
+        if warns {
+            let StatusReport::Page(report) = status(Some(&uri)).unwrap() else {
+                panic!("expected page status");
+            };
+            expected.push(format!(
+                "[printer warning]: Missing scaling control on printer `{}`: page may print scaled",
+                report.target.name
+            ));
+        }
+        assert_eq!(notes, expected, "{scaling:?}");
     }
 }

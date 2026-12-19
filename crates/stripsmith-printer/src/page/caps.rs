@@ -12,7 +12,7 @@ pub const PDF: &str = "application/pdf";
 
 /// Attributes [`PageCapabilities`] reads. `media-col-database` is asked
 /// for by name: printers leave it out of `all` (PWG 5100.7).
-pub const CAPABILITY_ATTRIBUTES: [&str; 20] = [
+pub const CAPABILITY_ATTRIBUTES: [&str; 21] = [
     "printer-make-and-model",
     "printer-state",
     "printer-state-reasons",
@@ -32,6 +32,7 @@ pub const CAPABILITY_ATTRIBUTES: [&str; 20] = [
     "pwg-raster-document-resolution-supported",
     "pwg-raster-document-type-supported",
     "print-color-mode-supported",
+    "print-scaling-supported",
     "sides-supported",
 ];
 
@@ -253,6 +254,16 @@ impl DocumentFormat {
     }
 }
 
+/// Scaling a job prints with (`print-scaling`, PWG 5100.13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageScaling {
+    /// `none`: the printer keeps the page at its size.
+    Off,
+    /// The printer does not take `none`. Its own default applies, which may
+    /// shrink or enlarge the page.
+    PrinterDefault,
+}
+
 /// What a page printer reports about itself. Attributes the printer leaves
 /// out are empty lists or `None`.
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +289,8 @@ pub struct PageCapabilities {
     /// `pwg-raster-document-type-supported`, lowercase.
     pub pwg_raster_types: Vec<String>,
     pub color_modes: Vec<String>,
+    /// `print-scaling-supported`.
+    pub scaling_modes: Vec<String>,
     pub sides: Vec<String>,
 }
 
@@ -354,6 +367,7 @@ impl PageCapabilities {
             pwg_raster_resolutions: resolutions(g, "pwg-raster-document-resolution-supported"),
             pwg_raster_types: lower(g.strings("pwg-raster-document-type-supported")),
             color_modes: g.strings("print-color-mode-supported"),
+            scaling_modes: g.strings("print-scaling-supported"),
             sides: g.strings("sides-supported"),
         })
     }
@@ -440,6 +454,16 @@ impl PageCapabilities {
         Err(Error::UnsupportedFormat {
             supported: self.document_formats.clone(),
         })
+    }
+
+    /// Returns the scaling jobs ask for: off when the printer lists `none`
+    /// in `print-scaling-supported`.
+    pub fn scaling(&self) -> PageScaling {
+        if self.scaling_modes.iter().any(|m| m == "none") {
+            PageScaling::Off
+        } else {
+            PageScaling::PrinterDefault
+        }
     }
 
     /// Tells whether jobs may carry `media-col` with a size: the printer
