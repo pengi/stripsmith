@@ -86,6 +86,8 @@ stripsmith printers add office ipp://localhost:631/printers/<queue>
 
 A `label_sheet` template designs one label of a sheet with a grid of equal labels; each data row prints one label, from the first label of a sheet on, left to right and then down. The Media panel of the editor chooses Tape, Paper or Label sheet. The example `examples/address-labels.strip` is an A4 sheet of 3 × 8 labels of 70 × 37 mm with 30 addresses, enough for one full sheet and part of a second.
 
+The Preset dropdown at the top of the section applies a saved layout (paper size, orientation, grid, gap and margins; not resolution or output). "Save as preset…" stores the current layout under a name in `label_sheets.toml` in the configuration directory, for all templates of the user. A template keeps its own copy of the layout, so changing or deleting a preset does not change it. The dropdown shows "Custom" when no preset equals the layout.
+
 `preview` draws whole sheets, with `--overlays` outlining every label; `--labels` writes one image per label instead:
 
 ```sh

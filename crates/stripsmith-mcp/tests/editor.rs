@@ -273,18 +273,22 @@ async fn tools_have_titles_and_structured_output() {
         structured,
         [
             "apply_commands",
+            "delete_label_sheet_preset",
             "get_data_rows",
             "get_template",
             "list_documents",
             "list_fonts",
+            "list_label_sheet_presets",
             "list_page_sizes",
             "list_tape_products",
             "measure_labels",
             "new_template",
             "open_template",
+            "save_label_sheet_preset",
             "set_data_rows",
             "show_data_row",
             "show_in_editor",
+            "use_label_sheet_preset",
             "use_printer_paper",
             "validate"
         ]

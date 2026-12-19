@@ -17,10 +17,28 @@ use stripsmith_mcp::{ServerOptions, server};
 
 /// Tools with an output schema that no test case can call, with the cause.
 /// A tool absent from the cases and from this list fails the test.
-const EXEMPT: &[(&str, &str)] = &[(
-    "use_printer_paper",
-    "needs a page printer; `paper_from_page_printer` in page.rs validates it",
-)];
+const EXEMPT: &[(&str, &str)] = &[
+    (
+        "use_printer_paper",
+        "needs a page printer; `paper_from_page_printer` in page.rs validates it",
+    ),
+    (
+        "list_label_sheet_presets",
+        "needs the presets file; `presets_validate_against_output_schemas` in presets.rs validates it",
+    ),
+    (
+        "save_label_sheet_preset",
+        "needs the presets file; `presets_validate_against_output_schemas` in presets.rs validates it",
+    ),
+    (
+        "delete_label_sheet_preset",
+        "needs the presets file; `presets_validate_against_output_schemas` in presets.rs validates it",
+    ),
+    (
+        "use_label_sheet_preset",
+        "needs the presets file; `presets_validate_against_output_schemas` in presets.rs validates it",
+    ),
+];
 
 /// Starts a server that lists every tool: `show_in_editor` needs an editor
 /// window, the printer tools need printing allowed. No case contacts a

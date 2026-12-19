@@ -71,6 +71,8 @@ pub struct InspectorState {
     pub print_reference_sheet: bool,
     /// The auto layout section shows the padding per side.
     pub padding_expanded: bool,
+    /// Label sheet presets of the user and their dialogs.
+    pub sheet_presets: crate::sheet_presets::PresetsState,
 }
 
 impl Default for InspectorState {
@@ -84,6 +86,7 @@ impl Default for InspectorState {
             tape_from_printer: false,
             print_reference_sheet: false,
             padding_expanded: false,
+            sheet_presets: Default::default(),
         }
     }
 }

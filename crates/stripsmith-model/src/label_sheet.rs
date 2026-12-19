@@ -84,7 +84,99 @@ pub struct LabelSheetMedia {
     pub label_margins: Padding,
 }
 
+/// Geometry of a label sheet without the print settings: the part that
+/// layouts of different templates share and that a named preset stores.
+/// Paper `resolution` and `output` belong to the template.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetGridLayout {
+    /// Paper width in the design view, mm.
+    pub width: f64,
+    /// Paper height in the design view, mm.
+    pub height: f64,
+    pub columns: NonZeroU32,
+    pub rows: NonZeroU32,
+    pub gap: LabelGap,
+    /// Space at the edges of the sheet outside the label area, mm.
+    pub sheet_margins: Padding,
+    /// Unused space inside every label, mm.
+    pub label_margins: Padding,
+}
+
+/// Largest length difference that still counts as the same, in mm. Lengths
+/// read from JSON can differ from the stored value by one unit in the last
+/// place.
+const SAME_LENGTH_MM: f64 = 0.001;
+
+impl SheetGridLayout {
+    /// Returns whether `other` is the same layout: equal counts, lengths
+    /// within [`SAME_LENGTH_MM`].
+    pub fn matches(&self, other: &Self) -> bool {
+        let close = |a: f64, b: f64| (a - b).abs() <= SAME_LENGTH_MM;
+        let pad = |a: &Padding, b: &Padding| {
+            a.values()
+                .into_iter()
+                .zip(b.values())
+                .all(|(a, b)| close(a, b))
+        };
+        self.columns == other.columns
+            && self.rows == other.rows
+            && close(self.width, other.width)
+            && close(self.height, other.height)
+            && close(self.gap.x, other.gap.x)
+            && close(self.gap.y, other.gap.y)
+            && pad(&self.sheet_margins, &other.sheet_margins)
+            && pad(&self.label_margins, &other.label_margins)
+    }
+
+    /// Returns the problems that make the layout invalid, in the wording
+    /// of the template validation; empty for a valid layout.
+    pub fn problems(&self) -> Vec<String> {
+        let media = LabelSheetMedia::new(
+            PaperSpec::new(
+                self.width,
+                self.height,
+                crate::media::DEFAULT_PAGE_RESOLUTION,
+            ),
+            self.columns,
+            self.rows,
+        )
+        .with_layout(self);
+        crate::validate::label_sheet_problems(&media)
+    }
+}
+
 impl LabelSheetMedia {
+    /// Returns the layout of the sheet.
+    pub fn layout(&self) -> SheetGridLayout {
+        SheetGridLayout {
+            width: self.paper.width,
+            height: self.paper.height,
+            columns: self.columns,
+            rows: self.rows,
+            gap: self.gap,
+            sheet_margins: self.sheet_margins,
+            label_margins: self.label_margins,
+        }
+    }
+
+    /// Returns the sheet with `layout` in place of its own, keeping the
+    /// resolution and output of the paper.
+    pub fn with_layout(&self, layout: &SheetGridLayout) -> Self {
+        Self {
+            paper: PaperSpec {
+                width: layout.width,
+                height: layout.height,
+                ..self.paper
+            },
+            columns: layout.columns,
+            rows: layout.rows,
+            gap: layout.gap,
+            sheet_margins: layout.sheet_margins,
+            label_margins: layout.label_margins,
+        }
+    }
+
     /// Returns a sheet of `columns` × `rows` labels that cover `paper`:
     /// no gap, no margins.
     pub fn new(paper: PaperSpec, columns: NonZeroU32, rows: NonZeroU32) -> Self {
@@ -264,6 +356,21 @@ mod tests {
 
     fn near(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn layouts_match_within_float_noise() {
+        let a = sheet().layout();
+        let mut b = a;
+        b.sheet_margins.left += 1e-12;
+        b.width = 210.0000000000001;
+        assert_ne!(a, b);
+        assert!(a.matches(&b));
+        b.gap.x += 0.01;
+        assert!(!a.matches(&b));
+        let mut c = a;
+        c.columns = n(a.columns.get() + 1);
+        assert!(!a.matches(&c));
     }
 
     #[test]

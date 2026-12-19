@@ -342,6 +342,13 @@ fn check_non_negative(c: &mut Collector, what: &str, v: f64) {
     }
 }
 
+/// Returns the messages of the errors `check_label_sheet` finds.
+pub(crate) fn label_sheet_problems(s: &LabelSheetMedia) -> Vec<String> {
+    let mut c = Collector(Vec::new());
+    check_label_sheet(&mut c, s);
+    c.0.into_iter().map(|i| i.message).collect()
+}
+
 /// Checks the paper, gap and margins of a label sheet, and that they leave
 /// labels with a usable area.
 fn check_label_sheet(c: &mut Collector, s: &LabelSheetMedia) {

@@ -38,6 +38,7 @@ pub mod preview;
 pub mod printing;
 pub mod reference_sheet;
 pub mod rows;
+pub mod sheet_presets;
 pub mod state;
 pub mod tapes;
 pub mod target;
@@ -81,6 +82,10 @@ pub use printing::{
 };
 pub use reference_sheet::{ReferenceSheet, ReferenceSheetOutcome, print_reference_sheet};
 pub use rows::{DataRows, ImportedRows, field_renames, import_rows};
+pub use sheet_presets::{
+    SheetPresets, clean_preset_name, delete_preset, delete_preset_at, find_presets, get_preset,
+    list_presets, list_presets_at, matching_presets, presets_path, save_preset, save_preset_at,
+};
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
 pub use stripsmith_printer::JobMedia;
 pub use stripsmith_render::{

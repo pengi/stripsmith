@@ -85,6 +85,15 @@ given margins is 0. `layout` is the area inside the margins of one label.
                  "sheet_margins": {"left": 5, "right": 5, "top": 15, "bottom": 15}}}
 ```
 
+Saved layouts: `list_label_sheet_presets` lists the user's presets (paper
+size, grid, gap, margins; not resolution or output), `save_label_sheet_preset
+{doc, name, replace?}` stores the layout of a `label_sheet` document (an
+existing name needs `replace`), `delete_label_sheet_preset {name}` removes
+one, and `use_label_sheet_preset {doc, name, expected_revision?}` applies one
+as a single undo step. New templates take `{"label_sheet": {"preset":
+"<name>"}}` instead of the grid keys. A preset is a copy: templates keep
+their layout. The tools print nothing and need no print permission.
+
 `update_media` changes single keys of a label sheet, e.g. `{"columns": 4}` or
 `{"label_margins": {"top": 2}}`; a change between `page` and `label_sheet`
 starts from the defaults of the new type and needs its required keys (see
@@ -203,7 +212,7 @@ whole job, with the issues and their rows, before anything is sent.
 
 Every tool has a `title`. `open_template`, `new_template`,
 `get_template`, `apply_commands`, `show_in_editor`, `get_data_rows`,
-`set_data_rows`, `show_data_row`, `list_documents`, `list_fonts`, `list_tape_products`, `list_page_sizes`, `use_printer_paper`, `validate` and `measure_labels` declare an
+`set_data_rows`, `show_data_row`, `list_documents`, `list_fonts`, `list_tape_products`, `list_page_sizes`, `list_label_sheet_presets`, `save_label_sheet_preset`, `delete_label_sheet_preset`, `use_label_sheet_preset`, `use_printer_paper`, `validate` and `measure_labels` declare an
 `outputSchema` and return `structuredContent` besides the JSON text.
 `render_preview` returns content only: some clients show only `structuredContent` when present, which would
 drop the image.

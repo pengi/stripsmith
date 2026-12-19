@@ -101,7 +101,11 @@ Label sheet media (`media.type` `label_sheet`: `width`, `height`, \
 `sheet_margins`, `label_margins`) is paper with a grid of equal labels: \
 the template designs one label, the printable area is inside the margins of \
 that label, and each data row prints one label, left to right, then down, \
-then on the next sheet. new_template `label_sheet` creates one; \
+then on the next sheet. new_template `label_sheet` creates one, from a grid or a saved `preset`. \
+The user's saved layouts are list_label_sheet_presets, \
+save_label_sheet_preset (from a document), delete_label_sheet_preset and \
+use_label_sheet_preset (on a document); a preset is a copy, templates keep \
+their layout. \
 render_preview shows one label, or a whole sheet with `sheet` {`rows`, \
 `number`}. \
 Editor window: the document listed with `pinned: true` is open in the \

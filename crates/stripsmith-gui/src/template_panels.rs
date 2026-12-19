@@ -18,6 +18,7 @@ use crate::inspector::{self, Form, fixed_combo, grid, row_label};
 use crate::products;
 use crate::reference_sheet;
 use crate::sheet_form;
+use crate::sheet_presets;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, round_mm};
 use crate::theme;
 
@@ -183,6 +184,9 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, media: PaperMedia<'_>) {
     let paper = media.paper();
     let landscape = paper.is_landscape();
     let view = form.state.printer.paper.clone();
+    if let PaperMedia::LabelSheet(sheet) = media {
+        sheet_presets::section(ui, form, sheet);
+    }
     theme::section_heading(ui, "Paper");
     grid("paper-grid").show(ui, |ui| {
         row_label(ui, "Size");

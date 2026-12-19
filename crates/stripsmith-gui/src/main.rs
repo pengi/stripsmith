@@ -65,6 +65,7 @@ fn main() -> ExitCode {
     match run(AppOptions {
         path,
         printers: true,
+        sheet_presets: Some(stripsmith_app::presets_path()),
         ..AppOptions::default()
     }) {
         Ok(()) => ExitCode::SUCCESS,

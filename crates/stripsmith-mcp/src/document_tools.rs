@@ -14,13 +14,14 @@ use serde_json::{Map, Value, json};
 use stripsmith_app::{
     AppError, ApplyOptions, DocId, DocumentInfo, ElementBounds, ElementFacts, Issue, LayoutFacts,
     ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row, SHEET_ALLOCATOR, ValidateOutcome,
-    Workspace, default_dpi, import_rows, read_rows,
+    Workspace, default_dpi, delete_preset, get_preset, import_rows, list_presets, read_rows,
+    save_preset,
 };
 use stripsmith_model::{
     Axis, Cassette, Command, DEFAULT_PAGE_MARGIN_MM, DEFAULT_PAGE_RESOLUTION, LabelGap,
-    LabelSheetMedia, Media, Padding, PageMedia, PageOutput, PageSize, PaperSpec, TapeProduct,
-    Template, WhenMissing, command_schema, common_page_sizes, format_mm, page_display_name,
-    resolutions, template_schema,
+    LabelSheetMedia, Media, Padding, PageMedia, PageOutput, PageSize, PaperSpec, SheetGridLayout,
+    TapeProduct, Template, WhenMissing, command_schema, common_page_sizes, format_mm,
+    page_display_name, resolutions, template_schema,
 };
 
 use crate::StripsmithServer;
@@ -60,8 +61,9 @@ pub struct NewParams {
     /// Pages start in portrait; see `landscape`.
     page_size: Option<String>,
     /// Sheet of equal labels on a page printer's paper; the template designs
-    /// one label.
-    label_sheet: Option<LabelSheetParams>,
+    /// one label. Either a grid, or a saved `preset` (see
+    /// list_label_sheet_presets).
+    label_sheet: Option<NewLabelSheet>,
     /// Turns a `page_size` page to landscape (width above height). Default
     /// false. Pages only: a label sheet has its own `landscape`.
     landscape: Option<bool>,
@@ -76,6 +78,38 @@ pub struct NewParams {
     output: Option<PageOutput>,
     /// Template name; defaults to `untitled`.
     name: Option<String>,
+}
+
+/// Sheet of `new_template` `label_sheet`: a grid, or a saved preset.
+#[derive(schemars::JsonSchema)]
+#[schemars(untagged)]
+pub enum NewLabelSheet {
+    Grid(LabelSheetParams),
+    Preset(PresetParams),
+}
+
+/// Picks the form by the key `preset`: an untagged derive reports every
+/// mistake as "did not match any variant", without the key at fault.
+impl<'de> Deserialize<'de> for NewLabelSheet {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value.get("preset").is_some() {
+            PresetParams::deserialize(value).map(Self::Preset)
+        } else {
+            LabelSheetParams::deserialize(value).map(Self::Grid)
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Saved layout for `label_sheet`; `resolution` and `output` of the
+/// template apply, the preset gives paper size, orientation, grid, gap and
+/// margins.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PresetParams {
+    /// Name of a preset from list_label_sheet_presets.
+    preset: String,
 }
 
 /// Sheet of `label_sheet`. Columns, rows, gaps and margins count in the
@@ -583,9 +617,17 @@ impl NewMedia {
             (None, None, Some(_)) if p.landscape.is_some() => {
                 invalid("`landscape` needs `page_size`, use `label_sheet.landscape`")
             }
-            (None, None, Some(sheet)) => {
+            (None, None, Some(NewLabelSheet::Grid(sheet))) => {
                 let page = page_media(&sheet.page_size, sheet.landscape, p.resolution, p.output)?;
                 sheet.media(&page).map(Self::LabelSheet)
+            }
+            (None, None, Some(NewLabelSheet::Preset(named))) => {
+                let layout =
+                    get_preset(&named.preset)?.ok_or_else(|| unknown_preset(&named.preset))?;
+                // The paper checks resolution and output; the layout then
+                // replaces its size.
+                let page = page_media("A4", false, p.resolution, p.output)?;
+                Ok(Self::LabelSheet(page.to_label_sheet().with_layout(&layout)))
             }
             _ => invalid("give exactly one of `size`, `page_size` and `label_sheet`"),
         }
@@ -651,6 +693,107 @@ impl LabelSheetParams {
         }
         Ok(media)
     }
+}
+
+fn unknown_preset(name: &str) -> ToolError {
+    ToolError::Mcp(format!(
+        "Unknown label sheet preset `{}`: see list_label_sheet_presets",
+        name.trim()
+    ))
+}
+
+/// Returns the label sheet media of document `doc`, or the error of a
+/// document with other media.
+fn sheet_media(ws: &Workspace, id: &DocId) -> Res<LabelSheetMedia> {
+    ws.template(id)?
+        .media
+        .as_label_sheet()
+        .cloned()
+        .ok_or_else(|| ToolError::Mcp("Invalid document: media is not a `label_sheet`".to_owned()))
+}
+
+/// Output of `list_label_sheet_presets`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct SheetPresetList {
+    /// Presets sorted by name.
+    presets: Vec<SheetPresetInfo>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct SheetPresetInfo {
+    name: String,
+    layout: SheetGridLayout,
+}
+
+/// Parameters of `save_label_sheet_preset`.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct SavePresetParams {
+    /// Document id from list_documents, or `editor`; its media is a
+    /// `label_sheet`.
+    doc: String,
+    /// Name of the preset: free text, trimmed, no control characters.
+    name: String,
+    /// Replaces a preset of the same name. Default false: an existing name
+    /// is an error.
+    #[serde(default)]
+    replace: bool,
+}
+
+/// Output of `save_label_sheet_preset`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct SavedPreset {
+    /// Name as stored, trimmed.
+    name: String,
+    /// A preset of this name existed and was replaced.
+    replaced: bool,
+    layout: SheetGridLayout,
+}
+
+/// Parameters of `delete_label_sheet_preset`.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct DeletePresetParams {
+    /// Name from list_label_sheet_presets.
+    name: String,
+}
+
+/// Output of `delete_label_sheet_preset`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct DeletedPreset {
+    name: String,
+    /// The layout the preset had.
+    layout: SheetGridLayout,
+}
+
+/// Parameters of `use_label_sheet_preset`.
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct UsePresetParams {
+    /// Document id from list_documents, or `editor`; its media is a
+    /// `label_sheet`.
+    doc: String,
+    /// Name from list_label_sheet_presets.
+    name: String,
+    /// Refuses the change unless the document is at this revision (from
+    /// list_documents, get_template or the last apply_commands).
+    expected_revision: Option<u64>,
+}
+
+/// Output of `use_label_sheet_preset`.
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct UsedPreset {
+    /// Name of the preset applied.
+    preset: String,
+    /// False when the document had the layout already; nothing applied.
+    changed: bool,
+    /// Media of the template now.
+    media: Media,
+    /// Media of the template before the change.
+    previous_media: Media,
+    /// Printable area of one label.
+    layout: LayoutFacts,
+    /// Validation issues after the change.
+    issues: Vec<Issue>,
+    /// Revision of the document now.
+    revision: u64,
 }
 
 /// Resolves `spec` (common name, PWG name or `<W>x<H>mm`) to page media at
@@ -830,7 +973,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Create label template",
-        description = "Creates an empty, unsaved template and returns its document id and the printable area (`layout`: printable_height, printable_dots, resolution). With `size`: laminated Brother P-touch tape of that width at a `resolution` (default: the default printer's). With `page_size` (see list_page_sizes), optionally `landscape`: a page for an ordinary page printer, 5 mm margins, 300 dpi and `output` `vector` by default (`raster` prints a bitmap at `resolution`); its `layout` is the area inside the margins. With `label_sheet` {page_size, landscape?, columns?, rows?, gap? {x, y}, sheet_margins?, label_margins?}, e.g. {\"page_size\":\"A4\",\"columns\":2,\"rows\":7}: paper for a page printer with a grid of equal labels, 3 x 8 labels without gap and sheet margins and 5 mm label margins by default, `resolution` and `output` as for a page; the template designs one label, its `layout` is the area inside the margins of that label, and each data row prints one label. Give exactly one of `size`, `page_size` and `label_sheet`. Add content with apply_commands; change the media with the `update_media` command.",
+        description = "Creates an empty, unsaved template and returns its document id and the printable area (`layout`: printable_height, printable_dots, resolution). With `size`: laminated Brother P-touch tape of that width at a `resolution` (default: the default printer's). With `page_size` (see list_page_sizes), optionally `landscape`: a page for an ordinary page printer, 5 mm margins, 300 dpi and `output` `vector` by default (`raster` prints a bitmap at `resolution`); its `layout` is the area inside the margins. With `label_sheet` {page_size, landscape?, columns?, rows?, gap? {x, y}, sheet_margins?, label_margins?}, e.g. {\"page_size\":\"A4\",\"columns\":2,\"rows\":7}, or {\"preset\":\"<name>\"} for a saved layout (list_label_sheet_presets; then no other `label_sheet` key): paper for a page printer with a grid of equal labels, 3 x 8 labels without gap and sheet margins and 5 mm label margins by default, `resolution` and `output` as for a page; the template designs one label, its `layout` is the area inside the margins of that label, and each data row prints one label. Give exactly one of `size`, `page_size` and `label_sheet`. Add content with apply_commands; change the media with the `update_media` command.",
         output_schema = schema_for_output::<Created>(),
         annotations(
             read_only_hint = false,
@@ -1251,6 +1394,123 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
         reply_structured(Ok::<_, ToolError>(PageSizeList {
             sizes: common_page_sizes().filter_map(page_size_info).collect(),
         }))
+    }
+
+    #[tool(
+        title = "List label sheet presets",
+        description = "Lists the user's saved label sheet layouts, sorted by name: `name` and `layout` (`width`, `height` of the paper in the design view, `columns`, `rows`, `gap` {x, y}, `sheet_margins`, `label_margins`). The same list as the Preset dropdown of the editor's Media panel. Presets are stored per user, apart from templates: a template keeps its own copy of the layout. Resolution and output are not part of a preset.",
+        output_schema = schema_for_output::<SheetPresetList>(),
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    fn list_label_sheet_presets(&self) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let presets = list_presets()?
+                .into_iter()
+                .map(|(name, layout)| SheetPresetInfo { name, layout })
+                .collect();
+            Ok(SheetPresetList { presets })
+        })())
+    }
+
+    #[tool(
+        title = "Save label sheet preset",
+        description = "Saves the paper size, grid, gap, sheet margins and label margins of a `label_sheet` document under `name`, for the user's other templates; the same as \"Save as preset\" in the editor. Resolution and output are not saved. An existing name is an error unless `replace` is true: ask the user before replacing. Refuses documents with other media and invalid layouts. Changes no document.",
+        output_schema = schema_for_output::<SavedPreset>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn save_label_sheet_preset(
+        &self,
+        Parameters(p): Parameters<SavePresetParams>,
+    ) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let layout = {
+                let ws = self.lock();
+                let id = ws.resolve(&Self::doc_id(&p.doc))?;
+                sheet_media(&ws, &id)?.layout()
+            };
+            let existed = list_presets()?.contains_key(p.name.trim());
+            let name = save_preset(&p.name, &layout, p.replace)?;
+            Ok(SavedPreset {
+                name,
+                replaced: existed,
+                layout,
+            })
+        })())
+    }
+
+    #[tool(
+        title = "Delete label sheet preset",
+        description = "Deletes a saved label sheet layout; the same as \"Delete preset\" in the editor. Templates keep their layout. Cannot be undone: `layout` of the result holds what the preset had. Ask the user before deleting.",
+        output_schema = schema_for_output::<DeletedPreset>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn delete_label_sheet_preset(
+        &self,
+        Parameters(p): Parameters<DeletePresetParams>,
+    ) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let layout = get_preset(&p.name)?.ok_or_else(|| unknown_preset(&p.name))?;
+            delete_preset(&p.name)?;
+            Ok(DeletedPreset {
+                name: p.name.trim().to_owned(),
+                layout,
+            })
+        })())
+    }
+
+    #[tool(
+        title = "Use label sheet preset",
+        description = "Sets the paper size, orientation, grid, gap, sheet margins and label margins of a `label_sheet` document to a saved preset, as one undo step (`AI: Label sheet preset`); the same as choosing the preset in the editor. Keeps the document's `resolution`, `output` and elements. `expected_revision` refuses the change when the document is at another revision. Returns `preset`, `changed` (false when the document had the layout already), `media`, `previous_media`, `layout` (of one label), validation `issues` and the `revision`. Refuses documents with other media and unknown presets. Prints nothing.",
+        output_schema = schema_for_output::<UsedPreset>(),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn use_label_sheet_preset(&self, Parameters(p): Parameters<UsePresetParams>) -> CallToolResult {
+        reply_structured((|| -> Res<_> {
+            let layout = get_preset(&p.name)?.ok_or_else(|| unknown_preset(&p.name))?;
+            let mut ws = self.lock();
+            let id = ws.resolve(&Self::doc_id(&p.doc))?;
+            let previous = sheet_media(&ws, &id)?;
+            let previous_media = Media::LabelSheet(previous.clone());
+            let (media, commands) = if previous.layout().matches(&layout) {
+                (previous_media.clone(), Vec::new())
+            } else {
+                let media = Media::LabelSheet(previous.with_layout(&layout));
+                let command = Command::SetMedia {
+                    media: media.clone(),
+                };
+                (media, vec![command])
+            };
+            let options = ApplyOptions {
+                label: Some(ai_label(Some("Label sheet preset"))),
+                expected_revision: p.expected_revision,
+                ..ApplyOptions::default()
+            };
+            let issues = ws.apply_with(&id, commands, options)?.issues;
+            Ok(UsedPreset {
+                preset: p.name.trim().to_owned(),
+                changed: media != previous_media,
+                media,
+                previous_media,
+                layout: ws.layout(&id)?,
+                issues,
+                revision: ws.revision(&id)?,
+            })
+        })())
     }
 
     #[tool(

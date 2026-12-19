@@ -16,7 +16,8 @@
 //! (panel forms, Properties panel), [`properties`] and [`layout_form`]
 //! (property, sizing and auto layout forms), [`template_panels`] (Media
 //! and Label panels), [`fonts`] (font selector, Fonts panel),
-//! [`sheet_form`] (label sheet rows of the Media panel),
+//! [`sheet_form`] (label sheet rows of the Media panel), [`sheet_presets`]
+//! (named label sheet layouts),
 //! [`products`] (tape product picker), [`from_printer`] ("Tape from
 //! printer" button), [`fields`] (Fields table, field rename),
 //! [`data_panel`] (data rows, batch preview), [`sheets`] (cells of the
@@ -66,6 +67,7 @@ pub mod resolved;
 pub mod ruler;
 pub mod settings;
 pub mod sheet_form;
+pub mod sheet_presets;
 pub mod sheets;
 pub mod snap;
 pub mod state;

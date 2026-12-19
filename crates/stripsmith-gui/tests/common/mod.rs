@@ -194,6 +194,7 @@ fn harness_full(
         theme: Some(theme),
         prefs,
         printers,
+        sheet_presets: None,
         previews,
     };
     // The harness sets its own theme after building the app.
@@ -526,4 +527,14 @@ pub fn edit_field_name(h: &mut Harness<'_, StripsmithApp>, name: &str) {
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
     h.run();
+}
+
+/// Returns the app like [`harness_with`] with the label sheet presets in
+/// `file`, a path in a temporary directory.
+pub fn harness_presets(file: PathBuf) -> Harness<'static, StripsmithApp> {
+    let mut h = harness_with(None, ThemePreference::Light);
+    h.state_mut().editor.inspector.sheet_presets =
+        stripsmith_gui::sheet_presets::PresetsState::new(Some(file));
+    h.run();
+    h
 }

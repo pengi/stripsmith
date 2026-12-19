@@ -26,11 +26,13 @@ use crate::print_dialog::PrintDialog;
 use crate::printer_dialogs::ConfirmTapeDialog;
 use crate::printer_panel::{PanelAction, PrinterPanel};
 use crate::settings::SettingsState;
+use crate::sheet_presets::PresetsState;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, View, template_cassette};
 use crate::toasts::{Level, Link};
 use crate::{
     auto_layout, canvas, canvas_text, data_panel, field_drag, fields, fonts, inspector,
-    print_dialog, printer_dialogs, products, settings, template_panels, theme, toolbar,
+    print_dialog, printer_dialogs, products, settings, sheet_presets, template_panels, theme,
+    toolbar,
 };
 
 /// Start-up options.
@@ -47,6 +49,9 @@ pub struct AppOptions {
     /// polls the selected printer in the background. Off by default so
     /// tests never touch the user's configuration or printers.
     pub printers: bool,
+    /// File of the label sheet presets; `None` leaves the Preset section
+    /// out, so tests never read the user's configuration.
+    pub sheet_presets: Option<PathBuf>,
     /// Whether frames wait for the preview worker: never in the app;
     /// tests that check rendered output wait.
     pub previews: PreviewWait,
@@ -111,6 +116,7 @@ impl StripsmithApp {
         for e in errors {
             editor.report(e);
         }
+        editor.inspector.sheet_presets = PresetsState::new(options.sheet_presets.clone());
         editor.zoom_mode = options.prefs.zoom;
         editor.view = View::for_mode(editor.zoom_mode);
         if let Some(path) = &options.path {
@@ -149,6 +155,7 @@ impl StripsmithApp {
     fn modal_open(&self) -> bool {
         self.files.modal_open()
             || self.editor.inspector.rename.is_some()
+            || self.editor.inspector.sheet_presets.dialog_open()
             || self.print.open
             || self.settings.open
             || self.printers.add.is_some()
@@ -552,6 +559,7 @@ impl eframe::App for StripsmithApp {
 
         files::show_dialogs(&ctx, &mut self.editor, &mut self.files);
         fields::show_rename_prompt(&ctx, &mut self.editor);
+        sheet_presets::show_dialogs(&ctx, &mut self.editor);
         printer_dialogs::show(&ctx, &mut self.printers, &mut self.editor.products);
         print_dialog::show(&ctx, &mut self.editor, &mut self.printers, &mut self.print);
         settings::show(

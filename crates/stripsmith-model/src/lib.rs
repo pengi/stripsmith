@@ -56,6 +56,7 @@ pub use element::{
 pub use error::ModelError;
 pub use label_sheet::{
     DEFAULT_SHEET_COLUMNS, DEFAULT_SHEET_ROWS, LabelGap, LabelSheetMedia, SheetGrid,
+    SheetGridLayout,
 };
 pub use media::{
     DEFAULT_PAGE_MARGIN_MM, DEFAULT_PAGE_RESOLUTION, DEFAULT_RESOLUTION, Enforce, EnforceMaterial,
