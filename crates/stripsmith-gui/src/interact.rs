@@ -656,11 +656,13 @@ fn update_drag(
 }
 
 fn finish_drag(drag: Drag, mapping: &Mapping, editor: &mut Editor) {
-    editor.live.discard();
     match drag.kind {
         DragKind::Move | DragKind::Resize(_) => {
             let commands = drag_commands(editor, &drag);
+            let before = editor.info().revision;
             editor.apply(commands);
+            editor.live.settle(before, editor.info().revision);
+            return;
         }
         DragKind::Create(tool) => match drag.create {
             Some((bounds, dir)) => tools::create(editor, tool, bounds, dir),
@@ -675,6 +677,7 @@ fn finish_drag(drag: Drag, mapping: &Mapping, editor: &mut Editor) {
         },
         DragKind::Pan | DragKind::Marquee | DragKind::Blocked => {}
     }
+    editor.live.discard();
 }
 
 /// Creates the active tool's element with its default size at `pos`.

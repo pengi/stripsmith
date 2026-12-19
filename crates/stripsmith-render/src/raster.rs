@@ -73,12 +73,23 @@ impl Coverage {
         *dst = over(*dst, value);
     }
 
-    /// Composites the alpha channel of a pixmap of the same size.
-    pub fn blend_pixmap(&mut self, pixmap: &Pixmap) {
+    /// Composites the alpha channel of `pixmap` with its corner at `x`,
+    /// `y`; parts outside clip.
+    pub fn blend_pixmap(&mut self, pixmap: &Pixmap, (x, y): (i64, i64)) {
         let w = pixmap.width() as usize;
-        for (i, px) in pixmap.pixels().iter().enumerate() {
-            self.blend((i % w) as i64, (i / w) as i64, px.alpha());
+        for (row, pixels) in pixmap.pixels().chunks_exact(w).enumerate() {
+            for (col, px) in pixels.iter().enumerate() {
+                let a = px.alpha();
+                if a != 0 {
+                    self.blend(x + col as i64, y + row as i64, a);
+                }
+            }
         }
+    }
+
+    /// Returns row `y`.
+    pub(crate) fn row(&self, y: usize) -> &[u8] {
+        &self.data[y * self.width..(y + 1) * self.width]
     }
 
     /// Returns whether the pixel prints.

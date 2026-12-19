@@ -102,7 +102,7 @@ fn row_job(ui: &Ui, p: &Palette, issue: &Issue, element: Option<&str>) -> Layout
 /// and a click on an issue selects its element.
 pub fn status_button(ui: &mut Ui, editor: &mut Editor) {
     let p = theme::current(ui);
-    let issues = &editor.preview.issues;
+    let issues = editor.preview.issues();
     let n = issues.len();
     let worst = issues.iter().map(|i| i.severity).max_by_key(|s| match s {
         Severity::Warning => 0,

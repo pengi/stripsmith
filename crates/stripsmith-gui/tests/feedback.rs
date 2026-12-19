@@ -168,7 +168,7 @@ fn issue_list_row_selects_element() {
     let mut h = harness(ThemePreference::Light);
     invalid_ean(&mut h);
     assert!(h.state().editor.selection.is_empty());
-    let issues = &h.state().editor.preview.issues;
+    let issues = h.state().editor.preview.issues();
     assert!(
         issues
             .iter()

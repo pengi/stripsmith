@@ -1,13 +1,17 @@
 //! Renders stripsmith templates to the 1-bit print raster and to colour
 //! previews.
 //!
-//! Drawing happens at device resolution into a coverage buffer, thresholded
-//! at 50 % into the [`Bitmap`] the printer takes ([`RenderTarget`]). On a
-//! tape printer the buffer is the printable area (raster lines × printable
-//! pins), placed into a head-wide bitmap at the tape's pin offset. On a page
-//! printer it is the page in the design view, clipped to the area inside
-//! the margins and turned into feed order. The preview is produced from
-//! that bitmap, so preview equals print.
+//! Rendering builds a [`Scene`] first: every drawn element becomes a group
+//! of glyphs, paths, module rectangles and images on the printer's dot grid
+//! ([`Renderer::scene`]). The [`Rasterizer`] draws the scene at device
+//! resolution into a coverage buffer, thresholded at 50 % into the
+//! [`Bitmap`] the printer takes ([`RenderTarget`]). On a tape printer the
+//! buffer is the printable area (raster lines × printable pins), placed
+//! into a head-wide bitmap at the tape's pin offset. On a page printer it
+//! is the page in the design view, clipped to the area inside the margins
+//! and turned into feed order. The preview is produced from that bitmap,
+//! so preview equals print. The rasterizer also draws a scene at other
+//! scales and in windows, for screen display.
 //!
 //! Dots are treated as square: content renders at `dpi_y`. Profiles with
 //! `dpi_x != dpi_y` print rotated content distorted by that ratio.
@@ -27,6 +31,7 @@ mod preview;
 pub mod raster;
 mod resolve;
 mod resources;
+pub mod scene;
 mod shapes;
 mod text;
 
@@ -34,21 +39,20 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_model::{
-    Axis, Bitmap, Bounds, Cassette, DeviceProfile, ElementKind, ElementRef, FontRef, FontSize,
-    ModelError, Orientation, Padding, PageMedia, TapeMargins, TapeMedia, TapeWidth, Template, bind,
-    dots_to_mm, mm_to_dots, outside_printable_area,
+    Axis, Bitmap, Bounds, Cassette, DeviceProfile, FontRef, ModelError, Orientation, Padding,
+    PageMedia, TapeMargins, TapeMedia, TapeWidth, Template, bind, dots_to_mm, mm_to_dots,
+    outside_printable_area,
 };
 
 pub use facts::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
 pub use fonts::{Embedding, FaceInfo, FontFamilyInfo, FontFile, FontSource};
 pub use issue::{RenderError, RenderIssue, RenderIssueCode};
-pub use preview::{PreviewOptions, color_rgb, encode_png, preview};
+pub use preview::{PreviewMode, PreviewOptions, color_rgb, encode_png, preview};
 pub use resources::{MemoryResources, Resources};
+pub use scene::{LabelScene, PixelRect, RasterMode, RasterScale, Rasterizer, Scene};
 pub use text::FontSample;
 
-use facts::round2;
-use raster::{Coverage, DotBounds, to_bitmap, to_page_bitmap};
-use text::{BoxPx, SizeRule, TextSpec, draw_sample, draw_text};
+use text::draw_sample;
 
 /// Largest element content rasterised, in dots (about 24 mm × 3 m bounds).
 const MAX_CONTENT_DOTS: usize = 64 * 1024 * 1024;
@@ -86,9 +90,10 @@ impl<'a> From<&'a DeviceProfile> for RenderTarget<'a> {
     }
 }
 
-/// Resolution of the design axes: `x` along the tape, `y` across it.
+/// Resolution of the design axes in dots per inch: `x` along the tape,
+/// `y` across it; equal on a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Dpi {
+pub struct Dpi {
     pub x: u32,
     pub y: u32,
 }
@@ -105,18 +110,22 @@ impl Dpi {
         Self { x: dpi, y: dpi }
     }
 
+    /// Returns `mm` along `x` in dots.
     pub fn x_mm_to_dots(self, mm: f64) -> f64 {
         mm_to_dots(mm, self.x)
     }
 
+    /// Returns `mm` along `y` in dots.
     pub fn y_mm_to_dots(self, mm: f64) -> f64 {
         mm_to_dots(mm, self.y)
     }
 
+    /// Returns `dots` along `x` in mm.
     pub fn x_dots_to_mm(self, dots: f64) -> f64 {
         dots_to_mm(dots, self.x)
     }
 
+    /// Returns `dots` along `y` in mm.
     pub fn y_dots_to_mm(self, dots: f64) -> f64 {
         dots_to_mm(dots, self.y)
     }
@@ -356,6 +365,7 @@ fn page_media(t: &Template) -> Result<&PageMedia, RenderError> {
 /// and reuse it, since loading system fonts takes time.
 pub struct Renderer {
     fonts: fonts::FontStore,
+    rasterizer: Rasterizer,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -364,17 +374,12 @@ impl std::fmt::Debug for Renderer {
     }
 }
 
-struct Scale {
-    /// Content pixels per mm.
-    dots_per_mm: f64,
-    px_per_pt: f64,
-}
-
 impl Renderer {
     /// Returns a renderer; with `system_fonts` it scans installed fonts.
     pub fn new(options: RendererOptions) -> Self {
         Self {
             fonts: fonts::FontStore::new(options.system_fonts),
+            rasterizer: Rasterizer::new(),
         }
     }
 
@@ -539,29 +544,42 @@ impl Renderer {
         target: impl Into<RenderTarget<'a>>,
         resources: &dyn Resources,
     ) -> Result<RenderedLabel, RenderError> {
+        let label = self.scene(template, data, target, resources)?;
+        Ok(label.into_rendered(&mut self.rasterizer))
+    }
+
+    /// Binds `data`, lays out the tree and builds the label's [`Scene`] for
+    /// `target`, with the issues, facts and bounds [`Renderer::render`]
+    /// reports. Fails where `render` fails.
+    pub fn scene<'a>(
+        &mut self,
+        template: &Template,
+        data: &Map<String, Value>,
+        target: impl Into<RenderTarget<'a>>,
+        resources: &dyn Resources,
+    ) -> Result<LabelScene, RenderError> {
         let prepared = self.prepare(template, data, target.into(), resources)?;
         match &prepared.sheet {
             Sheet::Tape {
                 profile,
                 tape_width,
-            } => self.render_tape(template, &prepared, profile, tape_width, resources),
-            Sheet::Page { dpi } => self.render_page(template, &prepared, *dpi, resources),
+            } => self.scene_tape(template, &prepared, profile, tape_width, resources),
+            Sheet::Page { dpi } => self.scene_page(template, &prepared, *dpi, resources),
         }
     }
 
-    fn render_tape(
+    fn scene_tape(
         &mut self,
         template: &Template,
         prepared: &Prepared<'_>,
         profile: &DeviceProfile,
         tape_width: &TapeWidth,
         resources: &dyn Resources,
-    ) -> Result<RenderedLabel, RenderError> {
+    ) -> Result<LabelScene, RenderError> {
         let t = &prepared.template;
         let tape = brother_tape(t)?;
         let cassette = tape.cassette();
         let length_mm = prepared.length_mm;
-        let length_dots = (profile.x_mm_to_dots(length_mm).round() as usize).max(1);
         let mut issues = Vec::new();
         if length_mm < profile.min_length_mm {
             issues.push(RenderIssue::new(
@@ -577,47 +595,45 @@ impl Renderer {
         let content_len = tape.fixed_content_length();
         check_outside(prepared, printable_h, content_len, &mut issues);
 
-        let mut canvas = Coverage::new(length_dots, tape_width.pin_count as usize);
-        // From the template's media, not the loaded tape, so preview and
-        // print stay identical.
-        let inverted_codes = preview::inverts_codes(&cassette.material);
-        let facts = self.draw_all(
+        let canvas = scene::Canvas {
+            origin: (tape.margins.leading, 0.0),
+            dpi: Dpi::of(profile),
+            // From the template's media, not the loaded tape, so preview
+            // and print stay identical.
+            inverted_codes: preview::inverts_codes(&cassette.material),
+        };
+        let (groups, facts) = scene::build_groups(
+            &mut self.fonts,
             template,
             prepared,
-            (tape.margins.leading, 0.0),
-            Dpi::of(profile),
-            inverted_codes,
+            &canvas,
             resources,
-            &mut canvas,
             &mut issues,
         );
-        Ok(RenderedLabel {
-            bitmap: to_bitmap(&canvas, tape_width, profile.head_pins as usize),
-            length_mm,
-            length_dots,
-            geometry: LabelGeometry::Tape(TapeGeometry {
-                cassette,
-                tape_width: tape_width.clone(),
-                dpi_x: profile.dpi_x,
-                dpi_y: profile.dpi_y,
-                head_pins: profile.head_pins,
-                margins: tape.margins,
-            }),
+        let geometry = LabelGeometry::Tape(TapeGeometry {
+            cassette,
+            tape_width: tape_width.clone(),
+            dpi_x: profile.dpi_x,
+            dpi_y: profile.dpi_y,
+            head_pins: profile.head_pins,
+            margins: tape.margins,
+        });
+        Ok(LabelScene {
+            scene: Scene::new(geometry, length_mm, groups),
             issues,
             facts,
             bounds: finite_bounds(prepared),
         })
     }
 
-    fn render_page(
+    fn scene_page(
         &mut self,
         template: &Template,
         prepared: &Prepared<'_>,
         dpi: u32,
         resources: &dyn Resources,
-    ) -> Result<RenderedLabel, RenderError> {
+    ) -> Result<LabelScene, RenderError> {
         let page = page_media(&prepared.template)?;
-        let geometry = PageGeometry::new(page, dpi);
         let mut issues = Vec::new();
         check_outside(
             prepared,
@@ -625,251 +641,26 @@ impl Renderer {
             Some(page.inner(Axis::X)),
             &mut issues,
         );
-        let (w, h) = geometry.size_dots();
-        let mut canvas = Coverage::new(w, h);
-        let inverted_codes = preview::inverts_codes(PageMedia::material());
-        let facts = self.draw_all(
+        let canvas = scene::Canvas {
+            origin: (page.margins.left, page.margins.top),
+            dpi: Dpi::square(dpi),
+            inverted_codes: preview::inverts_codes(PageMedia::material()),
+        };
+        let (groups, facts) = scene::build_groups(
+            &mut self.fonts,
             template,
             prepared,
-            (page.margins.left, page.margins.top),
-            Dpi::square(dpi),
-            inverted_codes,
+            &canvas,
             resources,
-            &mut canvas,
             &mut issues,
         );
-        let bitmap = to_page_bitmap(&canvas, &geometry);
-        Ok(RenderedLabel {
-            length_mm: prepared.length_mm,
-            length_dots: bitmap.length(),
-            bitmap,
-            geometry: LabelGeometry::Page(geometry),
+        let geometry = LabelGeometry::Page(PageGeometry::new(page, dpi));
+        Ok(LabelScene {
+            scene: Scene::new(geometry, prepared.length_mm, groups),
             issues,
             facts,
             bounds: finite_bounds(prepared),
         })
-    }
-
-    /// Draws every element of the prepared template onto `canvas`, the
-    /// label origin `origin` mm (along, across) from the canvas corner, and
-    /// returns the element facts.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_all(
-        &mut self,
-        source: &Template,
-        prepared: &Prepared<'_>,
-        origin: (f64, f64),
-        dpi: Dpi,
-        inverted_codes: bool,
-        resources: &dyn Resources,
-        canvas: &mut Coverage,
-        issues: &mut Vec<RenderIssue>,
-    ) -> Vec<ElementFacts> {
-        let scale = Scale {
-            dots_per_mm: f64::from(dpi.y) / 25.4,
-            px_per_pt: f64::from(dpi.y) / 72.0,
-        };
-        let mut facts = Vec::new();
-        // Binding keeps the element tree, so the walks of the bound and the
-        // source template visit the same elements in the same order.
-        let t = &prepared.template;
-        for ((node, src), b) in t.walk().zip(source.walk()).zip(&prepared.boxes) {
-            let mut out = Drawn {
-                issues: &mut *issues,
-                facts: &mut facts,
-            };
-            self.draw_element(
-                node.element,
-                b,
-                src.element,
-                origin,
-                dpi,
-                &scale,
-                inverted_codes,
-                resources,
-                canvas,
-                &mut out,
-            );
-        }
-        facts
-    }
-
-    /// Draws one bound element at `f`, its box in label coordinates;
-    /// `source` is the element before binding. A frame draws only its own
-    /// stroke and fill; its children are drawn as elements of their own.
-    /// `inverted_codes` draws QR codes and barcodes inverted for dark tape.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_element(
-        &mut self,
-        element: ElementRef<'_>,
-        f: &Bounds,
-        source: ElementRef<'_>,
-        origin: (f64, f64),
-        dpi: Dpi,
-        scale: &Scale,
-        inverted_codes: bool,
-        resources: &dyn Resources,
-        canvas: &mut Coverage,
-        out: &mut Drawn<'_>,
-    ) {
-        if let ElementKind::Frame(g) = element.kind()
-            && !g.fill
-            && g.stroke.is_none_or(|s| s.width <= 0.0)
-        {
-            // Invisible: nothing to draw, so no size limit applies either.
-            return;
-        }
-        let issues = &mut *out.issues;
-        let id = element.id();
-        let edges = [
-            dpi.x_mm_to_dots(origin.0 + f.x),
-            dpi.y_mm_to_dots(origin.1 + f.y),
-            dpi.x_mm_to_dots(origin.0 + f.right()),
-            dpi.y_mm_to_dots(origin.1 + f.bottom()),
-        ];
-        if !edges.iter().all(|v| v.is_finite()) {
-            // Validation reports non-finite sizes and positions.
-            return;
-        }
-        let bounds = DotBounds {
-            x0: edges[0].round() as i64,
-            y0: edges[1].round() as i64,
-            x1: edges[2].round() as i64,
-            y1: edges[3].round() as i64,
-            rotation: element.node().rotation(),
-        };
-        let (cw, ch) = bounds.content_size();
-        if cw == 0 || ch == 0 {
-            return;
-        }
-        if cw.saturating_mul(ch) > MAX_CONTENT_DOTS {
-            issues.push(RenderIssue::new(
-                RenderIssueCode::ElementTooLarge,
-                Some(id),
-                format!("Invalid size of `{id}`: {cw} x {ch} dots, expected at most {MAX_CONTENT_DOTS} dots"),
-            ));
-            return;
-        }
-        let mut cov = Coverage::new(cw, ch);
-        let push = |issues: &mut Vec<RenderIssue>, (code, msg): (RenderIssueCode, String)| {
-            issues.push(RenderIssue::new(code, Some(id), msg));
-        };
-        let mut fact = |kind: FactsKind| {
-            out.facts.push(ElementFacts {
-                element_id: id.to_owned(),
-                kind,
-            });
-        };
-        match element.kind() {
-            ElementKind::Text(p) => {
-                let spec = TextSpec {
-                    element: id,
-                    content: &p.content,
-                    font: &p.font,
-                    size: match p.size {
-                        FontSize::Fixed(pt) => SizeRule::Fixed(pt),
-                        FontSize::FitBox { max } => SizeRule::Fit(max),
-                    },
-                    align_h: p.align.horizontal,
-                    align_v: p.align.vertical,
-                    line_spacing: p.line_spacing,
-                    px_per_pt: scale.px_per_pt,
-                };
-                let area = BoxPx {
-                    x: 0.0,
-                    y: 0.0,
-                    w: cw as f32,
-                    h: ch as f32,
-                };
-                let out = draw_text(&mut self.fonts, &mut cov, area, &spec);
-                for note in out.notes {
-                    push(issues, note);
-                }
-                // Zero when no font resolved; the issue says why.
-                if out.size_pt > 0.0 {
-                    fact(FactsKind::Text(TextFacts {
-                        size_pt: round2(out.size_pt),
-                    }));
-                }
-                let (ow, oh) = out.overflow_px;
-                let mm = |px: f32| f64::from(px) / scale.dots_per_mm;
-                let mut parts = Vec::new();
-                if ow > OVERFLOW_TOLERANCE_DOTS {
-                    parts.push(format!("{:.1} mm too wide", mm(ow)));
-                }
-                if oh > OVERFLOW_TOLERANCE_DOTS {
-                    parts.push(format!("{:.1} mm too tall", mm(oh)));
-                }
-                if !parts.is_empty() {
-                    push(
-                        issues,
-                        (
-                            RenderIssueCode::TextOverflow,
-                            format!(
-                                "Cannot fit text of `{id}` in bounds at {:.1} pt: {}",
-                                out.size_pt,
-                                parts.join(", ")
-                            ),
-                        ),
-                    );
-                }
-            }
-            ElementKind::Barcode(p) => {
-                match barcode::draw_barcode(
-                    &mut self.fonts,
-                    &mut cov,
-                    p,
-                    scale.px_per_pt,
-                    scale.dots_per_mm,
-                    id,
-                    inverted_codes,
-                ) {
-                    Ok((notes, facts)) => {
-                        notes.into_iter().for_each(|n| push(issues, n));
-                        fact(FactsKind::Barcode(facts));
-                    }
-                    Err((note, facts)) => {
-                        push(issues, note);
-                        facts.into_iter().for_each(|f| fact(FactsKind::Barcode(f)));
-                        shapes::draw_cross(&mut cov);
-                    }
-                }
-            }
-            ElementKind::Qr(p) => {
-                match barcode::draw_qr(&mut cov, p, scale.dots_per_mm, id, inverted_codes) {
-                    Ok((notes, facts)) => {
-                        notes.into_iter().for_each(|n| push(issues, n));
-                        fact(FactsKind::Qr(facts));
-                    }
-                    Err((note, facts)) => {
-                        push(issues, note);
-                        facts.into_iter().for_each(|f| fact(FactsKind::Qr(f)));
-                        shapes::draw_cross(&mut cov);
-                    }
-                }
-            }
-            ElementKind::Image(p) => {
-                // An empty path, typically an optional field left blank,
-                // means no image, as empty content means no text.
-                if p.asset.trim().is_empty() {
-                    return;
-                }
-                let result = match resources.asset(&p.asset) {
-                    Some(data) => picture::draw_image(&mut cov, p, data, id),
-                    None => Err((
-                        RenderIssueCode::MissingAsset,
-                        missing_asset_message(&p.asset, source.kind(), id),
-                    )),
-                };
-                if let Err(note) = result {
-                    push(issues, note);
-                    shapes::draw_cross(&mut cov);
-                }
-            }
-            ElementKind::Frame(p) => shapes::draw_rect(&mut cov, p, scale.dots_per_mm),
-            ElementKind::Line(p) => shapes::draw_line(&mut cov, p, scale.dots_per_mm),
-        }
-        bounds.composite(&cov, canvas);
     }
 }
 
@@ -911,26 +702,6 @@ fn finite_bounds(prepared: &Prepared<'_>) -> Vec<ElementBounds> {
         .collect()
 }
 
-/// Issues and facts collected while drawing elements.
-struct Drawn<'a> {
-    issues: &'a mut Vec<RenderIssue>,
-    facts: &'a mut Vec<ElementFacts>,
-}
-
-/// Names the resolved path and, when a placeholder produced it, the
-/// expression it came from.
-fn missing_asset_message(resolved: &str, source: &ElementKind, id: &str) -> String {
-    match source {
-        ElementKind::Image(src) if src.asset != resolved => {
-            format!(
-                "Missing asset `{resolved}` (from `{}`) for `{id}`",
-                src.asset
-            )
-        }
-        _ => format!("Missing asset `{resolved}` for `{id}`"),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_util {
     use crate::resources::MemoryResources;
@@ -953,8 +724,8 @@ pub(crate) mod test_util {
 mod tests {
     use super::*;
     use stripsmith_model::{
-        Arrangement, BarcodeProps, FrameProps, FreeChild, ImageProps, LabelLength, Media, Node,
-        Point, Size, Stroke, Symbology, WhenMissing, pt_p750w,
+        Arrangement, BarcodeProps, ElementKind, FontSize, FrameProps, FreeChild, ImageProps,
+        LabelLength, Media, Node, Point, Size, Stroke, Symbology, WhenMissing, pt_p750w,
     };
 
     fn renderer() -> Renderer {

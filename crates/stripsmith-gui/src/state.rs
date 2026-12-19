@@ -29,6 +29,7 @@ use crate::fonts::FontsState;
 use crate::inspector::InspectorState;
 use crate::live::LiveRender;
 use crate::prefs::ZoomMode;
+use crate::preview_worker::{PreviewWait, PreviewWorker};
 use crate::products::ProductsState;
 use crate::resolved;
 use crate::toasts::{Level, Toasts};
@@ -321,11 +322,21 @@ pub struct Editor {
     pub products: ProductsState,
     /// Data rows of the data panel; session data, not in the template.
     pub data: DataState,
+    /// Background renderer of the canvas, drag, thumbnail and print
+    /// previews.
+    pub previews: PreviewWorker,
 }
 
 impl Editor {
-    /// Returns an editor on `workspace` showing `doc`.
-    pub fn new(workspace: SharedWorkspace, doc: DocId) -> Self {
+    /// Returns an editor on `workspace` showing `doc`; its preview
+    /// worker wakes `ctx` and makes frames wait as `wait` says.
+    pub fn new(
+        ctx: &egui::Context,
+        workspace: SharedWorkspace,
+        doc: DocId,
+        wait: PreviewWait,
+    ) -> Self {
+        let previews = PreviewWorker::spawn(ctx.clone(), workspace.clone(), wait);
         let cache = {
             let mut ws = lock_ws(&workspace);
             ws.set_editor(Some(doc.clone()))
@@ -351,6 +362,7 @@ impl Editor {
             fonts: FontsState::default(),
             products: ProductsState::default(),
             data: DataState::default(),
+            previews,
         }
     }
 
@@ -562,15 +574,22 @@ impl Editor {
         self.inspector.scale_on_width_change = scale;
         self.tool = Tool::Select;
         self.live.discard();
+        // The previous document's preview must not show on this one.
+        self.preview = PreviewCache::default();
         self.fonts.invalidate();
     }
 
     /// Publishes the selection to the workspace when it changed since the
-    /// last call, for other clients (MCP `get_template`).
-    pub fn publish_selection(&mut self) {
-        if self.selection != self.published {
+    /// last call, for other clients (MCP `get_template`). While another
+    /// client holds the workspace, tries again in a later frame.
+    pub fn publish_selection(&mut self, ctx: &egui::Context) {
+        if self.selection == self.published {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        if let Some(mut ws) = try_lock_ws(&workspace, ctx) {
+            ws.set_editor_selection(self.selection.clone());
             self.published = self.selection.clone();
-            self.ws().set_editor_selection(self.published.clone());
         }
     }
 
@@ -578,18 +597,25 @@ impl Editor {
     /// shows it: resolved for the shown data row, else from the stored
     /// tree where it holds without layout.
     pub fn bounds(&self, id: &str) -> Option<Bounds> {
-        self.preview
-            .resolved
-            .as_ref()
+        self.resolved()
             .and_then(|r| r.bounds(id))
             .or_else(|| resolved::stored_bounds(self.template(), id))
+    }
+
+    /// Returns the resolved layout the canvas shows: the draft of an edit
+    /// that just applied until the preview catches up, else the preview's.
+    fn resolved(&self) -> Option<&resolved::Resolved> {
+        self.live
+            .settling()
+            .map(|d| &d.resolved)
+            .or_else(|| self.preview.resolved())
     }
 
     /// Returns the label length of the shown data row, mm: hug and auto
     /// layout make it depend on the row's values.
     pub fn label_length_mm(&self) -> f64 {
         let t = self.template();
-        self.preview.resolved.as_ref().map_or_else(
+        self.resolved().map_or_else(
             || t.label_length().unwrap_or_else(|| t.label_length_for(0.0)),
             |r| r.length_mm,
         )
@@ -611,9 +637,11 @@ impl Editor {
         }
     }
 
-    /// Returns the printable height of the document's tape, mm.
+    /// Returns the printable height of the document's tape or page, mm.
     pub fn printable_height_mm(&self) -> Option<f64> {
-        self.ws().layout(&self.doc).ok().map(|l| l.printable_height)
+        stripsmith_app::layout_of(self.template())
+            .ok()
+            .map(|l| l.printable_height)
     }
 
     /// Drops selected ids whose elements no longer exist (after undo,

@@ -20,8 +20,9 @@ use stripsmith_model::{
     mm_to_dots,
 };
 use stripsmith_render::{
-    ElementBounds, ElementFacts, FontFamilyInfo, FontSample, MeasuredLabel, MemoryResources,
-    PreviewOptions, RenderedLabel, Renderer, RendererOptions, Resources, encode_png,
+    ElementBounds, ElementFacts, FontFamilyInfo, FontSample, LabelScene, MeasuredLabel,
+    MemoryResources, PreviewOptions, RenderedLabel, Renderer, RendererOptions, Resources,
+    encode_png,
 };
 
 use crate::check::{ValidateOutcome, check_template_rows};
@@ -944,6 +945,39 @@ impl Workspace {
             .render(template, data, target.render_target(), &resources)?)
     }
 
+    /// Builds the scene of `template` (the document's own when `None`)
+    /// with the document's assets and fonts.
+    fn scene_with(
+        &mut self,
+        idx: usize,
+        template: Option<&Template>,
+        data: &Map<String, Value>,
+    ) -> Result<LabelScene> {
+        let doc = &self.docs[idx].1;
+        let template = template.unwrap_or(&doc.document.template);
+        let target = target_of(template)?;
+        let resources = Layered {
+            doc: &doc.resources,
+            extra: &self.extra_fonts,
+        };
+        Ok(self
+            .renderer
+            .scene(template, data, target.render_target(), &resources)?)
+    }
+
+    /// Builds the scene of `template` with `data` bound like
+    /// [`Workspace::render_template`], without rasterizing. The scene
+    /// holds its fonts and images, so it rasterizes without the workspace.
+    pub fn template_scene(
+        &mut self,
+        id: &DocId,
+        template: &Template,
+        data: &Map<String, Value>,
+    ) -> Result<LabelScene> {
+        let idx = self.index(id)?;
+        self.scene_with(idx, Some(template), data)
+    }
+
     /// Renders `template` with `data` bound, using the assets and embedded
     /// fonts of document `id`. The document stays unchanged; front ends
     /// render edits in progress (a drag) this way before applying them.
@@ -1021,6 +1055,18 @@ impl Workspace {
         numbered(rows)
             .iter()
             .map(|(_, row)| self.render_at(idx, row))
+            .collect()
+    }
+
+    /// Builds the scene of one label per row like
+    /// [`Workspace::render_labels`] (no rows: one label with field
+    /// defaults), without rasterizing. Render issues stay on each
+    /// [`LabelScene`].
+    pub fn label_scenes(&mut self, id: &DocId, rows: &[Row]) -> Result<Vec<LabelScene>> {
+        let idx = self.index(id)?;
+        numbered(rows)
+            .iter()
+            .map(|(_, row)| self.scene_with(idx, None, row))
             .collect()
     }
 

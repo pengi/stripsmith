@@ -95,9 +95,12 @@ pub fn commit(editor: &mut Editor) {
     let Some(session) = editor.canvas.take_text() else {
         return;
     };
-    editor.live.discard();
     if session.text != session.original && is_text(editor.template(), &session.id) {
+        let before = editor.info().revision;
         editor.apply_labelled(EDIT_TEXT_LABEL, vec![session.command()]);
+        editor.live.settle(before, editor.info().revision);
+    } else {
+        editor.live.discard();
     }
 }
 

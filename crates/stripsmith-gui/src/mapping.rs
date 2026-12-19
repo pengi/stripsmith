@@ -8,16 +8,17 @@ use stripsmith_model::{Axis, Bounds, DeviceProfile, Media, PageMedia, Template, 
 const POINTS_PER_INCH: f64 = 96.0;
 const MM_PER_INCH: f64 = 25.4;
 
-/// Layout of the preview image of a label or page, in preview pixels.
+/// Layout of the preview image of a label or page, in layout pixels: the
+/// pixels of `stripsmith_render::preview` at scale 1.
 ///
-/// Tape mirrors `stripsmith_render::preview` at scale 1: the image spans
-/// the nominal tape width (at least the printable pins) across, the
-/// printable pins sit centred in it, and one pixel is one dot across the
-/// tape. Along the tape the preview keeps physical proportions, so a pixel
-/// is `25.4 / dpi_y` mm in both directions.
+/// On tape the image spans the nominal tape width (at least the printable
+/// pins) across, the printable pins sit centred in it, and one pixel is
+/// one dot across the tape. Along the tape the preview keeps physical
+/// proportions, so a pixel is `25.4 / dpi_y` mm in both directions.
 ///
-/// A page shows the whole sheet at [`preview_scale`]; its printable area
-/// lies inside the four margins.
+/// A page shows the whole sheet, one pixel per printer dot; its printable
+/// area lies inside the four margins. Preview textures cover parts of
+/// this image at their own scale ([`crate::preview`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LabelLayout {
     /// Image size in pixels.
@@ -36,33 +37,6 @@ pub struct LabelLayout {
     pub trailing_mm: f64,
     /// Width of the image in mm: the label length, the page width.
     pub length_mm: f64,
-}
-
-/// Returns the preview pixels per printer dot that front ends render
-/// `media` at: 1 for tape, so dots stay sharp when zoomed; for a page,
-/// [`stripsmith_app::default_preview_scale`], so an A4 sheet at 300 dpi
-/// stays near 2000 px on its long side.
-pub fn preview_scale(media: &Media) -> f32 {
-    match media {
-        Media::Page(_) => stripsmith_app::default_preview_scale(media),
-        Media::Tape(_) | Media::Label(_) => 1.0,
-    }
-}
-
-/// Returns the scale of a thumbnail of `media` whose long side is about
-/// `long_px` pixels: 1 for tape, whose labels are small.
-pub fn thumb_scale(media: &Media, long_px: f64) -> f32 {
-    match media {
-        Media::Page(p) => {
-            let long_dots = mm_to_dots(p.width.max(p.height), p.resolution);
-            if long_dots > 0.0 {
-                (long_px / long_dots).min(1.0) as f32
-            } else {
-                1.0
-            }
-        }
-        Media::Tape(_) | Media::Label(_) => 1.0,
-    }
 }
 
 impl LabelLayout {
@@ -84,20 +58,18 @@ impl LabelLayout {
         length_mm: f64,
     ) -> Option<Self> {
         match &template.media {
-            Media::Page(page) => Some(Self::page(page, preview_scale(&template.media))),
+            Media::Page(page) => Some(Self::page(page)),
             _ => Self::with_length(template, profile?, length_mm),
         }
     }
 
-    /// Returns the layout of a page preview at `scale` pixels per dot,
-    /// sized like `stripsmith_render::preview` sizes it.
-    pub fn page(page: &PageMedia, scale: f32) -> Self {
+    /// Returns the layout of a page preview, sized like
+    /// `stripsmith_render::preview` sizes it at scale 1.
+    pub fn page(page: &PageMedia) -> Self {
         let dots = |mm: f64| mm_to_dots(mm, page.resolution).round().max(1.0);
-        let scale = f64::from(scale);
-        let px = |mm: f64| (dots(mm) * scale).round().max(1.0);
-        let width = px(page.width);
-        let height = px(page.height);
-        let px_per_mm = mm_to_dots(1.0, page.resolution) * scale;
+        let width = dots(page.width);
+        let height = dots(page.height);
+        let px_per_mm = mm_to_dots(1.0, page.resolution);
         let m = &page.margins;
         Self {
             width_px: width as f32,
@@ -237,24 +209,6 @@ impl Mapping {
             self.origin.x + ((l.length_mm - l.trailing_mm) * l.px_per_mm) as f32 * self.scale;
         (lead, trail)
     }
-
-    /// Returns the image texture coordinates (0..1) of element bounds,
-    /// for drawing the rendered content of bounds elsewhere.
-    pub fn bounds_uv(&self, bounds: &Bounds) -> Rect {
-        let r = self.bounds_rect(bounds);
-        let img = self.image_rect();
-        let size = img.size();
-        Rect::from_min_max(
-            pos2(
-                (r.min.x - img.min.x) / size.x,
-                (r.min.y - img.min.y) / size.y,
-            ),
-            pos2(
-                (r.max.x - img.min.x) / size.x,
-                (r.max.y - img.min.y) / size.y,
-            ),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -336,8 +290,6 @@ mod tests {
                 };
                 std::mem::swap(&mut p.width, &mut p.height);
             }
-            let scale = preview_scale(&t.media);
-            assert!(scale < 1.0);
             let label = renderer
                 .render(
                     &t,
@@ -347,7 +299,7 @@ mod tests {
                 )
                 .unwrap();
             let img = label.preview(&stripsmith_render::PreviewOptions {
-                scale,
+                scale: 1.0,
                 ..Default::default()
             });
             let l = LabelLayout::of(&t, None, label.length_mm).unwrap();
@@ -355,7 +307,6 @@ mod tests {
                 (l.width_px as u32, l.height_px as u32),
                 (img.width(), img.height())
             );
-            assert!(img.width().max(img.height()) <= 2000);
             let m = Mapping::centered(l, pos2(0.0, 0.0), Vec2::ZERO, 1.0);
             // Content coordinates start inside the 5 mm margins.
             let origin = m.to_screen(0.0, 0.0) - m.image_rect().min;

@@ -1,15 +1,13 @@
 //! Centre canvas: label preview texture, guides, selection overlays, zoom
 //! and pan. Pointer and keyboard handling live in [`crate::interact`].
 
-use std::time::Instant;
+use std::sync::Arc;
 
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    self, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use stripsmith_app::{DocId, ElementFacts, Issue, Row};
 use stripsmith_model::{Bounds, Media, Severity};
-use stripsmith_render::PreviewOptions;
 
 use crate::auto_layout::{self, Preview};
 use crate::canvas_text::{self, TextSession};
@@ -17,7 +15,10 @@ use crate::data_panel::row_hash;
 use crate::field_drag::FieldDrag;
 use crate::interact::{self, Drag, DragKind, Handle};
 use crate::layout_overlay;
-use crate::mapping::{LabelLayout, Mapping, preview_scale};
+use crate::live;
+use crate::mapping::{LabelLayout, Mapping};
+use crate::preview::{self, Look, PreviewImage, Region};
+use crate::preview_worker::{Job, Reply, SceneInfo, SceneKey, Slot};
 use crate::resolved::{self, Resolved};
 use crate::state::{Editor, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
@@ -29,32 +30,48 @@ const FIT_PADDING: f32 = 48.0;
 /// Overhang of snap guides beyond the label, points.
 const GUIDE_OVERHANG: f32 = 12.0;
 
-/// Rendered preview of the document's current revision with the selected
-/// data row.
-#[derive(Default)]
-pub struct PreviewCache {
+/// Last request of the canvas to the preview worker.
+#[derive(Debug, Clone, PartialEq)]
+struct Request {
     /// Document, revision and hash of the bound row values.
-    key: Option<(DocId, u64, u64)>,
-    /// Row values of the last render.
-    pub data: Row,
-    texture: Option<TextureHandle>,
-    /// Model validation, missing asset and render issues of the revision.
-    pub issues: Vec<Issue>,
-    /// Resolved sizes of text, barcode and QR elements in the render.
-    pub facts: Vec<ElementFacts>,
-    /// Render failure of the revision, unchanged library message.
-    pub error: Option<String>,
-    /// Time of the last render and preview conversion, ms.
-    pub render_ms: Option<f32>,
-    /// Label length and element bounds of the render; `None` when it
-    /// failed.
-    pub resolved: Option<Resolved>,
+    key: (DocId, u64, u64),
+    /// Part of the preview to rasterize; `None` before the canvas was
+    /// laid out.
+    view: Option<(Look, Rect)>,
+}
+
+/// Raster of the canvas preview.
+#[derive(Debug, Default)]
+enum Raster {
+    #[default]
+    None,
+    /// Texture of the scene `key`, placed at its own view.
+    Shown { key: SceneKey, image: PreviewImage },
+    /// Rasterizing failed, unchanged library message.
+    Failed(String),
+}
+
+/// Preview of the document's current revision with the selected data row,
+/// rendered by the preview worker. Shows the last reply until a newer one
+/// arrives.
+#[derive(Debug, Default)]
+pub struct PreviewCache {
+    requested: Option<Request>,
+    /// Scene of the last reply: issues, facts and resolved layout.
+    scene: Option<Arc<SceneInfo>>,
+    raster: Raster,
 }
 
 impl PreviewCache {
+    /// Returns the model validation, missing asset and render issues of
+    /// the shown revision.
+    pub fn issues(&self) -> &[Issue] {
+        self.scene.as_ref().map_or(&[], |s| &s.issues)
+    }
+
     /// Returns the issues of element `id`.
     pub fn issues_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Issue> + 'a {
-        self.issues
+        self.issues()
             .iter()
             .filter(move |i| i.element_id.as_deref() == Some(id))
     }
@@ -66,7 +83,81 @@ impl PreviewCache {
 
     /// Returns the render facts of element `id`.
     pub fn facts_of(&self, id: &str) -> Option<&ElementFacts> {
-        self.facts.iter().find(|f| f.element_id == id)
+        self.built()?.facts.iter().find(|f| f.element_id == id)
+    }
+
+    /// Returns the label length and element bounds of the shown render;
+    /// `None` before the first and when it failed.
+    pub fn resolved(&self) -> Option<&Resolved> {
+        self.built().map(|b| &b.resolved)
+    }
+
+    /// Returns the row values of the shown render.
+    pub fn data(&self) -> Option<&Row> {
+        self.scene.as_ref().map(|s| &s.data)
+    }
+
+    /// Returns the render failure of the shown revision, unchanged
+    /// library message, or the failure to rasterize it.
+    pub fn error(&self) -> Option<&str> {
+        match (self.scene.as_ref().map(|s| &s.built), &self.raster) {
+            (Some(Err(e)), _) => Some(e),
+            (_, Raster::Failed(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Returns the time the worker took to build the shown scene and
+    /// rasterize its texture, ms.
+    pub fn render_ms(&self) -> Option<f32> {
+        match (&self.scene, &self.raster) {
+            (Some(s), Raster::Shown { image, .. }) => Some(s.ms + image.ms),
+            _ => None,
+        }
+    }
+
+    /// Returns the texture to paint: none while the shown scene failed.
+    pub fn image(&self) -> Option<&PreviewImage> {
+        match (&self.raster, self.built()) {
+            (Raster::Shown { image, .. }, Some(_)) => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the canvas shows the document at `revision` or
+    /// later: its texture, or the failure to render it.
+    pub fn shows_revision(&self, revision: u64) -> bool {
+        let at = |key: &SceneKey| matches!(key, SceneKey::Document { revision: r, .. } if *r >= revision);
+        match (&self.scene, &self.raster) {
+            (Some(s), _) if s.built.is_err() => at(&s.key),
+            (_, Raster::Shown { key, .. }) => at(key),
+            _ => false,
+        }
+    }
+
+    fn built(&self) -> Option<&crate::preview_worker::Built> {
+        self.scene.as_ref()?.built.as_ref().ok()
+    }
+
+    /// Takes the worker's newest canvas reply for `doc`.
+    fn receive(&mut self, editor_doc: &DocId, reply: Reply) {
+        let Reply::Scene { scene, image } = reply else {
+            return;
+        };
+        if scene.key.doc() != editor_doc {
+            return;
+        }
+        match image {
+            Some(Ok(image)) => {
+                self.raster = Raster::Shown {
+                    key: scene.key.clone(),
+                    image,
+                };
+            }
+            Some(Err(e)) => self.raster = Raster::Failed(e),
+            None => {}
+        }
+        self.scene = Some(scene);
     }
 }
 
@@ -207,97 +298,102 @@ impl CanvasState {
     }
 }
 
-/// Re-renders the preview texture when the document revision or the
-/// selected row's values changed.
+/// Takes the worker's newest canvas and draft replies, and asks for the
+/// scene of the document's current revision with the selected row when
+/// it differs from the last request, at the last requested view. Runs at
+/// the start of each frame, so the panels show the issues and facts of
+/// the shown render; never waits for the worker (see
+/// [`crate::preview_worker::PreviewWait`]).
 pub fn refresh_preview(ctx: &egui::Context, editor: &mut Editor) {
-    let info = editor.info();
-    let data = editor.data.selected_data();
-    let key = (info.id.clone(), info.revision, row_hash(&data));
-    if editor.preview.key.as_ref() == Some(&key) {
-        return;
-    }
-    editor.preview.key = Some(key);
-    // Panels drawn earlier in this frame show the new issues next frame.
-    ctx.request_repaint();
-    editor.preview.error = None;
-    editor.preview.data = data.clone();
-    editor.preview.facts.clear();
-    let mut issues: Vec<Issue> = stripsmith_app::template_target(editor.template())
-        .map(|target| target.validate(editor.template(), None))
-        .unwrap_or_default();
-    let scale = preview_scale(&editor.template().media);
-    let filter = texture_filter(&editor.template().media);
-    let started = Instant::now();
-    let rendered = {
-        let mut ws = editor.ws();
-        if let Ok(d) = ws.document(&editor.doc) {
-            issues.extend(d.missing_assets().iter().map(|p| Issue::missing_asset(p)));
-        }
-        ws.render_labels(&editor.doc, &[data])
-    };
-    let resolved = rendered
-        .as_ref()
-        .ok()
-        .and_then(|labels| labels.first())
-        .map(|label| Resolved::new(label.length_mm, &label.bounds));
-    let cache = &mut editor.preview;
-    cache.resolved = resolved;
-    match rendered {
-        Ok(labels) => {
-            let Some(label) = labels.into_iter().next() else {
-                cache.issues = issues;
-                return;
-            };
-            issues.extend(
-                label
-                    .issues
-                    .iter()
-                    .cloned()
-                    .map(|i| Issue::from_render(i, None)),
-            );
-            cache.facts = label.facts.clone();
-            let img = label.preview(&PreviewOptions {
-                scale,
-                show_printable_area: false,
-                show_margins: false,
-                show_bounds: false,
-            });
-            cache.render_ms = Some(started.elapsed().as_secs_f32() * 1000.0);
-            let size = [img.width() as usize, img.height() as usize];
-            let max_side = ctx.input(|i| i.max_texture_side);
-            if size[0] > max_side || size[1] > max_side {
-                cache.error = Some(format!(
-                    "[canvas error]: Preview too large, {} px exceeds texture limit {max_side} px",
-                    size[0].max(size[1])
-                ));
-                cache.texture = None;
-            } else {
-                let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                match &mut cache.texture {
-                    Some(t) => t.set(image, filter),
-                    None => {
-                        cache.texture = Some(ctx.load_texture("label-preview", image, filter));
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            cache.error = Some(e.to_string());
-            cache.texture = None;
-            cache.render_ms = None;
-        }
-    }
-    cache.issues = issues;
+    receive(ctx, editor);
+    live::poll(editor);
+    let view = editor.preview.requested.as_ref().and_then(|r| r.view);
+    request(ctx, editor, view);
 }
 
-/// Returns the texture filter of a preview of `media`: nearest for tape,
-/// whose dots show when zoomed in; linear for a page, whose preview is
-/// scaled down from the printer's dots.
-pub fn texture_filter(media: &Media) -> TextureOptions {
-    match media {
-        Media::Page(_) => TextureOptions::LINEAR,
-        Media::Tape(_) | Media::Label(_) => TextureOptions::NEAREST,
+/// Applies the worker's newest canvas reply.
+fn receive(ctx: &egui::Context, editor: &mut Editor) {
+    if let Some(reply) = editor.previews.take(Slot::Canvas) {
+        editor.preview.receive(&editor.doc, reply);
+        // Panels drawn earlier in this frame show the new issues next
+        // frame.
+        ctx.request_repaint();
     }
+}
+
+/// Queues the scene of the current revision and row with `view` unless
+/// that is the last request.
+fn request(ctx: &egui::Context, editor: &mut Editor, view: Option<(Look, Rect)>) {
+    let info = editor.info();
+    let data = editor.data.selected_data();
+    let request = Request {
+        key: (info.id.clone(), info.revision, row_hash(&data)),
+        view,
+    };
+    if editor.preview.requested.as_ref() == Some(&request) {
+        return;
+    }
+    editor.preview.requested = Some(request);
+    editor.previews.submit(
+        Slot::Canvas,
+        Job::Document {
+            doc: info.id,
+            revision: info.revision,
+            data,
+            region: view.map(|(look, window)| Region::Window { look, window }),
+        },
+    );
+    receive(ctx, editor);
+}
+
+/// Returns the look of the canvas preview and the part of it, in layout
+/// pixels, the canvas shows at `mapping`.
+fn visible(ctx: &egui::Context, editor: &Editor, mapping: &Mapping) -> Option<(Look, Rect)> {
+    let rect = editor.canvas.rect?;
+    let px_per_dot = f64::from(mapping.scale * ctx.pixels_per_point());
+    let look = Look::for_screen(&editor.template().media, px_per_dot);
+    let to_layout = |p: egui::Pos2| ((p - mapping.origin) / mapping.scale).to_pos2();
+    Some((
+        look,
+        Rect::from_min_max(to_layout(rect.min), to_layout(rect.max)),
+    ))
+}
+
+/// Returns the region of the preview to rasterize for the canvas as laid
+/// out in this frame: the visible part with a margin.
+pub(crate) fn view_region(ctx: &egui::Context, editor: &Editor) -> Option<Region> {
+    let mapping = editor.canvas.mapping?;
+    let (look, shown) = visible(ctx, editor, &mapping)?;
+    let max_side = ctx.input(|i| i.max_texture_side);
+    Some(Region::Window {
+        look,
+        window: preview::window_around(shown, look, max_side),
+    })
+}
+
+/// Asks for a raster of the canvas preview when the last one does not
+/// cover the part of the label the canvas shows at `mapping`, or has
+/// another look.
+fn request_view(ctx: &egui::Context, editor: &mut Editor, mapping: &Mapping) {
+    let Some((look, shown)) = visible(ctx, editor, mapping) else {
+        return;
+    };
+    let image = Rect::from_min_size(egui::Pos2::ZERO, mapping.layout.size());
+    let needed = shown.intersect(image);
+    let covered = editor
+        .preview
+        .requested
+        .as_ref()
+        .and_then(|r| r.view)
+        .is_some_and(|(l, window)| {
+            l == look && (!needed.is_positive() || window.contains_rect(needed))
+        });
+    if covered {
+        return;
+    }
+    let max_side = ctx.input(|i| i.max_texture_side);
+    let window = preview::window_around(shown, look, max_side);
+    request(ctx, editor, Some((look, window)));
 }
 
 /// Returns the zoom that fits `layout` into `rect` with padding.
@@ -360,6 +456,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     zoom_and_scroll(ui, &response, rect, &layout, editor);
     let mapping = Mapping::centered(layout, rect.center(), editor.view.pan, editor.view.zoom);
     editor.canvas.mapping = Some(mapping);
+    request_view(ui.ctx(), editor, &mapping);
 
     interact::pointer(ui, &response, &mapping, editor);
     interact::keyboard(ui, &response, editor);
@@ -433,10 +530,8 @@ fn layout_hint(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
 pub(crate) fn painted_bounds(editor: &Editor, id: &str) -> Option<Bounds> {
     editor
         .live
-        .resolved
-        .as_ref()
-        .filter(|_| editor.canvas.shows_draft())
-        .and_then(|r| r.bounds(id))
+        .shown(editor.canvas.shows_draft())
+        .and_then(|d| d.resolved.bounds(id))
         .or_else(|| editor.bounds(id))
 }
 
@@ -495,33 +590,34 @@ fn paint_shadow(painter: &egui::Painter, img: Rect) {
     }
 }
 
-fn full_uv() -> Rect {
-    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0))
+/// Paints the sheet `img` in `fill` under a preview texture, so parts no
+/// texture covers yet show the tape or paper.
+fn paint_sheet(painter: &egui::Painter, img: Rect, fill: Color32) {
+    paint_shadow(painter, img);
+    painter.rect_filled(img, CornerRadius::ZERO, fill);
 }
 
 fn paint_label(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p: &theme::Palette) {
+    let fill = preview::media_fill(&editor.template().media).unwrap_or(p.surface);
     // A live draft render replaces the preview while a drag or a text
     // edit runs; its length may differ from the document's (automatic
     // length).
-    if editor.canvas.shows_draft()
-        && let Some((tex, layout)) = &editor.live.texture
-    {
-        let img = Rect::from_min_size(mapping.origin, layout.size() * mapping.scale);
-        paint_shadow(painter, img);
-        painter.image(tex.id(), img, full_uv(), Color32::WHITE);
+    if let Some(draft) = editor.live.shown(editor.canvas.shows_draft()) {
+        let img = Rect::from_min_size(mapping.origin, draft.layout.size() * mapping.scale);
+        paint_sheet(painter, img, fill);
+        draft
+            .image
+            .paint(painter, mapping.origin, mapping.scale, Color32::WHITE);
         return;
     }
     let img = mapping.image_rect();
-    paint_shadow(painter, img);
-    match &editor.preview.texture {
-        Some(tex) => {
-            painter.image(tex.id(), img, full_uv(), Color32::WHITE);
-        }
-        None => {
-            painter.rect_filled(img, CornerRadius::ZERO, p.surface);
-        }
+    let error = editor.preview.error();
+    // A label that cannot render shows no tape.
+    paint_sheet(painter, img, if error.is_some() { p.surface } else { fill });
+    if let Some(image) = editor.preview.image() {
+        image.paint(painter, mapping.origin, mapping.scale, Color32::WHITE);
     }
-    if let Some(err) = &editor.preview.error {
+    if let Some(err) = error {
         painter.text(
             img.center_bottom() + vec2(0.0, 14.0),
             egui::Align2::CENTER_TOP,
@@ -621,8 +717,8 @@ fn paint_overlays(painter: &egui::Painter, mapping: &Mapping, editor: &Editor, p
     }
 }
 
-/// Paints dragged bounds; without a live render their content follows
-/// the pointer, cut from the current preview texture.
+/// Paints dragged bounds; until a live render shows, their content
+/// follows the pointer, cut from the current preview texture.
 fn paint_moving(
     painter: &egui::Painter,
     mapping: &Mapping,
@@ -630,23 +726,24 @@ fn paint_moving(
     drag: &Drag,
     accent: Stroke,
 ) {
-    if editor.live.texture.is_none()
-        && let Some(tex) = &editor.preview.texture
+    let live = editor.live.shown(true);
+    if live.is_none()
+        && let Some(image) = editor.preview.image()
     {
         for ((_, now), (_, before)) in drag.current.iter().zip(&drag.original) {
+            let uv = image.uv_of(mapping.bounds_rect(before), mapping.origin, mapping.scale);
             painter.image(
-                tex.id(),
+                image.texture.id(),
                 mapping.bounds_rect(now),
-                mapping.bounds_uv(before),
+                uv,
                 Color32::from_white_alpha(170),
             );
         }
     }
     // The live draft places auto-layout children where the layout puts
     // them, which need not follow the pointer.
-    let live = editor.live.resolved.as_ref();
     for (id, bounds) in &drag.current {
-        let f = live.and_then(|r| r.bounds(id)).unwrap_or(*bounds);
+        let f = live.and_then(|d| d.resolved.bounds(id)).unwrap_or(*bounds);
         bounds_stroke(painter, mapping.bounds_rect(&f), accent);
     }
 }

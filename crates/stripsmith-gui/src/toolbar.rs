@@ -359,7 +359,7 @@ pub fn status(
             )))
             .on_hover_text("Label length with the shown data row");
             if editor.data.rows.len() > 1
-                && let Some((min, max, n)) = editor.data.lengths.as_ref().and_then(|l| l.range())
+                && let Some((min, max, n)) = editor.data.length_range()
             {
                 ui.label(weak(length_range(min, max, n)))
                     .on_hover_text("Shortest and longest label over the data rows");

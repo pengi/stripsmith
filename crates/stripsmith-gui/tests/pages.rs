@@ -20,6 +20,7 @@ use serde_json::json;
 use stripsmith_app::{DiscoveredKind, DiscoveredPrinter, Row};
 use stripsmith_gui::StripsmithApp;
 use stripsmith_gui::panels::PanelKind;
+use stripsmith_gui::preview::{Look, VIEW_MARGIN};
 use stripsmith_gui::printer_dialogs::AddPrinterDialog;
 use stripsmith_gui::printer_panel::MediaSummary;
 use stripsmith_gui::toasts::Level;
@@ -129,10 +130,25 @@ fn page_canvas_renders() {
     ]));
     h.run();
     let editor = &h.state().editor;
-    assert!(editor.preview.error.is_none(), "{:?}", editor.preview.error);
+    assert!(
+        editor.preview.error().is_none(),
+        "{:?}",
+        editor.preview.error()
+    );
     let m = editor.canvas.mapping.unwrap();
-    let size = m.layout.size();
-    assert!(size.x.max(size.y) <= 2000.0, "{size:?}");
+    // A 600 dpi A4 sheet at this zoom rasters smooth, at screen size.
+    let image = editor.preview.image().expect("page preview");
+    assert!(
+        matches!(image.look, Look::Smooth { .. }),
+        "{:?}",
+        image.look
+    );
+    let [w, h_px] = image.texture.resolution();
+    let canvas = editor.canvas.rect.unwrap().size() * (1.0 + 2.0 * VIEW_MARGIN);
+    assert!(
+        w as f32 <= canvas.x.ceil() + 2.0 && h_px as f32 <= canvas.y.ceil() + 2.0,
+        "{w}x{h_px} over {canvas:?}"
+    );
     let rect = editor.canvas.rect.unwrap();
     assert!(rect.contains_rect(m.image_rect()));
     // The content origin sits at the 5 mm margins.

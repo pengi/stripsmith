@@ -1,47 +1,101 @@
-//! Live re-render of the label while bounds are dragged.
+//! Live re-render of the label while bounds are dragged or text is edited
+//! on the canvas.
 //!
-//! A drag renders an edited copy of the template, the drag's commands
-//! applied, with the document's assets and embedded fonts
-//! (`Workspace::render_template`); the document changes only when the drag
-//! ends, by the same commands. The draft's resolved layout places the
-//! outlines while the drag runs.
+//! An edit in progress renders an edited copy of the template, the edit's
+//! commands applied, with the document's assets and embedded fonts, on the
+//! preview worker ([`crate::preview_worker::Job::Draft`]); the document
+//! changes only when the edit ends, by the same commands. The draft's
+//! resolved layout places the outlines while the edit runs. Once the edit
+//! applies, the last draft stays on the canvas until the document's
+//! preview reaches the new revision, so the canvas never shows the state
+//! before the edit in between.
 
-use std::time::Instant;
-
-use eframe::egui::{self, ColorImage, TextureHandle};
+use eframe::egui;
 use stripsmith_model::{Command, Template};
-use stripsmith_render::PreviewOptions;
 
-use crate::mapping::{LabelLayout, preview_scale};
+use crate::mapping::LabelLayout;
+use crate::preview::PreviewImage;
+use crate::preview_worker::{Job, Reply, SceneKey, Slot};
 use crate::resolved::Resolved;
 use crate::state::Editor;
 
-/// Render time of the document below which drags re-render live, ms.
-pub const LIVE_LIMIT_MS: f32 = 15.0;
+/// Rendered draft of an edit.
+#[derive(Debug, Clone)]
+pub struct Draft {
+    pub image: PreviewImage,
+    /// Layout of the draft's preview, which differs from the document's
+    /// when the edit changes an automatic label length.
+    pub layout: LabelLayout,
+    /// Length and element bounds of the draft.
+    pub resolved: Resolved,
+}
 
-/// Draft render of a drag in progress.
-#[derive(Default)]
+/// State of the live render.
+#[derive(Debug, Default)]
+enum State {
+    #[default]
+    Idle,
+    /// An edit shows drafts, the last one requested of `commands`;
+    /// replies of drafts before `first` belong to an earlier edit.
+    Drafting {
+        first: u64,
+        commands: Vec<Command>,
+        shown: Option<Draft>,
+    },
+    /// The edit applied as `revision`; its draft shows until the canvas
+    /// preview reaches that revision.
+    Settling { revision: u64, shown: Draft },
+}
+
+/// Draft render of an edit in progress.
+#[derive(Debug, Default)]
 pub struct LiveRender {
-    /// Commands of the last draft render.
-    commands: Vec<Command>,
-    /// Preview of the draft with its layout, which differs from the
-    /// document's when the drag changes an automatic label length.
-    pub texture: Option<(TextureHandle, LabelLayout)>,
-    /// Length and element bounds of the draft render.
-    pub resolved: Option<Resolved>,
-    /// Live rendering failed or ran too slow during this drag.
-    off: bool,
+    state: State,
+    /// Number of the next draft.
+    next: u64,
 }
 
 impl LiveRender {
     /// Returns whether a draft preview is ready to paint.
     pub fn is_showing(&self) -> bool {
-        self.texture.is_some()
+        self.shown(true).is_some()
     }
 
-    /// Drops the draft preview at the end of a drag.
+    /// Returns the draft to paint: during an edit when `editing` holds
+    /// (the canvas shows drafts), and while settling.
+    pub fn shown(&self, editing: bool) -> Option<&Draft> {
+        match &self.state {
+            State::Drafting { shown, .. } if editing => shown.as_ref(),
+            State::Settling { shown, .. } => Some(shown),
+            State::Idle | State::Drafting { .. } => None,
+        }
+    }
+
+    /// Returns the draft of an edit that applied, while it settles.
+    pub fn settling(&self) -> Option<&Draft> {
+        match &self.state {
+            State::Settling { shown, .. } => Some(shown),
+            State::Idle | State::Drafting { .. } => None,
+        }
+    }
+
+    /// Drops the draft preview: the edit ended without a change.
     pub fn discard(&mut self) {
-        *self = Self::default();
+        self.state = State::Idle;
+    }
+
+    /// Ends the edit, which moved the document from revision `before` to
+    /// `after`: the last draft shows until the preview reaches `after`.
+    pub fn settle(&mut self, before: u64, after: u64) {
+        self.state = match std::mem::take(&mut self.state) {
+            State::Drafting {
+                shown: Some(shown), ..
+            } if after != before => State::Settling {
+                revision: after,
+                shown,
+            },
+            _ => State::Idle,
+        };
     }
 }
 
@@ -55,63 +109,81 @@ fn draft(template: &Template, commands: &[Command]) -> Option<Template> {
     Some(t)
 }
 
-/// Renders the document with the drag's `commands` applied into the draft
-/// preview when the document renders fast enough. Returns whether a live
+/// Takes the worker's newest draft reply and ends settling once the
+/// canvas preview shows the applied revision, or the document moved on.
+pub fn poll(editor: &mut Editor) {
+    if let Some(Reply::Scene {
+        scene,
+        image: Some(Ok(image)),
+    }) = editor.previews.take(Slot::Live)
+        && let (SceneKey::Draft { doc, draft }, Ok(built)) = (&scene.key, &scene.built)
+        && *doc == editor.doc
+    {
+        let profile = editor.profile();
+        let layout = LabelLayout::of(
+            editor.template(),
+            profile.as_ref(),
+            built.resolved.length_mm,
+        );
+        if let State::Drafting { first, shown, .. } = &mut editor.live.state
+            && draft >= first
+            && let Some(layout) = layout
+        {
+            *shown = Some(Draft {
+                image,
+                layout,
+                resolved: built.resolved.clone(),
+            });
+        }
+    }
+    if let State::Settling { revision, .. } = editor.live.state
+        && (editor.info().revision != revision || editor.preview.shows_revision(revision))
+    {
+        editor.live.state = State::Idle;
+    }
+}
+
+/// Requests a draft of the document with the edit's `commands` applied
+/// when they changed since the last request. Returns whether a draft
 /// preview is showing.
 pub fn update(ctx: &egui::Context, editor: &mut Editor, commands: &[Command]) -> bool {
-    let fast = editor
-        .preview
-        .render_ms
-        .is_some_and(|ms| ms < LIVE_LIMIT_MS);
-    if editor.live.off || !fast || editor.live.commands == commands {
+    poll(editor);
+    let same = matches!(&editor.live.state, State::Drafting { commands: c, .. } if c == commands);
+    if same {
         return editor.live.is_showing();
     }
-    let started = Instant::now();
+    let Some(region) = crate::canvas::view_region(ctx, editor) else {
+        return editor.live.is_showing();
+    };
     let Some(template) = draft(editor.template(), commands) else {
-        editor.live.off = true;
         return editor.live.is_showing();
     };
-    editor.live.commands = commands.to_vec();
-    let data = editor.data.selected_data();
-    let profile = editor.profile();
-    let label = editor.ws().render_template(&editor.doc, &template, &data);
-    let layout = label.as_ref().ok().and_then(|l| {
-        LabelLayout::of(&template, profile.as_ref(), l.length_mm)
-            .map(|layout| (layout, Resolved::new(l.length_mm, &l.bounds)))
-    });
-    let (Ok(label), Some((layout, resolved))) = (label, layout) else {
-        editor.live.off = true;
-        return editor.live.is_showing();
+    let number = editor.live.next;
+    editor.live.next += 1;
+    editor.live.state = match std::mem::take(&mut editor.live.state) {
+        State::Drafting { first, shown, .. } => State::Drafting {
+            first,
+            commands: commands.to_vec(),
+            shown,
+        },
+        State::Idle | State::Settling { .. } => State::Drafting {
+            first: number,
+            commands: commands.to_vec(),
+            shown: None,
+        },
     };
-    editor.live.resolved = Some(resolved);
-    let img = label.preview(&PreviewOptions {
-        scale: preview_scale(&template.media),
-        show_printable_area: false,
-        show_margins: false,
-        show_bounds: false,
-    });
-    let size = [img.width() as usize, img.height() as usize];
-    let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-    match &mut editor.live.texture {
-        Some((t, l)) => {
-            t.set(image, crate::canvas::texture_filter(&template.media));
-            *l = layout;
-        }
-        None => {
-            let t = ctx.load_texture(
-                "label-live",
-                image,
-                crate::canvas::texture_filter(&template.media),
-            );
-            editor.live.texture = Some((t, layout));
-        }
-    }
-    // Slow frames (large images, many glyphs) fall back to the texture
-    // cut for the rest of the drag.
-    if started.elapsed().as_secs_f32() * 1000.0 > LIVE_LIMIT_MS * 2.0 {
-        editor.live.off = true;
-    }
-    true
+    editor.previews.submit(
+        Slot::Live,
+        Job::Draft {
+            doc: editor.doc.clone(),
+            draft: number,
+            template: Box::new(template),
+            data: editor.data.selected_data(),
+            region,
+        },
+    );
+    poll(editor);
+    editor.live.is_showing()
 }
 
 #[cfg(test)]

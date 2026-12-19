@@ -1,0 +1,355 @@
+use serde_json::{Map, Value, json};
+use stripsmith_model::Template;
+
+use super::*;
+use crate::raster::Coverage;
+use crate::{MemoryResources, RenderTarget, Renderer, RendererOptions};
+
+fn renderer() -> Renderer {
+    Renderer::new(RendererOptions {
+        system_fonts: false,
+    })
+}
+
+fn resources() -> MemoryResources {
+    let mut r = crate::test_util::fixture_resources();
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/assets");
+    for name in ["logo.svg", "arrow.svg"] {
+        let data = std::fs::read(format!("{dir}/{name}")).unwrap();
+        r.assets.insert(format!("assets/{name}"), data);
+    }
+    let gradient = RgbaImage::from_fn(64, 64, |x, y| {
+        let v = ((x + y) * 2) as u8;
+        image::Rgba([v, v, v, if x > 52 && y < 12 { 0 } else { 255 }])
+    });
+    r.assets.insert(
+        "assets/gradient.png".to_owned(),
+        crate::encode_png(&gradient).unwrap(),
+    );
+    r
+}
+
+fn fixture(name: &str) -> Value {
+    let path = format!(
+        "{}/tests/fixtures/templates/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Returns the tape fixture with every element kind, codes inverted on
+/// black tape, and rotated text, images and codes.
+fn mixed_tape() -> Template {
+    let mut t = fixture("elements_24mm");
+    t["media"]["material"]["color"] = json!("black");
+    t["media"]["material"]["text_color"] = json!("white");
+    let rotations = [0, 90, 180, 270];
+    for (i, e) in t["elements"].as_array_mut().unwrap().iter_mut().enumerate() {
+        if !matches!(e["kind"]["type"].as_str(), Some("frame" | "line")) {
+            e["kind"]["rotation"] = json!(rotations[i % 4]);
+        }
+    }
+    // A barcode that does not fit draws the placeholder cross.
+    t["elements"].as_array_mut().unwrap().push(json!(
+        {"id": "small", "position": {"x": 184, "y": 0}, "size": {"width": 6, "height": 6},
+         "kind": {"type": "barcode", "data": "STRIP-0042", "symbology": "code128"}}
+    ));
+    serde_json::from_value(t).unwrap()
+}
+
+fn tape_scene(t: &Template) -> LabelScene {
+    let profile = t.reference_profile().unwrap();
+    renderer()
+        .scene(t, &Map::new(), &profile, &resources())
+        .unwrap()
+}
+
+fn crop(c: &Coverage, w: PixelRect) -> Coverage {
+    let mut out = Coverage::new(w.width, w.height);
+    for y in 0..w.height {
+        for x in 0..w.width {
+            let (sx, sy) = (w.x + x as i64, w.y + y as i64);
+            if sx >= 0 && sy >= 0 {
+                out.set(x, y, c.get(sx as usize, sy as usize));
+            }
+        }
+    }
+    out
+}
+
+fn window(x: i64, y: i64, width: usize, height: usize) -> PixelRect {
+    PixelRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn assert_windows_match(scene: &Scene, scale: f64, windows: &[PixelRect]) {
+    let mut r = Rasterizer::new();
+    let scale = RasterScale::new(scale).unwrap();
+    let full = r.rasterize(scene, scale, None).unwrap();
+    assert!(
+        (0..full.height()).any(|y| (0..full.width()).any(|x| full.is_ink(x, y))),
+        "blank at {scale:?}"
+    );
+    for w in windows {
+        let part = r.rasterize(scene, scale, Some(*w)).unwrap();
+        let expected = crop(&full, *w);
+        let diffs = (0..w.height)
+            .flat_map(|y| (0..w.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| part.get(x, y) != expected.get(x, y))
+            .count();
+        assert_eq!(diffs, 0, "window {w:?} at {scale:?}");
+    }
+}
+
+#[test]
+fn scene_is_send_and_sync() {
+    fn send_sync<T: Send + Sync>() {}
+    fn send<T: Send>() {}
+    send_sync::<Scene>();
+    send_sync::<LabelScene>();
+    send::<Rasterizer>();
+}
+
+#[test]
+fn render_rasterizes_scene_at_design_grid() {
+    let t = mixed_tape();
+    let label = tape_scene(&t);
+    let groups = label.scene.groups();
+    assert!(groups.iter().any(|g| g.element_id() == "small"));
+    let profile = t.reference_profile().unwrap();
+    let rendered = renderer()
+        .render(&t, &Map::new(), &profile, &resources())
+        .unwrap();
+    assert_eq!(
+        label.clone().into_rendered(&mut Rasterizer::new()),
+        rendered
+    );
+    let design = Rasterizer::new()
+        .rasterize(&label.scene, RasterScale::DESIGN, None)
+        .unwrap();
+    assert_eq!((design.width(), design.height()), label.scene.size_dots());
+    assert_eq!(label.scene.grid(), Dpi { x: 180, y: 180 });
+}
+
+/// Tiles that cut through every element, rotated text, codes and the
+/// placeholder cross included, put together give the whole raster.
+#[test]
+fn windows_equal_crops_on_tape() {
+    let label = tape_scene(&mixed_tape());
+    let (w, h) = label.scene.size_dots();
+    for scale in [0.37, 1.0, 2.5] {
+        let sw = (w as f64 * scale).round() as i64;
+        let sh = (h as f64 * scale).round() as i64;
+        let mut windows = vec![window(-7, -3, 50, 40), window(sw - 40, sh - 30, 80, 60)];
+        for y in (-5..sh).step_by(53) {
+            for x in (-3..sw).step_by(97) {
+                windows.push(window(x, y, 97, 53));
+            }
+        }
+        assert_windows_match(&label.scene, scale, &windows);
+    }
+}
+
+#[test]
+fn windows_equal_crops_on_page() {
+    let mut t = fixture("rotations_12mm");
+    t["media"] = json!({"type": "page", "width": 148, "height": 105});
+    let mut elements = fixture("elements_24mm")["elements"].clone();
+    for e in elements.as_array_mut().unwrap() {
+        e["position"]["y"] = json!(e["position"]["y"].as_f64().unwrap() + 20.0);
+        e["position"]["x"] = json!(e["position"]["x"].as_f64().unwrap() * 0.7);
+    }
+    t["elements"]
+        .as_array_mut()
+        .unwrap()
+        .extend(elements.as_array().unwrap().iter().cloned());
+    let t: Template = serde_json::from_value(t).unwrap();
+    let label = renderer()
+        .scene(
+            &t,
+            &Map::new(),
+            RenderTarget::Page { dpi: 300 },
+            &resources(),
+        )
+        .unwrap();
+    for scale in [0.25, 1.0, 1.7] {
+        let s = |v: f64| (v * scale) as i64;
+        let windows = [
+            window(s(100.0), s(30.0), 300, 200),
+            window(s(400.0), s(250.0), 257, 311),
+            window(s(900.0), s(200.0), 150, 400),
+        ];
+        assert_windows_match(&label.scene, scale, &windows);
+    }
+}
+
+/// A zoomed-in window of a page-sized frame allocates only the window:
+/// the whole frame at this scale would be about 3 billion pixels.
+#[test]
+fn window_limits_group_buffers() {
+    let t: Template = serde_json::from_value(json!({
+        "name": "frame",
+        "media": {"type": "page", "width": 210, "height": 297},
+        "elements": [{"id": "frame", "position": {"x": 0, "y": 0},
+                      "size": {"width": 200, "height": 287},
+                      "kind": {"type": "frame", "stroke": {"width": 1}, "corner_radius": 5}}]
+    }))
+    .unwrap();
+    let label = renderer()
+        .scene(
+            &t,
+            &Map::new(),
+            RenderTarget::Page { dpi: 300 },
+            &resources(),
+        )
+        .unwrap();
+    let scale = RasterScale::new(20.0).unwrap();
+    let mut r = Rasterizer::new();
+    assert!(matches!(
+        r.rasterize(&label.scene, scale, None),
+        Err(crate::RenderError::RasterTooLarge { .. })
+    ));
+    // The left edge of the stroke: 5 mm margin = 59 dots = 1181 px.
+    let part = r
+        .rasterize(&label.scene, scale, Some(window(1100, 30_000, 200, 100)))
+        .unwrap();
+    assert!(part.is_ink(1181 - 1100 + 20, 50));
+    assert!(!part.is_ink(1181 - 1100 - 5, 50));
+}
+
+fn page_scene() -> LabelScene {
+    let mut t = fixture("elements_24mm");
+    t["media"] = json!({"type": "page", "width": 200, "height": 40,
+                        "margins": {"top": 3, "bottom": 4, "left": 6, "right": 2}});
+    let t: Template = serde_json::from_value(t).unwrap();
+    renderer()
+        .scene(
+            &t,
+            &Map::new(),
+            RenderTarget::Page { dpi: 180 },
+            &resources(),
+        )
+        .unwrap()
+}
+
+/// Returns `img` cut to `w`; pixels outside it transparent.
+fn crop_rgba(img: &RgbaImage, w: PixelRect) -> RgbaImage {
+    RgbaImage::from_fn(w.width as u32, w.height as u32, |x, y| {
+        let (sx, sy) = (w.x + i64::from(x), w.y + i64::from(y));
+        if sx < 0 || sy < 0 || sx >= i64::from(img.width()) || sy >= i64::from(img.height()) {
+            image::Rgba([0, 0, 0, 0])
+        } else {
+            *img.get_pixel(sx as u32, sy as u32)
+        }
+    })
+}
+
+/// Printer-dot windows equal the same part of the preview of the
+/// rendered label, inverted codes on black tape, the clear tape
+/// checkerboard and the page margins included.
+#[test]
+fn dot_previews_equal_rendered_preview() {
+    let mut clear = mixed_tape();
+    clear.media.as_tape_mut().unwrap().common.material.color = stripsmith_model::Color::Clear;
+    let labels = [tape_scene(&mixed_tape()), tape_scene(&clear), page_scene()];
+    let mut r = Rasterizer::new();
+    for label in labels {
+        let rendered = label.clone().into_rendered(&mut Rasterizer::new());
+        for scale in [0.5, 1.0, 2.5] {
+            let expected = rendered.preview(&crate::PreviewOptions {
+                scale: scale as f32,
+                ..Default::default()
+            });
+            let s = RasterScale::new(scale).unwrap();
+            let (w, h) = label.scene.preview_size(s);
+            assert_eq!((w, h), expected.dimensions(), "size at {scale}");
+            let whole = window(0, 0, w as usize, h as usize);
+            let windows = [
+                whole,
+                window(-5, -3, 60, 40),
+                window(i64::from(w) / 3, 7, 101, i64::from(h) as usize),
+                window(i64::from(w) - 30, i64::from(h) - 20, 50, 40),
+            ];
+            for win in windows {
+                let got = label
+                    .scene
+                    .preview(&mut r, s, win, crate::PreviewMode::Dots)
+                    .unwrap();
+                assert!(got == crop_rgba(&expected, win), "{win:?} at {scale}");
+            }
+        }
+    }
+}
+
+/// A smooth preview blends coverage between media and ink colour, shows
+/// images in grey instead of dithered dots, and keeps ink out of the page
+/// margins.
+#[test]
+fn smooth_preview_blends_and_shades_images() {
+    let label = tape_scene(&serde_json::from_value(fixture("elements_24mm")).unwrap());
+    let mut r = Rasterizer::new();
+    let s = RasterScale::DESIGN;
+    let (w, h) = label.scene.preview_size(s);
+    let whole = window(0, 0, w as usize, h as usize);
+    let smooth = label
+        .scene
+        .preview(&mut r, s, whole, crate::PreviewMode::Smooth)
+        .unwrap();
+    let dots = label
+        .scene
+        .preview(&mut r, s, whole, crate::PreviewMode::Dots)
+        .unwrap();
+    let greys = |img: &RgbaImage| img.pixels().filter(|p| p[0] > 40 && p[0] < 215).count();
+    assert!(greys(&smooth) > greys(&dots) + 1000, "antialiased edges");
+    assert_eq!(greys(&dots), 0, "dots are ink or tape");
+    // The gradient image (`image-2`, 18 mm from x = 132 mm): grey levels
+    // vary smoothly along a row instead of alternating dots.
+    let geometry = label.scene.geometry().as_tape().unwrap().clone();
+    let top = (f64::from(h) - f64::from(geometry.tape_width.pin_count)) / 2.0;
+    let y = (top + 70.0).round() as u32;
+    let x0 = ((2.0 + 134.0) / 25.4 * 180.0) as u32;
+    let row: Vec<i32> = (x0..x0 + 60)
+        .map(|x| i32::from(smooth.get_pixel(x, y)[0]))
+        .collect();
+    let jumps = row.windows(2).filter(|p| (p[0] - p[1]).abs() > 100).count();
+    assert_eq!(jumps, 0, "{row:?}");
+    let dot_row: Vec<i32> = (x0..x0 + 60)
+        .map(|x| i32::from(dots.get_pixel(x, y)[0]))
+        .collect();
+    assert!(dot_row.windows(2).filter(|p| p[0] != p[1]).count() > 5);
+
+    let page = page_scene();
+    let s = RasterScale::new(0.5).unwrap();
+    let (w, h) = page.scene.preview_size(s);
+    let img = page
+        .scene
+        .preview(
+            &mut r,
+            s,
+            window(0, 0, w as usize, h as usize),
+            crate::PreviewMode::Smooth,
+        )
+        .unwrap();
+    // Paper in the 6 mm left margin, though elements reach into it.
+    let margin = (6.0 / 25.4 * 180.0 * 0.5) as u32 - 1;
+    assert!((0..h).all(|y| (0..margin).all(|x| img.get_pixel(x, y).0 == [255, 255, 255, 255])));
+    assert!(img.pixels().any(|p| p[0] < 100));
+}
+
+#[test]
+fn invalid_scale_is_error() {
+    for s in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(RasterScale::new(s).is_err());
+    }
+    assert_eq!(
+        RasterScale::new(0.0).unwrap_err().to_string(),
+        "[render error]: Invalid raster scale 0, expected positive"
+    );
+    let label = tape_scene(&mixed_tape());
+    let scale = label.scene.scale_for_px_per_mm(180.0 / 25.4).unwrap();
+    assert!((scale.px_per_dot() - 1.0).abs() < 1e-12);
+}

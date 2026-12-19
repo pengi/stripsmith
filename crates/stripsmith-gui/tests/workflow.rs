@@ -206,16 +206,9 @@ fn workflow_from_empty_template_to_auto_layout() {
 
     // The length follows each data row.
     h.run();
-    let lengths: Vec<f64> = h
-        .state()
-        .editor
-        .data
-        .lengths
-        .as_ref()
-        .unwrap()
-        .rows
-        .iter()
-        .map(|r| *r.as_ref().unwrap())
+    let data = &h.state().editor.data;
+    let lengths: Vec<f64> = (0..data.rows.len())
+        .map(|i| *data.length(i).unwrap().as_ref().unwrap())
         .collect();
     assert_eq!(lengths.len(), 3);
     assert!(

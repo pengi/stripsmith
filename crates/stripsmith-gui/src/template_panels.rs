@@ -497,7 +497,7 @@ fn media_sections(ui: &mut Ui, form: &mut Form<'_>, t: &Template, tape: &TapeMed
 fn length_sections(ui: &mut Ui, form: &mut Form<'_>, t: &Template, tape: &TapeMedia) {
     let profile = form.profile;
     theme::section_heading(ui, "Length");
-    let length_mm = form.preview.resolved.as_ref().map_or_else(
+    let length_mm = form.preview.resolved().map_or_else(
         || t.label_length().unwrap_or_else(|| tape.length_for(0.0)),
         |r| r.length_mm,
     );

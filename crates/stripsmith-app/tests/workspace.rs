@@ -210,6 +210,21 @@ fn render_template_uses_document_fonts_and_leaves_it_unchanged() {
         .preview_template(&id, &edited, &data, PreviewRequest::default())
         .unwrap();
     assert!(preview.issues.is_empty(), "{:?}", preview.issues);
+    // Scenes rasterize outside the workspace into the same labels.
+    let mut rasterizer = stripsmith_render::Rasterizer::new();
+    let scene = ws.template_scene(&id, &edited, &data).unwrap();
+    assert_eq!(scene.into_rendered(&mut rasterizer), label);
+    let scenes = ws.label_scenes(&id, &[data.clone()]).unwrap();
+    assert_eq!(scenes.len(), 1);
+    assert_eq!(
+        scenes
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_rendered(&mut rasterizer),
+        own
+    );
+    assert!(ws.template_scene(&id, &edited, &Map::new()).is_err());
 
     assert_eq!(ws.template(&id).unwrap(), &before);
     assert_eq!(ws.list()[0].revision, revision);

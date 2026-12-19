@@ -1,4 +1,4 @@
-//! 1D barcodes and QR codes at whole-dot module widths.
+//! 1D barcodes and QR codes laid out at whole-dot module widths.
 
 use rxing::oned::{
     CodaBarWriter, Code39Writer, Code93Writer, Code128Writer, EAN8Writer, EAN13Writer, ITFWriter,
@@ -13,8 +13,10 @@ use stripsmith_model::{
 use crate::facts::{BarcodeFacts, QrFacts, round2};
 use crate::fonts::FontStore;
 use crate::issue::RenderIssueCode;
+#[cfg(test)]
 use crate::raster::Coverage;
-use crate::text::{BoxPx, SizeRule, TextSpec, draw_text};
+use crate::scene::{ContentRect, Item, Modules};
+use crate::text::{BoxPx, SizeRule, TextSpec, layout_text};
 
 /// Share of the bounds height the human-readable text takes.
 const TEXT_SHARE: f32 = 0.28;
@@ -170,37 +172,53 @@ pub(crate) fn module_layout(modules: usize, available: usize) -> Option<(usize, 
     (module > 0).then(|| (module, (available - module * modules) / 2))
 }
 
-/// Sets a `w` × `h` rectangle at `x`, `y` to `value`.
-fn fill(cov: &mut Coverage, (x, y, w, h): (usize, usize, usize, usize), value: u8) {
-    for yy in y..y + h {
-        for xx in x..x + w {
-            cov.set(xx, yy, value);
-        }
-    }
-}
-
-/// Returns the coverage of dark modules: ink normally, blank when the code
-/// prints inverted.
-fn module_ink(inverted: bool) -> u8 {
-    if inverted { 0 } else { 255 }
-}
-
 /// Failure of a barcode or QR element: the issue and, when the data
 /// encoded, the facts of the symbol that did not fit.
 pub(crate) type Failure<F> = (Note, Option<F>);
 
-/// Draws a 1D barcode into `cov`. `inverted` prints ink over the quiet
-/// zones and spaces and leaves the bars blank, for tape darker than its
-/// ink; the human-readable text stays ink.
-pub(crate) fn draw_barcode(
+/// Returns the rectangles of the runs in `cells` whose flag is `ink`,
+/// cell `i` spanning `x + i · module` for `module` dots, rows `y0..y1`.
+fn runs(
+    cells: &[bool],
+    ink: bool,
+    x: usize,
+    module: usize,
+    (y0, y1): (usize, usize),
+) -> Vec<ContentRect> {
+    let mut rects = Vec::new();
+    let mut i = 0;
+    while i < cells.len() {
+        if cells[i] != ink {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < cells.len() && cells[i] == ink {
+            i += 1;
+        }
+        rects.push(ContentRect {
+            x0: (x + start * module) as i64,
+            y0: y0 as i64,
+            x1: (x + i * module) as i64,
+            y1: y1 as i64,
+        });
+    }
+    rects
+}
+
+/// Lays out a 1D barcode in a `w` × `h` content box: the human-readable
+/// text, then the inked modules. `inverted` inks the quiet zones and
+/// spaces and leaves the bars blank, for tape darker than its ink; the
+/// text stays ink.
+pub(crate) fn build_barcode(
     store: &mut FontStore,
-    cov: &mut Coverage,
+    (w, h): (usize, usize),
     props: &BarcodeProps,
     px_per_pt: f64,
     dots_per_mm: f64,
     id: &str,
     inverted: bool,
-) -> Result<(Vec<Note>, BarcodeFacts), Failure<BarcodeFacts>> {
+) -> Result<(Vec<Note>, BarcodeFacts, Vec<Item>), Failure<BarcodeFacts>> {
     let name = props.symbology.name();
     let pattern = encode_1d(props.symbology, &props.data).map_err(|reason| {
         (
@@ -220,23 +238,23 @@ pub(crate) fn draw_barcode(
         min_width_mm: round2(mm(total)),
         inverted,
     };
-    let Some((module, offset)) = module_layout(total, cov.width()) else {
+    let Some((module, offset)) = module_layout(total, w) else {
         return Err((
             (
                 RenderIssueCode::BarcodeTooSmall,
                 format!(
                     "Cannot fit {name} `{id}` in {:.1} mm bounds, needs {:.1} mm",
-                    mm(cov.width()),
+                    mm(w),
                     mm(total)
                 ),
             ),
             Some(facts(0)),
         ));
     };
-    let h = cov.height();
     let x_bars = offset + pattern.quiet_left * module;
     let bars_w = pattern.modules.len() * module;
     let mut notes = Vec::new();
+    let mut items = Vec::new();
     // One-dot bars (0.14 mm at 180 dpi) blur with ink spread and scan
     // poorly, as one-dot QR modules do.
     if module == 1 {
@@ -271,20 +289,41 @@ pub(crate) fn draw_barcode(
                 line_spacing: 1.0,
                 px_per_pt,
             };
-            let out = draw_text(store, cov, area, &spec);
+            let (out, glyphs) = layout_text(store, area, &spec);
             notes.extend(out.notes);
+            items.extend(glyphs.into_iter().map(Item::Glyphs));
         }
     }
-    if inverted {
-        fill(cov, (offset, 0, total * module, bar_h), 255);
-    }
-    for (i, on) in pattern.modules.iter().enumerate() {
-        if *on {
-            let bar = (x_bars + i * module, 0, module, bar_h);
-            fill(cov, bar, module_ink(inverted));
-        }
-    }
-    Ok((notes, facts(module)))
+    let rects = if inverted {
+        // The quiet zones are light modules too.
+        let cells: Vec<bool> = std::iter::repeat_n(false, pattern.quiet_left)
+            .chain(pattern.modules.iter().copied())
+            .chain(std::iter::repeat_n(false, pattern.quiet_right))
+            .collect();
+        runs(&cells, false, offset, module, (0, bar_h))
+    } else {
+        runs(&pattern.modules, true, x_bars, module, (0, bar_h))
+    };
+    items.push(Item::Modules(Modules { rects }));
+    Ok((notes, facts(module), items))
+}
+
+/// Draws a 1D barcode into `cov` at the design grid.
+#[cfg(test)]
+pub(crate) fn draw_barcode(
+    store: &mut FontStore,
+    cov: &mut Coverage,
+    props: &BarcodeProps,
+    px_per_pt: f64,
+    dots_per_mm: f64,
+    id: &str,
+    inverted: bool,
+) -> Result<(Vec<Note>, BarcodeFacts), Failure<BarcodeFacts>> {
+    let size = (cov.width(), cov.height());
+    let (notes, facts, items) =
+        build_barcode(store, size, props, px_per_pt, dots_per_mm, id, inverted)?;
+    crate::scene::Rasterizer::new().draw_content(&items, cov);
+    Ok((notes, facts))
 }
 
 /// Returns the quiet zone in modules. Validation reports out-of-range
@@ -310,16 +349,16 @@ pub(crate) fn qr_side_dots(props: &QrProps) -> Option<usize> {
     Some((matrix.len() + 2 * qr_quiet_zone(props)) * module)
 }
 
-/// Draws a QR code into `cov`. `inverted` prints ink over the quiet zone
-/// and light modules and leaves dark modules blank, for tape darker than
-/// its ink.
-pub(crate) fn draw_qr(
-    cov: &mut Coverage,
+/// Lays out a QR code in a `w` × `h` content box. `inverted` inks the
+/// quiet zone and light modules and leaves dark modules blank, for tape
+/// darker than its ink.
+pub(crate) fn build_qr(
+    (w, h): (usize, usize),
     props: &QrProps,
     dots_per_mm: f64,
     id: &str,
     inverted: bool,
-) -> Result<(Vec<Note>, QrFacts), Failure<QrFacts>> {
+) -> Result<(Vec<Note>, QrFacts, Modules), Failure<QrFacts>> {
     let matrix = encode_qr(&props.data, props.error_correction).map_err(|reason| {
         (
             (
@@ -331,7 +370,7 @@ pub(crate) fn draw_qr(
     })?;
     let quiet = qr_quiet_zone(props);
     let n = matrix.len() + 2 * quiet;
-    let side = cov.width().min(cov.height());
+    let side = w.min(h);
     let mm = |dots: usize| dots as f64 / dots_per_mm;
     let facts = |module: usize| QrFacts {
         modules: matrix.len(),
@@ -397,22 +436,39 @@ pub(crate) fn draw_qr(
             ),
         ));
     }
-    let left = (cov.width() - module * n) / 2;
-    let top = (cov.height() - module * n) / 2;
-    if inverted {
-        fill(cov, (left, top, n * module, n * module), 255);
+    let left = (w - module * n) / 2;
+    let top = (h - module * n) / 2;
+    let mut rects = Vec::new();
+    for row in 0..n {
+        let y = top + row * module;
+        let cells: Vec<bool> = (0..n)
+            .map(|col| {
+                let at = |i: usize| i.checked_sub(quiet).filter(|i| *i < matrix.len());
+                match (at(row), at(col)) {
+                    (Some(r), Some(c)) => matrix[r][c],
+                    _ => false,
+                }
+            })
+            .collect();
+        rects.extend(runs(&cells, !inverted, left, module, (y, y + module)));
     }
-    let x0 = left + quiet * module;
-    let y0 = top + quiet * module;
-    for (y, row) in matrix.iter().enumerate() {
-        for (x, on) in row.iter().enumerate() {
-            if *on {
-                let cell = (x0 + x * module, y0 + y * module, module, module);
-                fill(cov, cell, module_ink(inverted));
-            }
-        }
-    }
-    Ok((notes, facts(module)))
+    Ok((notes, facts(module), Modules { rects }))
+}
+
+/// Draws a QR code into `cov` at the design grid.
+#[cfg(test)]
+pub(crate) fn draw_qr(
+    cov: &mut Coverage,
+    props: &QrProps,
+    dots_per_mm: f64,
+    id: &str,
+    inverted: bool,
+) -> Result<(Vec<Note>, QrFacts), Failure<QrFacts>> {
+    let size = (cov.width(), cov.height());
+    let (notes, facts, modules) = build_qr(size, props, dots_per_mm, id, inverted)?;
+    let items = [Item::Modules(modules)];
+    crate::scene::Rasterizer::new().draw_content(&items, cov);
+    Ok((notes, facts))
 }
 
 #[cfg(test)]

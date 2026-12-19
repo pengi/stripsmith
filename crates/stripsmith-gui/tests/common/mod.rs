@@ -15,6 +15,7 @@ use serde_json::json;
 use stripsmith_app::WorkspaceOptions;
 use stripsmith_gui::panels::PanelKind;
 use stripsmith_gui::prefs::Prefs;
+use stripsmith_gui::preview_worker::PreviewWait;
 use stripsmith_gui::products::ProductsState;
 use stripsmith_gui::resolved;
 use stripsmith_gui::toolbar::PANELS_LABEL;
@@ -130,12 +131,57 @@ pub fn harness_printers(
     harness_opts(path, theme, Vec::new(), true, Prefs::default())
 }
 
+/// Returns the app with the sample bundle open, its frames not waiting for
+/// the preview worker, as in the app; see [`wait_previews`].
+pub fn harness_background(theme: ThemePreference) -> Harness<'static, StripsmithApp> {
+    harness_full(
+        Some(crates_dir().join("stripsmith-bundle/tests/fixtures/sample.strip")),
+        theme,
+        Vec::new(),
+        false,
+        Prefs::default(),
+        PreviewWait::Background,
+    )
+}
+
+/// Steps frames until the preview worker has answered every job and the
+/// frames queue no new one; for harnesses that do not wait in frames.
+pub fn wait_previews(h: &mut Harness<'_, StripsmithApp>) {
+    let timeout = std::time::Duration::from_secs(30);
+    for _ in 0..20 {
+        assert!(
+            h.state().editor.previews.wait_idle(timeout),
+            "preview worker busy for {timeout:?}"
+        );
+        h.run();
+        if h.state()
+            .editor
+            .previews
+            .wait_idle(std::time::Duration::ZERO)
+        {
+            return;
+        }
+    }
+    panic!("frames keep queueing previews");
+}
+
 fn harness_opts(
     path: Option<PathBuf>,
     theme: ThemePreference,
     extra: Vec<PathBuf>,
     printers: bool,
     prefs: Prefs,
+) -> Harness<'static, StripsmithApp> {
+    harness_full(path, theme, extra, printers, prefs, PreviewWait::Await)
+}
+
+fn harness_full(
+    path: Option<PathBuf>,
+    theme: ThemePreference,
+    extra: Vec<PathBuf>,
+    printers: bool,
+    prefs: Prefs,
+    previews: PreviewWait,
 ) -> Harness<'static, StripsmithApp> {
     let mut font_dirs = vec![crates_dir().join("stripsmith-render/tests/fixtures/fonts")];
     font_dirs.extend(extra);
@@ -148,6 +194,7 @@ fn harness_opts(
         theme: Some(theme),
         prefs,
         printers,
+        previews,
     };
     // The harness sets its own theme after building the app.
     let harness_theme = match theme {

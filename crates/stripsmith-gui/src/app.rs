@@ -15,11 +15,13 @@ use stripsmith_model::{Cassette, DEFAULT_RESOLUTION, DeviceProfile, adapt_to_pri
 
 use crate::actions::{self, EditAction};
 use crate::files::{self, Action, FileState, UNTITLED};
+use crate::frame_log::FrameLog;
 use crate::from_printer::{self, Answer, PrinterView};
 use crate::mcp_host::McpHost;
 use crate::outline::{self, OutlineState};
 use crate::panels::{PanelKind, PanelLayout};
 use crate::prefs::{self, McpPrefs, Prefs};
+use crate::preview_worker::PreviewWait;
 use crate::print_dialog::PrintDialog;
 use crate::printer_dialogs::ConfirmTapeDialog;
 use crate::printer_panel::{PanelAction, PrinterPanel};
@@ -45,6 +47,9 @@ pub struct AppOptions {
     /// polls the selected printer in the background. Off by default so
     /// tests never touch the user's configuration or printers.
     pub printers: bool,
+    /// Whether frames wait for the preview worker: never in the app;
+    /// tests that check rendered output wait.
+    pub previews: PreviewWait,
 }
 
 /// The label editor application.
@@ -65,6 +70,8 @@ pub struct StripsmithApp {
     pub outline: OutlineState,
     /// Arrangement of the panels; persisted in the preferences.
     pub panels: PanelLayout,
+    /// Frame timing log; see [`crate::frame_log`].
+    frame_log: FrameLog,
 }
 
 impl StripsmithApp {
@@ -100,7 +107,7 @@ impl StripsmithApp {
                 workspace.new_document(DEFAULT_TAPE_WIDTH_MM, DEFAULT_RESOLUTION, UNTITLED)
             })
             .expect("default tape exists at the default resolution");
-        let mut editor = Editor::new(Arc::new(Mutex::new(workspace)), doc);
+        let mut editor = Editor::new(ctx, Arc::new(Mutex::new(workspace)), doc, options.previews);
         for e in errors {
             editor.report(e);
         }
@@ -126,6 +133,7 @@ impl StripsmithApp {
             settings: SettingsState::default(),
             outline: OutlineState::default(),
             panels: options.prefs.panels,
+            frame_log: FrameLog::from_env(),
         }
     }
 
@@ -427,6 +435,7 @@ impl TabViewer for PanelViewer<'_> {
 
 impl eframe::App for StripsmithApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_started = self.frame_log.start();
         let ctx = ui.ctx().clone();
         // Picks up changes of other workspace clients (MCP) without waiting
         // for a tool call that holds the workspace.
@@ -552,13 +561,14 @@ impl eframe::App for StripsmithApp {
             &mut self.editor.toasts,
         );
         self.tape_from_printer();
-        self.editor.publish_selection();
+        self.editor.publish_selection(&ctx);
         self.track_recent();
         self.editor.zoom_mode = self.editor.view.mode();
         self.update_title(&ctx);
         field_drag::paint_ghost(&ctx);
         // Last, so toasts pushed anywhere in this frame show in it.
         self.editor.toasts.show(&ctx, canvas_rect);
+        self.frame_log.finish(frame_started);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

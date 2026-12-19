@@ -4,7 +4,8 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use stripsmith_model::{Color, Material, PageMedia, mm_to_dots};
 
 use crate::issue::RenderError;
-use crate::raster::row_to_pin;
+use crate::raster::{Coverage, INK_THRESHOLD, row_to_pin};
+use crate::scene::{MAX_RASTER_PIXELS, PixelRect, RasterMode, RasterScale, Rasterizer, Scene};
 use crate::{LabelGeometry, PageGeometry, RenderedLabel, TapeGeometry};
 
 /// Preview settings.
@@ -335,6 +336,304 @@ fn page_preview(
         }
     }
     img
+}
+
+/// How [`Scene::preview`] turns coverage into colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    /// Printer dots: the scene rasterized at the design grid with images
+    /// dithered, thresholded like the print bitmap; each dot covers a
+    /// block of preview pixels. Equals the same window of [`preview`].
+    Dots,
+    /// Coverage at the preview scale, blended from the media colour to the
+    /// ink colour, images in grey levels: the screen view of a scale
+    /// below one pixel per dot.
+    Smooth,
+}
+
+/// Placement of the canvas in a scene's preview image at one scale.
+#[derive(Debug, Clone, Copy)]
+enum Frame {
+    /// Tape: the image spans the nominal tape width; the printable pins
+    /// start at row `top`. Raster lines are `sx` pixels wide, pins `s`
+    /// pixels high.
+    Tape {
+        width: u32,
+        height: u32,
+        s: f64,
+        sx: f64,
+        top: f64,
+        lines: usize,
+        pins: usize,
+    },
+    /// Page: the whole sheet, `s` pixels per dot; ink only inside the
+    /// margins (`content`, in dots: x0, y0, x1, y1 exclusive).
+    Page {
+        width: u32,
+        height: u32,
+        s: f64,
+        dots: (usize, usize),
+        content: (usize, usize, usize, usize),
+    },
+}
+
+impl Frame {
+    fn size(&self) -> (u32, u32) {
+        match *self {
+            Frame::Tape { width, height, .. } | Frame::Page { width, height, .. } => {
+                (width, height)
+            }
+        }
+    }
+}
+
+/// Returns the smallest range `start..end` that holds every value of
+/// `v`; `None` when all are `None`.
+fn bounds(v: &[Option<i64>]) -> Option<(i64, i64)> {
+    let mut it = v.iter().flatten();
+    let first = *it.next()?;
+    let (lo, hi) = it.fold((first, first), |(a, b), &x| (a.min(x), b.max(x)));
+    Some((lo, hi + 1))
+}
+
+/// Returns, row by row, the coverage of the canvas pixel each window
+/// column and row maps to (`None`: no ink), read from a raster of the
+/// smallest rectangle that holds them all.
+fn sample(
+    cols: &[Option<i64>],
+    rows: &[Option<i64>],
+    raster: impl FnOnce(PixelRect) -> Result<Coverage, RenderError>,
+) -> Result<Vec<u8>, RenderError> {
+    let mut out = vec![0; cols.len() * rows.len()];
+    let (Some(xs), Some(ys)) = (bounds(cols), bounds(rows)) else {
+        return Ok(out);
+    };
+    let cov = raster(PixelRect {
+        x: xs.0,
+        y: ys.0,
+        width: (xs.1 - xs.0) as usize,
+        height: (ys.1 - ys.0) as usize,
+    })?;
+    for (y, row) in rows.iter().enumerate() {
+        let Some(row) = row else { continue };
+        for (x, col) in cols.iter().enumerate() {
+            if let Some(col) = col {
+                out[y * cols.len() + x] = cov.get((col - xs.0) as usize, (row - ys.0) as usize);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `bg` with `ink` laid over it at coverage `c`.
+fn mix(bg: Rgba<u8>, ink: [u8; 3], c: u8) -> Rgba<u8> {
+    let c = u32::from(c);
+    let ch = |b: u8, i: u8| ((u32::from(b) * (255 - c) + u32::from(i) * c + 127) / 255) as u8;
+    Rgba([ch(bg[0], ink[0]), ch(bg[1], ink[1]), ch(bg[2], ink[2]), 255])
+}
+
+impl Scene {
+    fn frame(&self, s: f64) -> Frame {
+        let (lines, rows) = self.size_dots();
+        match self.geometry() {
+            LabelGeometry::Tape(g) => {
+                // Same arithmetic as `tape_preview`, so the images match.
+                let pins = g.tape_width.pin_count as usize;
+                let tape_dots = g.cassette.size * f64::from(g.dpi_y) / 25.4;
+                let height = ((tape_dots * s).round() as u32).max((pins as f64 * s).ceil() as u32);
+                let top = ((f64::from(height) / s - pins as f64) / 2.0 * s).round();
+                let sx = s * f64::from(g.dpi_y) / f64::from(g.dpi_x);
+                let width = ((lines as f64 * sx).round() as u32).max(1);
+                Frame::Tape {
+                    width,
+                    height,
+                    s,
+                    sx,
+                    top,
+                    lines,
+                    pins,
+                }
+            }
+            LabelGeometry::Page(g) => Frame::Page {
+                width: ((lines as f64 * s).round() as u32).max(1),
+                height: ((rows as f64 * s).round() as u32).max(1),
+                s,
+                dots: (lines, rows),
+                content: g.content_dots(),
+            },
+        }
+    }
+
+    /// Returns the size of the scene's preview image at `scale` preview
+    /// pixels per printer dot across the tape or page, as [`preview`]
+    /// sizes it.
+    pub fn preview_size(&self, scale: RasterScale) -> (u32, u32) {
+        self.frame(scale.px_per_dot()).size()
+    }
+
+    /// Draws `window` (preview pixels) of the scene's preview image at
+    /// `scale` (see [`Scene::preview_size`]): the media colour, or a
+    /// checkerboard for clear tape, with the ink as `mode` says. Pixels
+    /// outside the image are transparent. Fails for windows over
+    /// [`MAX_RASTER_PIXELS`].
+    pub fn preview(
+        &self,
+        rasterizer: &mut Rasterizer,
+        scale: RasterScale,
+        window: PixelRect,
+        mode: PreviewMode,
+    ) -> Result<RgbaImage, RenderError> {
+        if window.width.saturating_mul(window.height) > MAX_RASTER_PIXELS {
+            return Err(RenderError::RasterTooLarge {
+                width: window.width,
+                height: window.height,
+                max: MAX_RASTER_PIXELS,
+            });
+        }
+        let frame = self.frame(scale.px_per_dot());
+        let (ink, media) = match self.geometry() {
+            LabelGeometry::Tape(g) => (
+                color_rgb(&g.cassette.material.text_color).unwrap_or(DEFAULT_INK),
+                color_rgb(&g.cassette.material.color),
+            ),
+            LabelGeometry::Page(_) => {
+                let m = PageMedia::material();
+                (
+                    color_rgb(&m.text_color).unwrap_or(DEFAULT_INK),
+                    color_rgb(&m.color),
+                )
+            }
+        };
+        let cell = (2.0 * scale.px_per_dot()).round().max(4.0) as u32;
+        // Coverage per window pixel; `None` outside the image.
+        let coverage = match mode {
+            PreviewMode::Dots => self.dots_coverage(rasterizer, &frame, window)?,
+            PreviewMode::Smooth => self.smooth_coverage(rasterizer, &frame, scale, window)?,
+        };
+        let (width, height) = frame.size();
+        let mut img = RgbaImage::new(window.width as u32, window.height as u32);
+        for (y, row) in coverage.chunks(window.width.max(1)).enumerate() {
+            let py = window.y + y as i64;
+            for (x, &c) in row.iter().enumerate() {
+                let px = window.x + x as i64;
+                if px < 0 || py < 0 || px >= i64::from(width) || py >= i64::from(height) {
+                    continue;
+                }
+                let bg = background(media, cell, px as u32, py as u32);
+                let colour = match mode {
+                    PreviewMode::Dots if c >= INK_THRESHOLD => Rgba([ink[0], ink[1], ink[2], 255]),
+                    PreviewMode::Dots => bg,
+                    PreviewMode::Smooth => mix(bg, ink, c),
+                };
+                img.put_pixel(x as u32, y as u32, colour);
+            }
+        }
+        Ok(img)
+    }
+
+    /// Returns the print coverage of each window pixel's dot, row by row:
+    /// the design-grid raster of the dots the window shows.
+    fn dots_coverage(
+        &self,
+        rasterizer: &mut Rasterizer,
+        frame: &Frame,
+        window: PixelRect,
+    ) -> Result<Vec<u8>, RenderError> {
+        let xs = window.x..window.x + window.width as i64;
+        let ys = window.y..window.y + window.height as i64;
+        // Dot of a preview column and row, with the arithmetic of
+        // `tape_preview` and `page_preview`; `None` where no ink can be.
+        let (cols, rows): (Vec<Option<i64>>, Vec<Option<i64>>) = match *frame {
+            Frame::Tape {
+                sx,
+                s,
+                top,
+                lines,
+                pins,
+                ..
+            } => (
+                xs.map(|px| {
+                    let line = (px as f64 / sx) as usize;
+                    (px >= 0 && line < lines).then_some(line as i64)
+                })
+                .collect(),
+                ys.map(|py| {
+                    let rel = py as f64 - top;
+                    let row = (rel / s) as usize;
+                    (rel >= 0.0 && row < pins).then_some(row as i64)
+                })
+                .collect(),
+            ),
+            Frame::Page {
+                s, dots, content, ..
+            } => {
+                let dot = |p: i64, size: usize, lo: usize, hi: usize| {
+                    let d = ((p as f64 / s) as usize).min(size - 1);
+                    (p >= 0 && (lo..hi).contains(&d)).then_some(d as i64)
+                };
+                (
+                    xs.map(|px| dot(px, dots.0, content.0, content.2)).collect(),
+                    ys.map(|py| dot(py, dots.1, content.1, content.3)).collect(),
+                )
+            }
+        };
+        sample(&cols, &rows, |rect| {
+            rasterizer.rasterize(self, RasterScale::DESIGN, Some(rect))
+        })
+    }
+
+    /// Returns the coverage of each window pixel at the preview scale, row
+    /// by row, with images in grey levels.
+    fn smooth_coverage(
+        &self,
+        rasterizer: &mut Rasterizer,
+        frame: &Frame,
+        scale: RasterScale,
+        window: PixelRect,
+    ) -> Result<Vec<u8>, RenderError> {
+        let xs = window.x..window.x + window.width as i64;
+        let ys = window.y..window.y + window.height as i64;
+        let edge = |dots: usize, s: f64| (dots as f64 * s).round() as i64;
+        // Canvas pixel of a preview column and row; `None` where no ink
+        // can be.
+        let (cols, rows): (Vec<Option<i64>>, Vec<Option<i64>>) = match *frame {
+            Frame::Tape {
+                s,
+                sx,
+                top,
+                lines,
+                pins,
+                ..
+            } => {
+                let (cw, ch) = (edge(lines, s), edge(pins, s));
+                // Canvas x runs at `s` per raster line, the preview at `sx`.
+                let k = s / sx;
+                (
+                    xs.map(|px| {
+                        let x = (px as f64 * k).floor() as i64;
+                        (0..cw).contains(&x).then_some(x)
+                    })
+                    .collect(),
+                    ys.map(|py| {
+                        let y = py - top as i64;
+                        (0..ch).contains(&y).then_some(y)
+                    })
+                    .collect(),
+                )
+            }
+            Frame::Page { s, content, .. } => {
+                let (x0, y0) = (edge(content.0, s), edge(content.1, s));
+                let (x1, y1) = (edge(content.2, s), edge(content.3, s));
+                (
+                    xs.map(|px| (x0..x1).contains(&px).then_some(px)).collect(),
+                    ys.map(|py| (y0..y1).contains(&py).then_some(py)).collect(),
+                )
+            }
+        };
+        sample(&cols, &rows, |rect| {
+            rasterizer.rasterize_as(self, scale, Some(rect), RasterMode::Smooth)
+        })
+    }
 }
 
 /// Encodes an image as PNG.

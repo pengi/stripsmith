@@ -6,6 +6,8 @@ mod common;
 use common::*;
 use eframe::egui::{self, Modifiers, ThemePreference, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
+use serde_json::json;
+use stripsmith_app::Row;
 use stripsmith_gui::state::lock_ws;
 use stripsmith_model::{Bounds, Command};
 
@@ -21,8 +23,8 @@ fn sample_opens_and_renders() {
         "{:?}",
         app.editor.toasts.errors()
     );
-    assert_eq!(app.editor.preview.error, None);
-    assert!(app.editor.preview.issues.is_empty());
+    assert_eq!(app.editor.preview.error(), None);
+    assert!(app.editor.preview.issues().is_empty());
     assert!(!app.editor.is_dirty());
     assert_eq!(app.title(), "sample.strip — stripsmith");
     // The label fits inside the canvas after the initial fit.
@@ -180,11 +182,21 @@ fn snapshot_dark() {
     snapshot(ThemePreference::Dark, "editor_dark");
 }
 
+/// Frames never wait for the workspace while another client holds it, as
+/// MCP tool calls do: the canvas, a drag's live preview, the data panel's
+/// lengths and thumbnails and the print dialog queue their renders on the
+/// preview worker, which catches up once the workspace is free. A
+/// blocking lock in a frame would deadlock this test.
 #[test]
 fn frame_skips_a_held_workspace() {
-    let mut h = harness(ThemePreference::Light);
+    let mut h = harness_background(ThemePreference::Light);
+    wait_previews(&mut h);
+    assert!(h.state().editor.preview.image().is_some());
     let workspace = h.state().editor.workspace.clone();
     let doc = h.state().editor.doc.clone();
+    let start = center_of(&h, "text-1");
+    let row = |name: &str| -> Row { serde_json::from_value(json!({ "name": name })).unwrap() };
+
     let mut ws = lock_ws(&workspace);
     ws.apply(
         &doc,
@@ -193,10 +205,56 @@ fn frame_skips_a_held_workspace() {
         }],
     )
     .unwrap();
-    // A blocking lock in the frame would deadlock this thread.
     h.step();
     assert_eq!(h.state().editor.template().name, "Name tag");
-    drop(ws);
+    // New rows: the canvas shows row 2, the data panel measures and draws
+    // both.
+    let editor = &mut h.state_mut().editor;
+    editor.data.set_rows(vec![row("Ada"), row("Grace Hopper")]);
+    editor.data.selected = 1;
     h.step();
-    assert_eq!(h.state().editor.template().name, "Renamed");
+    // A drag of the text queues its drafts; it selects the text, which
+    // the workspace learns later.
+    h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+    h.hover_at(start);
+    h.step();
+    h.drag_at(start);
+    h.step();
+    for i in 1..=4 {
+        h.hover_at(start + vec2(-10.0 * i as f32, 0.0));
+        h.step();
+    }
+    assert!(h.state().editor.canvas.is_dragging());
+    assert!(!h.state().editor.live.is_showing());
+    drop(ws);
+
+    wait_previews(&mut h);
+    let editor = &h.state().editor;
+    assert_eq!(editor.template().name, "Renamed");
+    assert!(editor.live.is_showing(), "draft of the drag");
+    assert_eq!(editor.preview.data(), Some(&row("Grace Hopper")));
+    let lengths: Vec<_> = (0..2).map(|i| editor.data.length(i).cloned()).collect();
+    assert!(
+        lengths
+            .iter()
+            .all(|l| matches!(l, Some(Ok(mm)) if *mm > 0.0)),
+        "{lengths:?}"
+    );
+    assert_eq!(lock_ws(&workspace).editor_selection(), ["text-1"]);
+    let before = bounds_of(&h, "text-1");
+    h.drop_at(start + vec2(-40.0, 0.0));
+    wait_previews(&mut h);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert!(bounds_of(&h, "text-1").x < before.x);
+
+    // The print dialog renders its previews on the worker too.
+    let ws = lock_ws(&workspace);
+    h.state_mut().open_print_dialog();
+    h.step();
+    h.step();
+    assert!(h.state().print.open);
+    drop(ws);
+    wait_previews(&mut h);
+    h.get_by_label_contains("2 labels, ");
+    assert!(h.query_by_label_contains("2 labels, 0 mm").is_none());
 }

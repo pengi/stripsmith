@@ -284,8 +284,7 @@ pub(crate) fn position_size_section(
     // neither the render nor the stored tree gives the box.
     let shown = form
         .preview
-        .resolved
-        .as_ref()
+        .resolved()
         .and_then(|r| r.bounds(e.id()))
         .or_else(|| resolved::stored_bounds(t, e.id()));
     let table = Table::new(ui);
@@ -1333,7 +1332,7 @@ const FREE_MM: f64 = 0.01;
 /// Returns why justification has no effect on frame `e`, `None` when it
 /// has or when the shown row has no resolved layout.
 fn justify_blocker(form: &Form<'_>, e: ElementRef<'_>, l: &AutoLayout) -> Option<&'static str> {
-    let resolved = form.preview.resolved.as_ref()?;
+    let resolved = form.preview.resolved()?;
     let axis = usize::from(l.direction() == LayoutDirection::Vertical);
     let frame = resolved.bounds(e.id())?;
     let padding = l.padding();

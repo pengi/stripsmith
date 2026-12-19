@@ -1,4 +1,4 @@
-//! Text shaping, fit-to-frame sizing and glyph rasterisation.
+//! Text shaping, fit-to-frame sizing and glyph layout.
 
 use std::collections::BTreeSet;
 
@@ -10,7 +10,9 @@ use stripsmith_model::{AlignH, AlignV, FontRef};
 
 use crate::fonts::{FontStore, ResolvedFont};
 use crate::issue::RenderIssueCode;
+#[cfg(test)]
 use crate::raster::Coverage;
+use crate::scene::{ContentRect, Face, Glyph, GlyphRun};
 
 /// Smallest size fit-to-frame shrinks to, in points.
 pub(crate) const MIN_FIT_PT: f64 = 1.0;
@@ -236,26 +238,25 @@ pub(crate) fn measure_text(store: &mut FontStore, spec: &TextSpec<'_>) -> Option
     })
 }
 
-/// Shapes and draws `spec` into `cov`, clipped to `area`.
-pub(crate) fn draw_text(
+/// Shapes `spec` and lays it out in `area`, clipped to `area`.
+pub(crate) fn layout_text(
     store: &mut FontStore,
-    cov: &mut Coverage,
     area: BoxPx,
     spec: &TextSpec<'_>,
-) -> TextOutcome {
-    draw_text_clipped(store, cov, area, area, spec)
+) -> (TextOutcome, Vec<GlyphRun>) {
+    layout_text_clipped(store, area, area, spec)
 }
 
-/// Shapes `spec`, lays it out in `area` and draws it into `cov`, clipped to
-/// `clip`.
-fn draw_text_clipped(
+/// Shapes `spec`, lays it out in `area` and returns its glyph runs, clipped
+/// to `clip`.
+fn layout_text_clipped(
     store: &mut FontStore,
-    cov: &mut Coverage,
     area: BoxPx,
     clip: BoxPx,
     spec: &TextSpec<'_>,
-) -> TextOutcome {
+) -> (TextOutcome, Vec<GlyphRun>) {
     let mut out = TextOutcome::default();
+    let mut runs: Vec<GlyphRun> = Vec::new();
     let Some((mut shaper, resolved)) = shaper(store, spec) else {
         out.notes.push((
             RenderIssueCode::NoFonts,
@@ -264,7 +265,7 @@ fn draw_text_clipped(
                 spec.element
             ),
         ));
-        return out;
+        return (out, runs);
     };
     out.notes.extend(resolved.notes.iter().cloned());
 
@@ -279,15 +280,15 @@ fn draw_text_clipped(
     }
 
     let top = block_top(spec.align_v, area.h, m.height);
-    let clip = (
-        clip.x.floor() as i64,
-        clip.y.floor() as i64,
-        (clip.x + clip.w).ceil() as i64,
-        (clip.y + clip.h).ceil() as i64,
-    );
+    let clip = ContentRect {
+        x0: clip.x.floor() as i64,
+        y0: clip.y.floor() as i64,
+        x1: (clip.x + clip.w).ceil() as i64,
+        y1: (clip.y + clip.h).ceil() as i64,
+    };
     let mut fallback = BTreeSet::new();
     let mut missing = BTreeSet::new();
-    let FontStore { system, swash, .. } = store;
+    let FontStore { system, .. } = store;
     // Lines align inside the box less the overhangs, so ink outside the
     // advances stays inside the box.
     let (left, right) = m.overhang;
@@ -300,6 +301,7 @@ fn draw_text_clipped(
                 AlignH::Right => inner_w - run.line_w,
             };
         let baseline = (area.y + top + m.ascent_px + run.line_i as f32 * m.pitch).round();
+        let origin = area.x + dx;
         for glyph in run.glyphs {
             if glyph.glyph_id == 0 {
                 if let Some(s) = run.text.get(glyph.start..glyph.end) {
@@ -314,13 +316,32 @@ fn draw_text_clipped(
             {
                 fallback.insert(name.0.clone());
             }
-            let physical = glyph.physical((area.x + dx, baseline), 1.0);
-            swash.with_pixels(system, physical.cache_key, Color(0xFF00_0000), |x, y, c| {
-                let (px, py) = (i64::from(physical.x + x), i64::from(physical.y + y));
-                if px >= clip.0 && py >= clip.1 && px < clip.2 && py < clip.3 {
-                    cov.blend(px, py, c.a());
+            let Some(font) = system.get_font(glyph.font_id, glyph.font_weight) else {
+                continue;
+            };
+            // As `LayoutGlyph::physical` at scale 1 computes the pen
+            // position; the rasterizer bins and truncates it.
+            let placed = Glyph {
+                id: glyph.glyph_id,
+                x: (glyph.x + glyph.font_size * glyph.x_offset) + origin,
+                y: (glyph.y - glyph.font_size * glyph.y_offset) + baseline,
+            };
+            let face = Face {
+                font,
+                weight: glyph.font_weight,
+                flags: glyph.cache_key_flags,
+            };
+            match runs.last_mut() {
+                Some(r) if r.face.same_as(&face) && r.size_px == glyph.font_size => {
+                    r.glyphs.push(placed);
                 }
-            });
+                _ => runs.push(GlyphRun {
+                    face,
+                    size_px: glyph.font_size,
+                    clip,
+                    glyphs: vec![placed],
+                }),
+            }
         }
     }
     if !fallback.is_empty() {
@@ -345,6 +366,34 @@ fn draw_text_clipped(
             ),
         ));
     }
+    (out, runs)
+}
+
+/// Shapes `spec` and draws it into `cov` at the design grid, clipped to
+/// `area`.
+#[cfg(test)]
+pub(crate) fn draw_text(
+    store: &mut FontStore,
+    cov: &mut Coverage,
+    area: BoxPx,
+    spec: &TextSpec<'_>,
+) -> TextOutcome {
+    draw_text_clipped(store, cov, area, area, spec)
+}
+
+/// Shapes `spec`, lays it out in `area` and draws it into `cov` at the
+/// design grid, clipped to `clip`.
+#[cfg(test)]
+fn draw_text_clipped(
+    store: &mut FontStore,
+    cov: &mut Coverage,
+    area: BoxPx,
+    clip: BoxPx,
+    spec: &TextSpec<'_>,
+) -> TextOutcome {
+    let (out, runs) = layout_text_clipped(store, area, clip, spec);
+    let items: Vec<_> = runs.into_iter().map(crate::scene::Item::Glyphs).collect();
+    crate::scene::Rasterizer::new().draw_content(&items, cov);
     out
 }
 

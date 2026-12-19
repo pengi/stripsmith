@@ -585,7 +585,7 @@ fn data_panel_imports_rows_and_previews_selection() {
     assert_eq!(editor.data.selected, 0);
     let first: Row =
         serde_json::from_value(json!({"name": "Grace Hopper", "dept": "Navy"})).unwrap();
-    assert_eq!(editor.preview.data, first);
+    assert_eq!(editor.preview.data(), Some(&first));
 
     // The empty required cell of row 3 is flagged.
     let t = editor.template().clone();
@@ -598,15 +598,15 @@ fn data_panel_imports_rows_and_previews_selection() {
     assert_eq!(editor.data.selected, 1);
     let second: Row =
         serde_json::from_value(json!({"name": "Alan Turing", "dept": "Bletchley"})).unwrap();
-    assert_eq!(editor.preview.data, second, "canvas renders row 2");
-    assert_eq!(editor.preview.error, None);
+    assert_eq!(editor.preview.data(), Some(&second), "canvas renders row 2");
+    assert_eq!(editor.preview.error(), None);
 
     // Row 3 binds the default name and fails on `dept`.
     h.get_by_label("Preview of row 3").click();
     h.run();
     let editor = &h.state().editor;
     assert_eq!(editor.data.selected, 2);
-    let err = editor.preview.error.clone().unwrap_or_default();
+    let err = editor.preview.error().unwrap_or_default();
     assert!(err.contains("dept"), "{err}");
     // Rows are session data: the template stays unchanged.
     assert_eq!(undo_len(&h), 1);
@@ -682,11 +682,6 @@ fn live_drag_renders_embedded_fonts_without_changing_document() {
         ["Embedded: DejaVuSans-Bold.ttf"]
     );
     h.run();
-    // The live gate compares the measured preview render time with
-    // LIVE_LIMIT_MS; debug builds under parallel test load land on either
-    // side of it, so pin the measurement. The frame above renders the
-    // current revision first, so no later refresh overwrites the pin.
-    h.state_mut().editor.preview.render_ms = Some(0.0);
     let revision = h.state().editor.info().revision;
     let start = center_of(&h, "text-1");
     h.event(egui::Event::ModifiersChanged(Modifiers::ALT));

@@ -12,18 +12,18 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, vec2,
+    self, Color32, CornerRadius, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
+    WidgetInfo, vec2,
 };
 use egui_phosphor::regular as icon;
 use serde_json::Value;
 use stripsmith_app::{DocId, Row, read_rows, write_csv};
 use stripsmith_model::{Template, WhenMissing};
-use stripsmith_render::PreviewOptions;
 
 use crate::field_drag::FieldDrag;
-use crate::mapping::thumb_scale;
-use crate::state::{Editor, try_lock_ws};
+use crate::preview::{PreviewImage, Region};
+use crate::preview_worker::{Job, Reply, SceneKey, Slot};
+use crate::state::Editor;
 use crate::theme::{self, IconButton};
 
 /// Height of the panel header, points.
@@ -32,13 +32,10 @@ const HEADER_HEIGHT: f32 = 34.0;
 const STRIP_HEIGHT: f32 = 84.0;
 /// Width of one batch thumbnail cell, points.
 const THUMB_WIDTH: f32 = 168.0;
-/// Long side of a page thumbnail in pixels: twice the strip height, so
-/// the texture stays sharp on high-density screens.
-const THUMB_LONG_SIDE: f64 = 2.0 * STRIP_HEIGHT as f64;
+/// Height of a thumbnail cell's caption, points.
+const CAPTION_HEIGHT: f32 = 16.0;
 /// Width of a value column, points.
 const CELL_WIDTH: f32 = 150.0;
-/// Thumbnails rendered per frame; the rest follow on the next frames.
-const THUMBS_PER_FRAME: usize = 2;
 
 /// File dialog of the data panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,40 +49,70 @@ pub enum DataDialog {
 /// Asks for a data file; tests replace the native dialog.
 pub type DataPicker = Box<dyn FnMut(DataDialog) -> Option<PathBuf>>;
 
-/// Batch thumbnail of one row.
-struct Thumb {
-    /// Document, revision and row content the thumbnail shows.
-    key: (DocId, u64, u64),
-    texture: Option<(TextureHandle, Vec2)>,
-    error: Option<String>,
+/// Document, revision and row hash a thumbnail shows.
+type ThumbKey = (DocId, u64, u64);
+
+/// Batch thumbnail of one row, rendered by the preview worker.
+enum Thumb {
+    /// Requested for `key`; the previous image shows meanwhile.
+    Pending {
+        key: ThumbKey,
+        stale: Option<PreviewImage>,
+    },
+    Ready {
+        key: ThumbKey,
+        image: PreviewImage,
+    },
+    /// The row cannot render: unchanged library message.
+    Failed {
+        key: ThumbKey,
+        error: String,
+    },
 }
 
-/// Label length of each data row, measured by layout only (no raster).
+impl Thumb {
+    fn key(&self) -> &ThumbKey {
+        match self {
+            Self::Pending { key, .. } | Self::Ready { key, .. } | Self::Failed { key, .. } => key,
+        }
+    }
+
+    fn image(&self) -> Option<&PreviewImage> {
+        match self {
+            Self::Pending { stale, .. } => stale.as_ref(),
+            Self::Ready { image, .. } => Some(image),
+            Self::Failed { .. } => None,
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error, .. } => Some(error),
+            Self::Pending { .. } | Self::Ready { .. } => None,
+        }
+    }
+}
+
+/// Label lengths of the rows of one document revision by row hash,
+/// measured by layout only (no raster) on the preview worker. Editing one
+/// cell measures one row again, not all of them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lengths {
-    /// Document, revision and hash of all rows the lengths belong to.
-    key: (DocId, u64, u64),
-    /// Lengths of this revision by row hash: editing one cell measures
-    /// one row again, not all of them.
+    /// Document and revision the lengths belong to.
+    of: (DocId, u64),
+    /// Length in mm by row hash, or the message of a failed measurement.
     by_row: HashMap<u64, Result<f64, String>>,
-    /// Length in mm per row, or the message of its failed measurement.
-    pub rows: Vec<Result<f64, String>>,
 }
 
-impl Lengths {
-    /// Returns the shortest and longest length and the number of rows
-    /// measured; `None` when no row measured.
-    pub fn range(&self) -> Option<(f64, f64, usize)> {
-        let ok: Vec<f64> = self
-            .rows
-            .iter()
-            .filter_map(|r| r.as_ref().ok())
-            .copied()
-            .collect();
-        let min = ok.iter().copied().reduce(f64::min)?;
-        let max = ok.iter().copied().reduce(f64::max)?;
-        Some((min, max, ok.len()))
-    }
+/// Returns the shortest and longest of `lengths` and how many there
+/// are; `None` when none measured.
+pub fn length_range<'a>(
+    lengths: impl Iterator<Item = &'a Result<f64, String>>,
+) -> Option<(f64, f64, usize)> {
+    let ok: Vec<f64> = lengths.filter_map(|r| r.as_ref().ok()).copied().collect();
+    let min = ok.iter().copied().reduce(f64::min)?;
+    let max = ok.iter().copied().reduce(f64::max)?;
+    Some((min, max, ok.len()))
 }
 
 /// Rows of field values and the panel's view state.
@@ -98,10 +125,10 @@ pub struct DataState {
     /// Columns of the last loaded file that name no template field.
     pub ignored: Vec<String>,
     thumbs: HashMap<usize, Thumb>,
-    /// Pass number and thumbnails left to render in it.
-    budget: (u64, usize),
-    /// Label lengths of the rows; see [`refresh_lengths`].
-    pub lengths: Option<Lengths>,
+    /// Label lengths as last measured; see [`refresh_lengths`].
+    lengths: Option<Lengths>,
+    /// Document, revision and rows hash of the queued measurement.
+    measuring: Option<(DocId, u64, u64)>,
 }
 
 impl Default for DataState {
@@ -112,8 +139,8 @@ impl Default for DataState {
             picker: Box::new(pick_dialog),
             ignored: Vec::new(),
             thumbs: HashMap::new(),
-            budget: (0, 0),
             lengths: None,
+            measuring: None,
         }
     }
 }
@@ -155,51 +182,59 @@ pub fn rows_hash(rows: &[Row]) -> u64 {
     h.finish()
 }
 
-/// Measures the label length of the rows when the document revision or
-/// the rows changed since the last measurement. Layout only, without
-/// rasterising: about 0.3 ms per row in release builds. Within one
-/// revision, only rows with new values are measured.
+/// Takes the worker's newest length measurement and queues one for the
+/// rows of the current revision that have none. Layout only, without
+/// rasterising: about 0.3 ms per row in release builds. Until the
+/// measurement arrives, rows show their last measured length.
 pub fn refresh_lengths(editor: &mut Editor) {
+    if let Some(Reply::Measured {
+        doc,
+        revision,
+        lengths,
+    }) = editor.previews.take(Slot::Lengths)
+        && doc == editor.doc
+    {
+        let data = &mut editor.data;
+        data.measuring = None;
+        let of = (doc, revision);
+        match &mut data.lengths {
+            Some(l) if l.of == of => l.by_row.extend(lengths),
+            _ => {
+                data.lengths = Some(Lengths {
+                    of,
+                    by_row: lengths.into_iter().collect(),
+                });
+            }
+        }
+    }
     let info = editor.info();
     let key = (info.id, info.revision, rows_hash(&editor.data.rows));
-    let mut by_row = match editor.data.lengths.take() {
-        Some(l) if l.key == key => {
-            editor.data.lengths = Some(l);
-            return;
-        }
-        Some(l) if (&l.key.0, l.key.1) == (&key.0, key.1) => l.by_row,
-        _ => HashMap::new(),
-    };
-    let hashes: Vec<u64> = editor.data.rows.iter().map(row_hash).collect();
+    let measured = editor
+        .data
+        .lengths
+        .as_ref()
+        .filter(|l| (&l.of.0, l.of.1) == (&key.0, key.1));
     let mut todo: Vec<(u64, Row)> = Vec::new();
-    for (row, &h) in editor.data.rows.iter().zip(&hashes) {
-        if !by_row.contains_key(&h) && !todo.iter().any(|(t, _)| *t == h) {
+    for row in &editor.data.rows {
+        let h = row_hash(row);
+        if !measured.is_some_and(|l| l.by_row.contains_key(&h))
+            && !todo.iter().any(|(t, _)| *t == h)
+        {
             todo.push((h, bound_data(row)));
         }
     }
-    if !todo.is_empty() {
-        let rows: Vec<Row> = todo.iter().map(|(_, r)| r.clone()).collect();
-        let measured = editor.ws().measure_labels(&editor.doc, &rows);
-        let results: Vec<Result<f64, String>> = match measured {
-            Ok(labels) => labels
-                .into_iter()
-                .map(|m| m.map(|m| m.length).map_err(|e| e.to_string()))
-                .collect(),
-            Err(e) => vec![Err(e.to_string()); rows.len()],
-        };
-        by_row.extend(todo.into_iter().map(|(h, _)| h).zip(results));
+    if todo.is_empty() || editor.data.measuring.as_ref() == Some(&key) {
+        return;
     }
-    by_row.retain(|h, _| hashes.contains(h));
-    let rows = hashes
-        .iter()
-        .map(|h| {
-            by_row
-                .get(h)
-                .cloned()
-                .unwrap_or_else(|| Err("[data error]: Missing length measurement".to_owned()))
-        })
-        .collect();
-    editor.data.lengths = Some(Lengths { key, by_row, rows });
+    editor.data.measuring = Some(key.clone());
+    editor.previews.submit(
+        Slot::Lengths,
+        Job::Measure {
+            doc: key.0,
+            revision: key.1,
+            rows: todo,
+        },
+    );
 }
 
 /// Returns the required fields without default that `row` leaves empty;
@@ -232,6 +267,19 @@ impl DataState {
                     .map(move |f| (i, f.to_owned()))
             })
             .collect()
+    }
+
+    /// Returns the last measured length of row `i`; `None` before its
+    /// first measurement.
+    pub fn length(&self, i: usize) -> Option<&Result<f64, String>> {
+        let row = self.rows.get(i)?;
+        self.lengths.as_ref()?.by_row.get(&row_hash(row))
+    }
+
+    /// Returns the shortest and longest length over the rows and the
+    /// number of rows measured; `None` when no row measured.
+    pub fn length_range(&self) -> Option<(f64, f64, usize)> {
+        length_range((0..self.rows.len()).filter_map(|i| self.length(i)))
     }
 
     /// Replaces the rows; no rows leave one empty row.
@@ -570,7 +618,7 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                                 }
                             }
                         }
-                        let length = data.lengths.as_ref().and_then(|l| l.rows.get(i));
+                        let length = data.length(i);
                         if pages {
                             page_cell(ui, i + 1, length, &p);
                         } else {
@@ -654,7 +702,8 @@ fn batch_strip(ui: &mut Ui, editor: &mut Editor) {
                     info.revision,
                     row_hash(&editor.data.rows[i]),
                 );
-                ensure_thumb(ui.ctx(), editor, i, key);
+                let area = thumb_area(cell);
+                ensure_thumb(ui.ctx(), editor, i, key, area.size());
                 let selected = editor.data.selected == i;
                 let response = ui.interact(cell, ui.scope_id().with(("thumb", i)), Sense::click());
                 response.widget_info(|| {
@@ -666,7 +715,12 @@ fn batch_strip(ui: &mut Ui, editor: &mut Editor) {
                     )
                 });
                 paint_thumb(ui, editor, i, cell, selected, response.hovered(), &p);
-                let thumb_error = editor.data.thumbs.get(&i).and_then(|t| t.error.clone());
+                let thumb_error = editor
+                    .data
+                    .thumbs
+                    .get(&i)
+                    .and_then(Thumb::error)
+                    .map(str::to_owned);
                 let response = match thumb_error {
                     Some(e) => response.on_hover_text(e),
                     None => response.on_hover_text(format!("Row {}", i + 1)),
@@ -678,64 +732,81 @@ fn batch_strip(ui: &mut Ui, editor: &mut Editor) {
         });
 }
 
-fn ensure_thumb(ctx: &egui::Context, editor: &mut Editor, i: usize, key: (DocId, u64, u64)) {
-    if editor.data.thumbs.get(&i).is_some_and(|t| t.key == key) {
+/// Returns the area of a thumbnail cell the preview fits into.
+fn thumb_area(cell: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        cell.min + vec2(6.0, 6.0),
+        cell.max - vec2(6.0, CAPTION_HEIGHT + 2.0),
+    )
+}
+
+/// Queues thumbnail `i` of `key` unless it shows or waits for that;
+/// `area` is its size in points.
+fn ensure_thumb(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    i: usize,
+    key: ThumbKey,
+    area: egui::Vec2,
+) {
+    receive_thumb(editor, i);
+    if editor.data.thumbs.get(&i).is_some_and(|t| *t.key() == key) {
         return;
     }
-    let pass = ctx.cumulative_pass_nr();
-    if editor.data.budget.0 != pass {
-        editor.data.budget = (pass, THUMBS_PER_FRAME);
-    }
-    if editor.data.budget.1 == 0 {
-        ctx.request_repaint();
-        return;
-    }
-    let Some(mut ws) = try_lock_ws(&editor.workspace, ctx) else {
+    let stale = editor
+        .data
+        .thumbs
+        .remove(&i)
+        .and_then(|t| t.image().cloned());
+    editor.data.thumbs.insert(
+        i,
+        Thumb::Pending {
+            key: key.clone(),
+            stale,
+        },
+    );
+    editor.previews.submit(
+        Slot::Thumb(i),
+        Job::Document {
+            doc: key.0,
+            revision: key.1,
+            data: bound_data(&editor.data.rows[i]),
+            region: Some(Region::Fit {
+                size: area * ctx.pixels_per_point(),
+            }),
+        },
+    );
+    receive_thumb(editor, i);
+}
+
+/// Takes the worker's reply for thumbnail `i` when it answers the
+/// pending request.
+fn receive_thumb(editor: &mut Editor, i: usize) {
+    let Some(Reply::Scene { scene, image }) = editor.previews.take(Slot::Thumb(i)) else {
         return;
     };
-    editor.data.budget.1 -= 1;
-    let data = bound_data(&editor.data.rows[i]);
-    let rendered = ws.render_labels(&editor.doc, &[data]);
-    drop(ws);
-    let thumb = match rendered {
-        Ok(mut labels) if !labels.is_empty() => {
-            let label = labels.remove(0);
-            let img = label.preview(&PreviewOptions {
-                scale: thumb_scale(&editor.template().media, THUMB_LONG_SIDE),
-                show_printable_area: false,
-                show_margins: false,
-                show_bounds: false,
-            });
-            let size = [img.width() as usize, img.height() as usize];
-            let max_side = ctx.input(|i| i.max_texture_side);
-            if size[0] > max_side || size[1] > max_side {
-                Thumb {
-                    key,
-                    texture: None,
-                    error: Some(format!(
-                        "[canvas error]: Preview too large, {} px exceeds texture limit {max_side} px",
-                        size[0].max(size[1])
-                    )),
-                }
-            } else {
-                let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                let texture = ctx.load_texture(format!("batch-{i}"), image, TextureOptions::LINEAR);
-                Thumb {
-                    key,
-                    texture: Some((texture, vec2(size[0] as f32, size[1] as f32))),
-                    error: None,
-                }
-            }
-        }
-        Ok(_) => Thumb {
+    let SceneKey::Document { doc, row, .. } = &scene.key else {
+        return;
+    };
+    // The worker renders the current revision, which can be newer than
+    // the requested one.
+    let Some(Thumb::Pending { key, .. }) = editor.data.thumbs.get(&i) else {
+        return;
+    };
+    if (&key.0, key.2) != (doc, *row) {
+        return;
+    }
+    let key = key.clone();
+    let thumb = match (&scene.built, image) {
+        (Err(e), _) => Thumb::Failed {
             key,
-            texture: None,
-            error: None,
+            error: e.clone(),
         },
-        Err(e) => Thumb {
+        (Ok(_), Some(Err(error))) => Thumb::Failed { key, error },
+        (Ok(_), Some(Ok(image))) => Thumb::Ready { key, image },
+        (Ok(_), None) => Thumb::Failed {
             key,
-            texture: None,
-            error: Some(e.to_string()),
+            error: "[preview error]: Missing thumbnail".to_owned(),
         },
     };
     editor.data.thumbs.insert(i, thumb);
@@ -767,32 +838,30 @@ fn paint_thumb(
             StrokeKind::Inside,
         );
     }
-    let caption_h = 16.0;
-    let area = egui::Rect::from_min_max(
-        cell.min + vec2(6.0, 6.0),
-        cell.max - vec2(6.0, caption_h + 2.0),
-    );
+    let area = thumb_area(cell);
     let thumb = editor.data.thumbs.get(&i);
-    match thumb {
-        Some(Thumb {
-            texture: Some((tex, size)),
-            ..
-        }) => {
-            let s = (area.width() / size.x).min(area.height() / size.y);
-            let img = egui::Rect::from_center_size(area.center(), *size * s);
+    match (thumb.and_then(Thumb::image), thumb.and_then(Thumb::error)) {
+        (Some(image), _) => {
+            // The texture holds one texel per physical pixel: paint it at
+            // that size on whole pixels so the linear filter keeps it sharp.
+            let ppp = ui.ctx().pixels_per_point();
+            let [w, h] = image.texture.resolution();
+            let size = vec2(w as f32, h as f32) / ppp;
+            let min = (area.center() - size / 2.0).to_vec2() * ppp;
+            let img = egui::Rect::from_min_size((min.round() / ppp).to_pos2(), size);
             painter.rect_filled(
                 img.expand(1.0).translate(vec2(0.0, 1.0)),
                 CornerRadius::same(1),
                 Color32::from_black_alpha(30),
             );
             painter.image(
-                tex.id(),
+                image.texture.id(),
                 img,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
         }
-        Some(Thumb { error: Some(_), .. }) => {
+        (None, Some(_)) => {
             painter.text(
                 area.center(),
                 egui::Align2::CENTER_CENTER,
@@ -801,7 +870,7 @@ fn paint_thumb(
                 p.error_text,
             );
         }
-        _ => {
+        (None, None) => {
             painter.text(
                 area.center(),
                 egui::Align2::CENTER_CENTER,
@@ -845,12 +914,8 @@ mod tests {
         assert!(missing_fields(&t, &row).is_empty());
         assert_ne!(row_hash(&row), row_hash(&Row::new()));
 
-        let lengths = Lengths {
-            key: (DocId::from("doc"), 0, 0),
-            by_row: HashMap::new(),
-            rows: vec![Ok(47.4), Err("[render error]: Failed".into()), Ok(22.8)],
-        };
-        assert_eq!(lengths.range(), Some((22.8, 47.4, 2)));
+        let lengths = [Ok(47.4), Err("[render error]: Failed".into()), Ok(22.8)];
+        assert_eq!(length_range(lengths.iter()), Some((22.8, 47.4, 2)));
         assert_eq!(
             crate::toolbar::length_range(22.8, 60.0, 3),
             "22.8–60.0 mm over 3 rows"

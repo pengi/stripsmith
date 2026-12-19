@@ -11,22 +11,19 @@
 //! dialog stays open with its tape check. The job's warnings and issues
 //! show as one warning toast either way.
 
-use eframe::egui::{
-    self, Color32, ColorImage, Id, Modal, RichText, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Ui, pos2, vec2,
-};
+use eframe::egui::{self, Color32, Id, Modal, RichText, Stroke, StrokeKind, Ui, pos2, vec2};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    AppError, Completion, PageJob, PagePlan, PrintOptions, PrintOutcome, PrintSnapshot, PrintedJob,
-    PrinterKind, PrinterStore, Row, TapeCheck, job_warnings, plan_page_job, tape_check,
+    AppError, Completion, DocId, PageJob, PagePlan, PrintOptions, PrintOutcome, PrintSnapshot,
+    PrintedJob, PrinterKind, PrinterStore, Row, TapeCheck, job_warnings, plan_page_job, tape_check,
 };
 use stripsmith_model::{Severity, Template, page_display_name};
 use stripsmith_printer::error::Mm;
-use stripsmith_render::PreviewOptions;
 
 use crate::data_panel::{bound_data, missing_fields, row_hash};
 use crate::files::{dialog_frame, primary_button, secondary_button};
-use crate::mapping::thumb_scale;
+use crate::preview::{PreviewImage, Region};
+use crate::preview_worker::{Job, Reply, SceneKey, Slot};
 use crate::printer_dialogs::error_with_link;
 use crate::printer_panel::{PrinterPanel, page_text};
 use crate::state::Editor;
@@ -39,7 +36,7 @@ const PREVIEW_LIMIT: usize = 24;
 /// Height of a label in the preview strip, points.
 const PREVIEW_HEIGHT: f32 = 46.0;
 /// Pages drawn in the preview strip: about as many as fit the dialog's
-/// width, since each renders the whole sheet at the printer's resolution.
+/// width.
 const PAGE_PREVIEW_LIMIT: usize = 8;
 /// Height of a page in the preview strip, points: tall enough to show
 /// where the content sits on the sheet.
@@ -100,16 +97,62 @@ pub struct JobReport {
     pub issue_url: Option<String>,
 }
 
-struct PreviewLabel {
-    texture: TextureHandle,
-    size: egui::Vec2,
+/// Preview of one label or page of the strip, rendered by the preview
+/// worker.
+enum PreviewLabel {
+    Pending,
+    Ready {
+        image: PreviewImage,
+        length_mm: f64,
+    },
+    /// The row cannot render: unchanged library message.
+    Failed(String),
 }
 
-/// Rendered preview strip of the rows to print.
+/// Preview strip of the rows to print.
 struct Preview {
-    key: (u64, Vec<u64>),
-    labels: Vec<Result<PreviewLabel, String>>,
-    length_mm: f64,
+    /// Document, revision and the hash of each row shown.
+    key: (DocId, u64, Vec<u64>),
+    labels: Vec<PreviewLabel>,
+}
+
+impl Preview {
+    /// Returns the length of the labels rendered so far, mm.
+    fn length_mm(&self) -> f64 {
+        self.labels
+            .iter()
+            .map(|l| match l {
+                PreviewLabel::Ready { length_mm, .. } => *length_mm,
+                PreviewLabel::Pending | PreviewLabel::Failed(_) => 0.0,
+            })
+            .sum()
+    }
+
+    /// Takes the worker's replies for the labels still pending.
+    fn receive(&mut self, editor: &Editor) {
+        for (n, label) in self.labels.iter_mut().enumerate() {
+            let Some(Reply::Scene { scene, image }) = editor.previews.take(Slot::Print(n)) else {
+                continue;
+            };
+            let SceneKey::Document { doc, row, .. } = &scene.key else {
+                continue;
+            };
+            if *doc != self.key.0 || Some(row) != self.key.2.get(n) {
+                continue;
+            }
+            *label = match (&scene.built, image) {
+                (Err(e), _) => PreviewLabel::Failed(e.clone()),
+                (Ok(_), Some(Err(e))) => PreviewLabel::Failed(e),
+                (Ok(built), Some(Ok(image))) => PreviewLabel::Ready {
+                    image,
+                    length_mm: built.resolved.length_mm,
+                },
+                (Ok(_), None) => {
+                    PreviewLabel::Failed("[canvas error]: Nothing rendered".to_owned())
+                }
+            };
+        }
+    }
 }
 
 /// State of the print dialog.
@@ -410,7 +453,8 @@ fn start_job(
     ));
 }
 
-/// Renders the preview strip when the rows or the document changed.
+/// Queues the preview strip on the preview worker when the rows or the
+/// document changed, and takes the labels rendered since the last frame.
 fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, indices: &[usize]) {
     let (limit, height) = if editor.template().media.as_page().is_some() {
         (PAGE_PREVIEW_LIMIT, PAGE_PREVIEW_HEIGHT)
@@ -422,48 +466,35 @@ fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, in
         .take(limit)
         .map(|i| bound_data(&editor.data.rows[*i]))
         .collect();
-    let key = (editor.info().revision, rows.iter().map(row_hash).collect());
-    if d.preview.as_ref().is_some_and(|p| p.key == key) {
+    let info = editor.info();
+    let key = (info.id, info.revision, rows.iter().map(row_hash).collect());
+    if let Some(p) = d.preview.as_mut().filter(|p| p.key == key) {
+        p.receive(editor);
         return;
     }
-    let mut labels = Vec::new();
-    let mut length_mm = 0.0;
-    let scale = thumb_scale(&editor.template().media, f64::from(height) * 2.0);
-    for (n, row) in rows.into_iter().enumerate() {
-        let rendered = editor.ws().render_labels(&editor.doc, &[row]);
-        labels.push(match rendered {
-            Ok(mut v) if !v.is_empty() => {
-                let label = v.remove(0);
-                length_mm += label.length_mm;
-                let img = label.preview(&PreviewOptions {
-                    scale,
-                    show_printable_area: false,
-                    show_margins: false,
-                    show_bounds: false,
-                });
-                let size = [img.width() as usize, img.height() as usize];
-                let max = ctx.input(|i| i.max_texture_side);
-                if size[0] > max || size[1] > max {
-                    Err("[canvas error]: Preview too large".to_owned())
-                } else {
-                    let image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                    let texture =
-                        ctx.load_texture(format!("print-{n}"), image, TextureOptions::LINEAR);
-                    Ok(PreviewLabel {
-                        texture,
-                        size: vec2(size[0] as f32, size[1] as f32),
-                    })
-                }
-            }
-            Ok(_) => Err("[canvas error]: Nothing rendered".to_owned()),
-            Err(e) => Err(e.to_string()),
-        });
+    let before = d.preview.as_ref().map_or(0, |p| p.labels.len());
+    for n in rows.len()..before {
+        editor.previews.cancel(Slot::Print(n));
     }
-    d.preview = Some(Preview {
+    // Pages fit the strip's height; their width follows.
+    let size = vec2(f32::INFINITY, height * ctx.pixels_per_point());
+    let mut preview = Preview {
+        labels: rows.iter().map(|_| PreviewLabel::Pending).collect(),
         key,
-        labels,
-        length_mm,
-    });
+    };
+    for (n, row) in rows.into_iter().enumerate() {
+        editor.previews.submit(
+            Slot::Print(n),
+            Job::Document {
+                doc: preview.key.0.clone(),
+                revision: preview.key.1,
+                data: row,
+                region: Some(Region::Fit { size }),
+            },
+        );
+    }
+    preview.receive(editor);
+    d.preview = Some(preview);
 }
 
 /// Draws the preview strip: labels side by side, cut marks between them
@@ -485,10 +516,11 @@ fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, mode: JobMode) {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 for (i, label) in preview.labels.iter().enumerate() {
                     match label {
-                        Ok(l) => {
-                            let w = l.size.x * height / l.size.y;
+                        PreviewLabel::Ready { image, .. } => {
+                            let size = image.window.size();
+                            let w = size.x * height / size.y;
                             let r = ui.add(
-                                egui::Image::new((l.texture.id(), vec2(w, height)))
+                                egui::Image::new((image.texture.id(), vec2(w, height)))
                                     .bg_fill(Color32::WHITE),
                             );
                             let hover = match mode {
@@ -506,12 +538,18 @@ fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, mode: JobMode) {
                             };
                             r.on_hover_text(hover);
                         }
-                        Err(e) => {
+                        PreviewLabel::Failed(e) => {
                             ui.add_sized(
                                 [60.0, height],
                                 egui::Label::new(RichText::new(icon::WARNING).color(p.error_text)),
                             )
                             .on_hover_text(e);
+                        }
+                        PreviewLabel::Pending => {
+                            ui.add_sized(
+                                [60.0, height],
+                                egui::Label::new(RichText::new(icon::HOURGLASS).color(p.text_weak)),
+                            );
                         }
                     }
                     let last = i + 1 == preview.labels.len();
@@ -990,7 +1028,7 @@ pub fn show(
 
         ui.add_space(8.0);
         let n = indices.len();
-        let length = d.preview.as_ref().map_or(0.0, |p| p.length_mm);
+        let length = d.preview.as_ref().map_or(0.0, Preview::length_mm);
         ui.label(
             RichText::new(format!(
                 "{n} label{}, {} mm of labels",

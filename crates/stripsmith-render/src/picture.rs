@@ -1,12 +1,21 @@
-//! Raster (PNG, JPEG) and vector (SVG) images, fitted and dithered to 1 bit.
+//! Raster (PNG, JPEG) and vector (SVG) images: decoded into scene items,
+//! fitted when rasterized, then dithered to 1 bit for print or shaded in
+//! grey levels for a smooth preview.
 
+use std::sync::Arc;
+
+use image::RgbaImage;
 use image::imageops::FilterType;
+use resvg::usvg;
 use stripsmith_model::{Dither, ImageFit, ImageProps};
 use tiny_skia::{Pixmap, Transform};
 
 use crate::barcode::Note;
 use crate::issue::RenderIssueCode;
-use crate::raster::{Coverage, INK_THRESHOLD};
+#[cfg(test)]
+use crate::raster::Coverage;
+use crate::raster::INK_THRESHOLD;
+use crate::scene::{ImageItem, ImageSource};
 
 /// Grey levels and alpha of the image area, composited over white tape.
 struct Grey {
@@ -34,8 +43,11 @@ fn luma(r: u8, g: u8, b: u8) -> u32 {
     (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8
 }
 
-/// Returns the image placement (x, y, w, h) inside a `cw` × `ch` box.
-fn place(fit: ImageFit, iw: f64, ih: f64, cw: f64, ch: f64) -> (f64, f64, f64, f64) {
+/// Image placement (x, y, width, height) in a content box.
+type Placed = (f64, f64, f64, f64);
+
+/// Returns the image placement inside a `cw` × `ch` box.
+fn place(fit: ImageFit, iw: f64, ih: f64, cw: f64, ch: f64) -> Placed {
     match fit {
         ImageFit::Stretch => (0.0, 0.0, cw, ch),
         ImageFit::Contain | ImageFit::Cover => {
@@ -52,7 +64,7 @@ fn place(fit: ImageFit, iw: f64, ih: f64, cw: f64, ch: f64) -> (f64, f64, f64, f
 }
 
 /// Returns the integer region covered by a placement, clipped to the box.
-fn region(p: (f64, f64, f64, f64), cw: usize, ch: usize) -> Option<(usize, usize, usize, usize)> {
+fn region(p: Placed, cw: usize, ch: usize) -> Option<(usize, usize, usize, usize)> {
     let x0 = p.0.round().max(0.0) as usize;
     let y0 = p.1.round().max(0.0) as usize;
     let x1 = ((p.0 + p.2).round().max(0.0) as usize).min(cw);
@@ -60,18 +72,9 @@ fn region(p: (f64, f64, f64, f64), cw: usize, ch: usize) -> Option<(usize, usize
     (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
 }
 
-fn raster_grey(data: &[u8], fit: ImageFit, cw: usize, ch: usize) -> Result<Option<Grey>, String> {
-    let img = image::load_from_memory(data)
-        .map_err(|e| e.to_string())?
-        .to_rgba8();
+fn raster_grey(img: &RgbaImage, p: Placed, cw: usize, ch: usize) -> Option<Grey> {
     let (iw, ih) = (f64::from(img.width()), f64::from(img.height()));
-    if iw == 0.0 || ih == 0.0 {
-        return Ok(None);
-    }
-    let p = place(fit, iw, ih, cw as f64, ch as f64);
-    let Some((x0, y0, w, h)) = region(p, cw, ch) else {
-        return Ok(None);
-    };
+    let (x0, y0, w, h) = region(p, cw, ch)?;
     // Crop the visible part of the source first, so Cover with a large
     // overflow does not scale pixels that are cut off anyway.
     let (sx, sy) = (iw / p.2, ih / p.3);
@@ -80,7 +83,7 @@ fn raster_grey(data: &[u8], fit: ImageFit, cw: usize, ch: usize) -> Result<Optio
     let cx1 = (((x0 + w) as f64 - p.0) * sx).ceil().clamp(1.0, iw) as u32;
     let cy1 = (((y0 + h) as f64 - p.1) * sy).ceil().clamp(1.0, ih) as u32;
     let crop = image::imageops::crop_imm(
-        &img,
+        img,
         cx0,
         cy0,
         cx1.saturating_sub(cx0).max(1),
@@ -96,27 +99,22 @@ fn raster_grey(data: &[u8], fit: ImageFit, cw: usize, ch: usize) -> Result<Optio
         grey.push(((luma(r, g, b) * a32 + 255 * (255 - a32)) / 255) as u8);
         alpha.push(a);
     }
-    Ok(Some(Grey {
+    Some(Grey {
         x0,
         y0,
         w,
         h,
         grey,
         alpha,
-    }))
+    })
 }
 
-fn svg_grey(data: &[u8], fit: ImageFit, cw: usize, ch: usize) -> Result<Option<Grey>, String> {
-    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default())
-        .map_err(|e| e.to_string())?;
+fn svg_grey(tree: &usvg::Tree, p: Placed, cw: usize, ch: usize) -> Option<Grey> {
     let size = tree.size();
     let (iw, ih) = (f64::from(size.width()), f64::from(size.height()));
-    let p = place(fit, iw, ih, cw as f64, ch as f64);
-    let Some((x0, y0, w, h)) = region(p, cw, ch) else {
-        return Ok(None);
-    };
-    let mut pm = Pixmap::new(cw as u32, ch as u32).ok_or("invalid bounds size")?;
-    // Vector content renders straight at device resolution: no raster
+    let (x0, y0, w, h) = region(p, cw, ch)?;
+    let mut pm = Pixmap::new(cw as u32, ch as u32)?;
+    // Vector content renders straight at the target resolution: no raster
     // intermediate to scale.
     let ts = Transform::from_row(
         (p.2 / iw) as f32,
@@ -126,7 +124,7 @@ fn svg_grey(data: &[u8], fit: ImageFit, cw: usize, ch: usize) -> Result<Option<G
         p.0 as f32,
         p.1 as f32,
     );
-    resvg::render(&tree, ts, &mut pm.as_mut());
+    resvg::render(tree, ts, &mut pm.as_mut());
     let mut grey = Vec::with_capacity(w * h);
     let mut alpha = Vec::with_capacity(w * h);
     for y in y0..y0 + h {
@@ -139,14 +137,14 @@ fn svg_grey(data: &[u8], fit: ImageFit, cw: usize, ch: usize) -> Result<Option<G
             alpha.push(a);
         }
     }
-    Ok(Some(Grey {
+    Some(Grey {
         x0,
         y0,
         w,
         h,
         grey,
         alpha,
-    }))
+    })
 }
 
 fn to_ink(g: &Grey, dither: Dither) -> Vec<bool> {
@@ -182,18 +180,92 @@ fn to_ink(g: &Grey, dither: Dither) -> Vec<bool> {
     }
 }
 
-/// Draws an image asset into the content box.
-pub(crate) fn draw_image(
-    cov: &mut Coverage,
+/// Ink of an image placed at `p` in a `cw` × `ch` box: the region it
+/// covers inside the box and one flag per pixel there, before `invert`.
+pub(crate) struct Ink {
+    pub x0: usize,
+    pub y0: usize,
+    pub w: usize,
+    pub h: usize,
+    pub on: Vec<bool>,
+}
+
+/// Fits, resamples and dithers `item` placed at `p` in a `cw` × `ch`
+/// box; `None` when it covers no pixel.
+pub(crate) fn ink(item: &ImageItem, p: Placed, cw: usize, ch: usize) -> Option<Ink> {
+    let g = match &item.source {
+        ImageSource::Raster(img) => raster_grey(img, p, cw, ch),
+        ImageSource::Svg(tree) => svg_grey(tree, p, cw, ch),
+    }?;
+    Some(Ink {
+        on: to_ink(&g, item.dither),
+        x0: g.x0,
+        y0: g.y0,
+        w: g.w,
+        h: g.h,
+    })
+}
+
+/// Coverage of an image placed at `p` in a `cw` × `ch` box, in grey
+/// levels instead of dithered dots: the region it covers inside the box
+/// and one value per pixel there, 0 blank to 255 full ink, `invert`
+/// applied. Images without dithering ink by alpha, as when printed.
+pub(crate) struct Shade {
+    pub x0: usize,
+    pub y0: usize,
+    pub w: usize,
+    pub h: usize,
+    pub coverage: Vec<u8>,
+}
+
+/// Fits and resamples `item` placed at `p` in a `cw` × `ch` box into grey
+/// coverage; `None` when it covers no pixel.
+pub(crate) fn shade(item: &ImageItem, p: Placed, cw: usize, ch: usize) -> Option<Shade> {
+    let g = match &item.source {
+        ImageSource::Raster(img) => raster_grey(img, p, cw, ch),
+        ImageSource::Svg(tree) => svg_grey(tree, p, cw, ch),
+    }?;
+    let ink = |v: u8| if item.invert { 255 - v } else { v };
+    let coverage = match item.dither {
+        Dither::None => g.alpha.iter().map(|&a| ink(a)).collect(),
+        Dither::Threshold | Dither::FloydSteinberg => {
+            g.grey.iter().map(|&v| ink(255 - v)).collect()
+        }
+    };
+    Some(Shade {
+        x0: g.x0,
+        y0: g.y0,
+        w: g.w,
+        h: g.h,
+        coverage,
+    })
+}
+
+/// Decodes an image asset and places it in a `cw` × `ch` content box;
+/// `None` for images without pixels.
+pub(crate) fn image_item(
     props: &ImageProps,
     data: &[u8],
+    cw: usize,
+    ch: usize,
     id: &str,
-) -> Result<(), Note> {
-    let (cw, ch) = (cov.width(), cov.height());
-    let grey = if is_svg(&props.asset, data) {
-        svg_grey(data, props.fit, cw, ch)
+) -> Result<Option<ImageItem>, Note> {
+    let decoded = if is_svg(&props.asset, data) {
+        usvg::Tree::from_data(data, &usvg::Options::default())
+            .map(|tree| {
+                let size = tree.size();
+                let dims = (f64::from(size.width()), f64::from(size.height()));
+                Some((ImageSource::Svg(Arc::new(tree)), dims))
+            })
+            .map_err(|e| e.to_string())
     } else {
-        raster_grey(data, props.fit, cw, ch)
+        image::load_from_memory(data)
+            .map(|img| {
+                let img = img.to_rgba8();
+                let dims = (f64::from(img.width()), f64::from(img.height()));
+                (dims.0 > 0.0 && dims.1 > 0.0).then(|| (ImageSource::Raster(Arc::new(img)), dims))
+            })
+            .map_err(|e| e.to_string())
     }
     .map_err(|reason| {
         (
@@ -201,16 +273,20 @@ pub(crate) fn draw_image(
             format!("Invalid image `{}` in `{id}`: {reason}", props.asset),
         )
     })?;
-    let Some(g) = grey else {
-        return Ok(());
-    };
-    let ink = to_ink(&g, props.dither);
-    for y in 0..g.h {
-        for x in 0..g.w {
-            let on = ink[y * g.w + x] != props.invert;
-            cov.set(g.x0 + x, g.y0 + y, if on { 255 } else { 0 });
-        }
-    }
+    Ok(decoded.map(|(source, (iw, ih))| ImageItem {
+        source,
+        place: place(props.fit, iw, ih, cw as f64, ch as f64),
+        dither: props.dither,
+        invert: props.invert,
+    }))
+}
+
+/// Draws an image asset into the content box.
+#[cfg(test)]
+fn draw_image(cov: &mut Coverage, props: &ImageProps, data: &[u8], id: &str) -> Result<(), Note> {
+    let item = image_item(props, data, cov.width(), cov.height(), id)?;
+    let items: Vec<_> = item.into_iter().map(crate::scene::Item::Image).collect();
+    crate::scene::Rasterizer::new().draw_content(&items, cov);
     Ok(())
 }
 

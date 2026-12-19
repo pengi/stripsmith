@@ -456,7 +456,7 @@ fn field_rename_updates_placeholders_in_one_step() {
         .collect();
     assert_eq!(strings, ["{{ person }}", "{{ person }}"]);
     assert_eq!(undo_len(&h), 1);
-    assert_eq!(h.state().editor.preview.error, None);
+    assert_eq!(h.state().editor.preview.error(), None);
 
     h.state_mut().editor.undo();
     h.run();
@@ -693,9 +693,6 @@ fn double_click_on_selected_text_edits_it_on_the_canvas() {
     assert!(field_top >= below, "{field_top} vs {below}");
 
     let steps = undo_len(&h);
-    // The live gate compares the measured render time with LIVE_LIMIT_MS,
-    // on either side of it in debug builds; pin the measurement.
-    h.state_mut().editor.preview.render_ms = Some(0.0);
     // All text is selected on open; typing replaces it.
     type_text(&mut h, "World");
     assert_eq!(session(&h), Some(("text-1".into(), "World".into())));

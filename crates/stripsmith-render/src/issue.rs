@@ -28,6 +28,14 @@ pub enum RenderError {
         "[render error]: Invalid page size {width_mm} × {height_mm} mm, expected positive size inside margins"
     )]
     InvalidPageSize { width_mm: f64, height_mm: f64 },
+    #[error("[render error]: Invalid raster scale {scale}, expected positive")]
+    InvalidRasterScale { scale: f64 },
+    #[error("[render error]: Invalid raster size {width} x {height} px, expected at most {max} px")]
+    RasterTooLarge {
+        width: usize,
+        height: usize,
+        max: usize,
+    },
     #[error("[render error]: Cannot encode PNG: {0}")]
     Png(String),
 }

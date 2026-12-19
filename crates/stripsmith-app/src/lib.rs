@@ -65,7 +65,8 @@ pub use printing::{
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
 pub use stripsmith_render::{
-    BarcodeFacts, ElementBounds, ElementFacts, FactsKind, MeasuredLabel, QrFacts, TextFacts,
+    BarcodeFacts, ElementBounds, ElementFacts, FactsKind, LabelScene, MeasuredLabel, QrFacts,
+    TextFacts,
 };
 pub use tapes::{list_tapes, parse_tapes, tape_products, tapes_path};
 pub use target::{PageTarget, PtouchTarget, Target};

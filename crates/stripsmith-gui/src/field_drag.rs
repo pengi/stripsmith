@@ -86,11 +86,16 @@ fn measure(editor: &Editor, element: &FreeChild) -> Option<Bounds> {
     let mut draft = editor.template().clone();
     draft.elements.push(element.clone());
     let data = editor.data.selected_data();
+    // The scene holds the resolved boxes; nothing needs rasterizing.
     let label = editor
         .ws()
-        .render_template(&editor.doc, &draft, &data)
+        .template_scene(&editor.doc, &draft, &data)
         .ok()?;
-    label.bounds_of(&element.node.id)
+    label
+        .bounds
+        .iter()
+        .find(|b| b.element_id == element.node.id)
+        .map(|b| b.bounds)
 }
 
 /// Paints the chip of the dragged field at the pointer, above all panels.
