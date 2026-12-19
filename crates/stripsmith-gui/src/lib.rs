@@ -10,7 +10,8 @@
 //! actions), [`auto_layout`] (auto layout action and preview),
 //! [`clipboard`] (copy and paste), [`live`] (live re-render),
 //! [`field_drag`] (fields dragged onto the label), [`mapping`]
-//! (mm ↔ screen), [`resolved`] (layout of the shown data row),
+//! (mm ↔ screen), [`ruler`] (canvas rulers), [`resolved`] (layout of the
+//! shown data row),
 //! [`layout_overlay`] (padding, gap and hug overlays), [`inspector`]
 //! (panel forms, Properties panel), [`properties`] and [`layout_form`]
 //! (property, sizing and auto layout forms), [`template_panels`] (Media
@@ -59,6 +60,7 @@ pub mod printer_panel;
 pub mod products;
 pub mod properties;
 pub mod resolved;
+pub mod ruler;
 pub mod settings;
 pub mod snap;
 pub mod state;

@@ -4,11 +4,15 @@
 mod common;
 
 use common::*;
-use eframe::egui::{self, Modifiers, ThemePreference, vec2};
+use eframe::egui::{self, Modifiers, ThemePreference, pos2, vec2};
+use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use stripsmith_app::Row;
+use stripsmith_gui::StripsmithApp;
+use stripsmith_gui::ruler::THICKNESS;
 use stripsmith_gui::state::lock_ws;
+use stripsmith_gui::theme;
 use stripsmith_model::{Bounds, Command};
 
 #[test]
@@ -180,6 +184,151 @@ fn snapshot_light() {
 #[test]
 fn snapshot_dark() {
     snapshot(ThemePreference::Dark, "editor_dark");
+}
+
+/// Returns the screen rectangles of the lines across the whole ruler in
+/// the cursor's colour: on the top ruler, then on the left one.
+fn cursor_lines(h: &Harness<'_, StripsmithApp>) -> Vec<egui::Rect> {
+    let canvas = h.state().editor.canvas.rect.unwrap();
+    let text = theme::palette(egui::Theme::Light).text;
+    let mut lines: Vec<egui::Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == text => Some(r.rect),
+            _ => None,
+        })
+        .filter(|r| {
+            let top = r.bottom() == canvas.top() && r.height() == THICKNESS;
+            let left = r.right() == canvas.left() && r.width() == THICKNESS;
+            top || left
+        })
+        .collect();
+    lines.sort_by(|a, b| b.height().total_cmp(&a.height()));
+    lines
+}
+
+/// The rulers mark the pointer while it is over the canvas, also during a
+/// drag that started on it, and nowhere else.
+#[test]
+fn rulers_mark_the_pointer_over_the_canvas() {
+    let mut h = harness(ThemePreference::Light);
+    let canvas = h.state().editor.canvas.rect.unwrap();
+    assert!(cursor_lines(&h).is_empty());
+    let pos = center_of(&h, "text-1").round();
+    h.hover_at(pos);
+    h.run();
+    let at = |h: &Harness<'_, StripsmithApp>| {
+        let lines = cursor_lines(h);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        pos2(lines[0].left(), lines[1].top())
+    };
+    assert_eq!(at(&h), pos);
+    h.drag_at(pos);
+    h.run();
+    h.hover_at(pos + vec2(30.0, 8.0));
+    h.run();
+    assert_eq!(at(&h), pos + vec2(30.0, 8.0));
+    // On a ruler and on another panel.
+    for outside in [canvas.left_top() + vec2(50.0, -8.0), pos2(1100.0, 300.0)] {
+        h.hover_at(outside);
+        h.run();
+        assert!(cursor_lines(&h).is_empty(), "{outside:?}");
+    }
+    h.drop_at(pos);
+    h.run();
+}
+
+/// Clicks and drags that start on a ruler leave the selection and the
+/// elements alone, also with the label scrolled below the ruler.
+#[test]
+fn rulers_take_no_canvas_input() {
+    let mut h = harness(ThemePreference::Light);
+    let text = center_of(&h, "text-1");
+    click(&mut h, text, Modifiers::NONE);
+    let canvas = h.state().editor.canvas.rect.unwrap();
+    // The QR code moves under the left ruler, then under the top one.
+    for target in [
+        canvas.left_center() - vec2(THICKNESS / 2.0, 0.0),
+        canvas.center_top() - vec2(0.0, THICKNESS / 2.0),
+    ] {
+        let shift = target - center_of(&h, "qr-1");
+        let view = &mut h.state_mut().editor.view;
+        view.pan += shift;
+        view.fitted = false;
+        h.run();
+        assert!(center_of(&h, "qr-1").distance(target) < 0.01);
+        let before = bounds_of(&h, "qr-1");
+        click(&mut h, target, Modifiers::NONE);
+        assert_eq!(h.state().editor.selection, ["text-1"]);
+        drag(&mut h, target, vec2(60.0, 60.0));
+        assert_eq!(h.state().editor.selection, ["text-1"]);
+        assert_eq!(bounds_of(&h, "qr-1"), before);
+        assert!(!h.state().editor.is_dirty());
+    }
+}
+
+/// The selection band on the rulers follows a dragged element before the
+/// document changes.
+#[test]
+fn rulers_follow_a_drag() {
+    let mut h = harness(ThemePreference::Light);
+    let accent = theme::palette(egui::Theme::Light).accent;
+    // The bar along the canvas edge of the top ruler.
+    let bar = |h: &Harness<'_, StripsmithApp>| {
+        let canvas = h.state().editor.canvas.rect.unwrap();
+        let bars: Vec<egui::Rect> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == accent => Some(r.rect),
+                _ => None,
+            })
+            .filter(|r| r.bottom() == canvas.top() && r.width() > THICKNESS)
+            .collect();
+        assert_eq!(bars.len(), 1, "{bars:?}");
+        bars[0].x_range()
+    };
+    let qr = center_of(&h, "qr-1");
+    click(&mut h, qr, Modifiers::NONE);
+    let mapping = h.state().editor.canvas.mapping.unwrap();
+    let shown = mapping.bounds_rect(&bounds_of(&h, "qr-1"));
+    let before = bar(&h);
+    assert_eq!(before, shown.x_range());
+    h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+    h.drag_at(qr);
+    h.run();
+    h.hover_at(qr + vec2(80.0, 0.0));
+    h.run();
+    assert!(h.state().editor.canvas.is_dragging());
+    assert!(!h.state().editor.is_dirty());
+    let after = bar(&h);
+    // Positions round to 0.1 mm.
+    let tenth = 0.1 * mapping.points_per_mm() as f32;
+    assert!((after.min - before.min - 80.0).abs() <= tenth, "{after:?}");
+    assert!((after.span() - before.span()).abs() < 0.01);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+
+    // Two selected elements: the extent of both.
+    h.drop_at(qr);
+    h.run();
+    let text = center_of(&h, "text-1");
+    click(&mut h, text, Modifiers::SHIFT);
+    let both = ["qr-1", "text-1"].map(|id| mapping.bounds_rect(&bounds_of(&h, id)).x_range());
+    assert_eq!(bar(&h), both[0].union(both[1]));
+}
+
+#[test]
+fn snapshot_rulers_with_pointer() {
+    let mut h = harness(ThemePreference::Light);
+    let qr = center_of(&h, "qr-1");
+    click(&mut h, qr, Modifiers::NONE);
+    let text = center_of(&h, "text-1");
+    h.hover_at(text);
+    h.run();
+    common::snapshot(&mut h, "canvas_rulers_light");
 }
 
 /// Frames never wait for the workspace while another client holds it, as

@@ -21,6 +21,7 @@ use crate::mapping::{LabelLayout, Mapping};
 use crate::preview::{self, Look, PreviewImage, Region};
 use crate::preview_worker::{Job, Reply, SceneInfo, SceneKey, Slot};
 use crate::resolved::{self, Resolved};
+use crate::ruler;
 use crate::state::{Editor, MAX_ZOOM, MIN_ZOOM};
 use crate::theme;
 
@@ -199,7 +200,7 @@ pub struct CanvasState {
     /// Placement of the label in the last frame; tests and the toolbar's
     /// fit button read it.
     pub mapping: Option<Mapping>,
-    /// Canvas area of the last frame.
+    /// Canvas area of the last frame, inside the rulers.
     pub rect: Option<Rect>,
     /// Sheet the canvas showed in the last frame; `None` before the first.
     sheet: Option<Sheet>,
@@ -411,7 +412,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     canvas_text::before_input(ui, editor);
     refresh_preview(ui.ctx(), editor);
     let p = theme::current(ui);
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let area = ui.available_rect_before_wrap();
+    let rect = ruler::canvas_rect(area);
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, p.canvas);
     // Moving and resizing panels resizes the canvas; a view in fit mode
@@ -445,6 +448,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
             egui::FontId::proportional(14.0),
             p.error_text,
         );
+        ruler::paint(ui, area, None, &p);
         return;
     };
 
@@ -471,6 +475,36 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     canvas_text::show(ui, &mapping, editor, rect);
     if !issue_tooltip(&response, &mapping, editor) {
         layout_hint(&response, &mapping, editor);
+    }
+    let markers = ruler_markers(ui, &response, mapping, editor);
+    ruler::paint(ui, area, Some(&markers), &p);
+}
+
+/// Returns the positions the rulers mark: the label and the selection as
+/// painted, and the pointer while it is over the canvas, also when it
+/// drags something onto it.
+fn ruler_markers(
+    ui: &Ui,
+    response: &egui::Response,
+    mut mapping: Mapping,
+    editor: &Editor,
+) -> ruler::Markers {
+    let selection = editor
+        .selection
+        .iter()
+        .filter_map(|id| painted_bounds(editor, id))
+        .map(|b| mapping.bounds_rect(&b))
+        .reduce(Rect::union);
+    if let Some(draft) = editor.live.shown(editor.canvas.shows_draft()) {
+        mapping.layout = draft.layout;
+    }
+    ruler::Markers {
+        mapping,
+        selection,
+        pointer: ui
+            .ctx()
+            .pointer_hover_pos()
+            .filter(|_| response.contains_pointer()),
     }
 }
 
@@ -527,12 +561,17 @@ fn layout_hint(response: &egui::Response, mapping: &Mapping, editor: &Editor) {
 }
 
 /// Returns the box of element `id` as painted: with a live render of a
-/// drag or a text edit, as the draft laid it out.
+/// drag or a text edit, as the draft laid it out; until that shows, the
+/// dragged box.
 pub(crate) fn painted_bounds(editor: &Editor, id: &str) -> Option<Bounds> {
     editor
         .live
         .shown(editor.canvas.shows_draft())
         .and_then(|d| d.resolved.bounds(id))
+        .or_else(|| {
+            let dragged = &editor.canvas.drag()?.current;
+            dragged.iter().find(|(i, _)| i == id).map(|(_, b)| *b)
+        })
         .or_else(|| editor.bounds(id))
 }
 
