@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command as Process, Stdio};
 use std::time::{Duration, Instant};
@@ -364,10 +364,14 @@ fn add_printer_dialog_shows_row_kinds() {
 
 const CHILD: &str = "STRIPSMITH_GUI_TEST_CHILD";
 
+#[path = "../../stripsmith-printer/tests/support/port.rs"]
+mod port;
+use port::PortLease;
+
 /// Running ippeveprinter; killed on drop with its spool directory removed.
 struct EvePrinter {
     child: Child,
-    port: u16,
+    lease: PortLease,
     spool: PathBuf,
 }
 
@@ -395,11 +399,8 @@ impl EvePrinter {
             eprintln!("note: ippeveprinter not installed; skipping");
             return None;
         };
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let lease = PortLease::take();
+        let port = lease.port();
         std::fs::create_dir_all(&spool).unwrap();
         let log = std::fs::File::create(spool.join("ippeveprinter.log")).unwrap();
         let mut cmd = Process::new(exe);
@@ -425,7 +426,11 @@ impl EvePrinter {
             .stderr(log)
             .spawn()
             .unwrap();
-        let me = Self { child, port, spool };
+        let me = Self {
+            child,
+            lease,
+            spool,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(
@@ -438,7 +443,7 @@ impl EvePrinter {
     }
 
     fn uri(&self) -> String {
-        format!("ipp://127.0.0.1:{}/ipp/print", self.port)
+        format!("ipp://127.0.0.1:{}/ipp/print", self.lease.port())
     }
 
     /// Returns the spooled documents, waiting up to 10 s for one.

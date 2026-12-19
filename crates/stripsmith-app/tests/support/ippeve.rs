@@ -2,10 +2,14 @@
 //! printer: started on a free local port with a temporary spool directory
 //! and no DNS-SD advertisement. Tests skip when it is not installed.
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "../../../stripsmith-printer/tests/support/port.rs"]
+mod port;
+use port::PortLease;
 
 /// Returns the path of `name` in `PATH` or the sbin directories.
 pub fn find_tool(name: &str) -> Option<PathBuf> {
@@ -19,7 +23,7 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 /// Running ippeveprinter; killed on drop with its spool directory removed.
 pub struct EvePrinter {
     child: Child,
-    port: u16,
+    lease: PortLease,
     pub spool: PathBuf,
 }
 
@@ -49,11 +53,8 @@ impl EvePrinter {
     }
 
     fn start_exe(exe: &Path, tag: &str, formats: &str) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let lease = PortLease::take();
+        let port = lease.port();
         let spool = std::env::temp_dir().join(format!(
             "stripsmith-app-ippeve-{}-{tag}",
             std::process::id()
@@ -76,7 +77,11 @@ impl EvePrinter {
             .stderr(log)
             .spawn()
             .unwrap();
-        let me = Self { child, port, spool };
+        let me = Self {
+            child,
+            lease,
+            spool,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(
@@ -89,7 +94,7 @@ impl EvePrinter {
     }
 
     pub fn uri(&self) -> String {
-        format!("ipp://127.0.0.1:{}/ipp/print", self.port)
+        format!("ipp://127.0.0.1:{}/ipp/print", self.lease.port())
     }
 
     /// Returns the spooled documents (`.pwg`, `.pdf`), waiting up to 10 s

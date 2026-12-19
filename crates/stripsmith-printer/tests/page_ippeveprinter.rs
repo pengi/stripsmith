@@ -6,7 +6,7 @@
 //! installed, the spooled documents are also checked with them. With
 //! `STRIPSMITH_KEEP_PAGES=<dir>` the documents are copied there for viewing.
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 use stripsmith_model::Bitmap;
 use stripsmith_printer::PrinterUri;
 use stripsmith_printer::page::{DocumentFormat, JobMedia, JobState, PagePrinter, RasterType};
+
+#[path = "support/port.rs"]
+mod port;
+use port::PortLease;
 
 /// Returns the path of `name` in `PATH` or the sbin directories.
 fn find_tool(name: &str) -> Option<PathBuf> {
@@ -27,7 +31,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 /// Running ippeveprinter; killed on drop with its spool directory removed.
 struct EvePrinter {
     child: Child,
-    port: u16,
+    lease: PortLease,
     spool: PathBuf,
 }
 
@@ -41,11 +45,8 @@ impl Drop for EvePrinter {
 
 impl EvePrinter {
     fn start(exe: &Path, tag: &str) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let lease = PortLease::take();
+        let port = lease.port();
         let spool =
             std::env::temp_dir().join(format!("stripsmith-ippeve-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&spool);
@@ -74,7 +75,11 @@ impl EvePrinter {
             .stderr(log)
             .spawn()
             .unwrap();
-        let me = Self { child, port, spool };
+        let me = Self {
+            child,
+            lease,
+            spool,
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(
@@ -87,7 +92,7 @@ impl EvePrinter {
     }
 
     fn uri(&self) -> PrinterUri {
-        format!("ipp://127.0.0.1:{}/ipp/print", self.port)
+        format!("ipp://127.0.0.1:{}/ipp/print", self.lease.port())
             .parse()
             .unwrap()
     }
