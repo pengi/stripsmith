@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use stripsmith_bundle::{Bundle, BundleError, Limits, load_template_json};
 use stripsmith_model::{
     Arrangement, AutoChild, AutoLayout, ColumnAlign, ElementKind, FrameProps, FreeChild, FreeRule,
-    ImageProps, Justify, Node, Point, Size, SizeRule, Stroke,
+    ImageProps, Justify, Node, Point, Size, SizeRule, Stroke, Template,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -283,6 +283,59 @@ fn fonts_iterate() {
 fn bare_json_loads() {
     let t = load_template_json(model_sample()).unwrap();
     assert!(!t.elements.is_empty());
+}
+
+/// Returns the sample template with `key` added to its first field.
+fn template_with_field_key(key: &str) -> Vec<u8> {
+    let mut value: serde_json::Value = serde_json::from_slice(&template_json()).unwrap();
+    value["fields"][0][key] = "Name".into();
+    serde_json::to_vec(&value).unwrap()
+}
+
+/// Loads `template` as a ZIP bundle, a directory bundle and a bare file.
+fn load_all_forms(template: &[u8]) -> [Result<Template, BundleError>; 3] {
+    let dir = tmp();
+    let root = dir.path().join("dir.strip");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("manifest.json"), manifest(3)).unwrap();
+    std::fs::write(root.join("template.json"), template).unwrap();
+    let bare = dir.path().join("bare.json");
+    std::fs::write(&bare, template).unwrap();
+    let zip = raw_zip(&[
+        ("manifest.json", manifest(3).as_bytes()),
+        ("template.json", template),
+    ]);
+    [
+        Bundle::from_zip_reader(Cursor::new(zip)).map(|b| b.template),
+        Bundle::load(&root).map(|b| b.template),
+        load_template_json(&bare),
+    ]
+}
+
+/// Older files carry a `label` in each field: reading drops it, saving
+/// does not write it, and any other unknown key stays an error.
+#[test]
+fn field_labels_of_older_files_are_ignored() {
+    let current = load_template_json(model_sample()).unwrap();
+    for loaded in load_all_forms(&template_with_field_key("label")) {
+        assert_eq!(loaded.unwrap(), current);
+    }
+    let bytes = raw_zip(&[
+        ("manifest.json", manifest(3).as_bytes()),
+        ("template.json", &template_with_field_key("label")),
+    ]);
+    let dir = tmp();
+    let b = Bundle::from_zip_reader(Cursor::new(bytes)).unwrap();
+    b.save_dir(dir.path()).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("template.json")).unwrap()).unwrap();
+    assert_eq!(saved["fields"][0]["name"], "name");
+    assert!(saved["fields"][0].get("label").is_none());
+
+    for loaded in load_all_forms(&template_with_field_key("title")) {
+        let err = loaded.unwrap_err().to_string();
+        assert!(err.contains("unknown field `title`"), "{err}");
+    }
 }
 
 #[test]

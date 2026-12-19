@@ -1,15 +1,16 @@
 //! Inspector forms of each element kind, and the placeholder hint and
 //! field menu below placeholder-capable fields.
 
-use eframe::egui::{self, Id, RichText, Ui};
+use eframe::egui::text::LayoutJob;
+use eframe::egui::{self, Align, Button, FontSelection, Id, RichText, Ui};
 use egui_phosphor::regular as icon;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use stripsmith_app::FactsKind;
 use stripsmith_model::{
-    AlignH, AlignV, BarcodeProps, Command, Dither, ElementKind, ElementRef, FontRef, FrameProps,
-    ImageProps, LineDirection, LineProps, QR_STANDARD_QUIET_ZONE, QrEcc, QrProps, Symbology,
-    TextProps, placeholders,
+    AlignH, AlignV, BarcodeProps, Command, Dither, ElementKind, ElementRef, Field, FontRef,
+    FrameProps, ImageProps, LineDirection, LineProps, QR_STANDARD_QUIET_ZONE, QrEcc, QrProps,
+    Symbology, TextProps, placeholders,
 };
 
 use crate::fonts;
@@ -23,6 +24,9 @@ use crate::tools;
 /// inspector's default width, so the panel does not grow with the
 /// selection.
 pub(crate) const COMBO_WIDTH: f32 = 136.0;
+/// Widest entry of the insert menu, points; a longer description ends
+/// with an ellipsis.
+const INSERT_MENU_WIDTH: f32 = 320.0;
 /// Width of the font family button, points.
 const FAMILY_WIDTH: f32 = 168.0;
 
@@ -163,7 +167,7 @@ fn template_text(
 
 /// Shows the hint of the template's fields with problems of `source`, and
 /// the insert menu. Returns the field picked from the menu.
-fn placeholder_hint(ui: &mut Ui, fields: &[String], source: &str) -> Option<String> {
+fn placeholder_hint(ui: &mut Ui, fields: &[Field], source: &str) -> Option<String> {
     let p = theme::current(ui);
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
@@ -172,10 +176,17 @@ fn placeholder_hint(ui: &mut Ui, fields: &[String], source: &str) -> Option<Stri
             ui.menu_button(
                 RichText::new(format!("{}  Insert field", icon::BRACKETS_CURLY)).small(),
                 |ui| {
+                    ui.set_max_width(INSERT_MENU_WIDTH);
                     for f in fields {
-                        let text = RichText::new(format!("{{{{ {f} }}}}")).monospace();
-                        if ui.button(text).clicked() {
-                            picked = Some(f.clone());
+                        let entry = insert_entry(ui, f);
+                        let room = ui.available_width() - 2.0 * ui.spacing().button_padding.x;
+                        let cut = ui.painter().layout_job(entry.clone()).size().x > room;
+                        let mut r = ui.add(Button::new(entry).truncate());
+                        if cut {
+                            r = r.on_hover_text(f.description.trim());
+                        }
+                        if r.clicked() {
+                            picked = Some(f.name.clone());
                             ui.close();
                         }
                     }
@@ -189,7 +200,7 @@ fn placeholder_hint(ui: &mut Ui, fields: &[String], source: &str) -> Option<Stri
             Ok(used) => {
                 let unknown: Vec<String> = used
                     .into_iter()
-                    .filter(|n| !fields.contains(n))
+                    .filter(|n| !fields.iter().any(|f| f.name == *n))
                     .map(|n| format!("`{n}`"))
                     .collect();
                 if !unknown.is_empty() {
@@ -197,13 +208,30 @@ fn placeholder_hint(ui: &mut Ui, fields: &[String], source: &str) -> Option<Stri
                 } else if fields.is_empty() {
                     ("No fields defined".to_owned(), p.text_weak)
                 } else {
-                    (format!("Fields: {}", fields.join(", ")), p.text_weak)
+                    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                    (format!("Fields: {}", names.join(", ")), p.text_weak)
                 }
             }
         };
         ui.label(RichText::new(text).small().color(color));
     });
     picked
+}
+
+/// Returns the insert menu's entry of `f`: its placeholder, then the
+/// description in small weak text.
+fn insert_entry(ui: &Ui, f: &Field) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut add = |text: RichText| {
+        text.append_to(&mut job, ui.style(), FontSelection::Default, Align::Center);
+    };
+    add(RichText::new(format!("{{{{ {} }}}}", f.name)).monospace());
+    let note = f.description.trim();
+    if !note.is_empty() {
+        let color = theme::current(ui).text_weak;
+        add(RichText::new(format!("  {note}")).small().color(color));
+    }
+    job
 }
 
 /// Returns `source` with `{{ name }}` inserted at the text field's last

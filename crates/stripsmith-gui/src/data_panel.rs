@@ -15,14 +15,15 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use eframe::egui::text::LayoutJob;
 use eframe::egui::{
-    self, Color32, CornerRadius, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
-    WidgetInfo, vec2,
+    self, Align, Color32, CornerRadius, FontSelection, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
 };
 use egui_phosphor::regular as icon;
 use serde_json::Value;
 use stripsmith_app::{DataRows, DocId, Row, import_rows, read_rows};
-use stripsmith_model::{Template, WhenMissing};
+use stripsmith_model::{Field, Template, WhenMissing};
 
 use crate::field_drag::FieldDrag;
 use crate::preview::{PreviewImage, Region};
@@ -465,6 +466,36 @@ fn body(ui: &mut Ui, editor: &mut Editor) {
     }
 }
 
+/// Returns the title of the data column of `f`: its name, and for a
+/// required field the word "required" in small weak text.
+fn column_title(ui: &Ui, f: &Field) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut add = |text: RichText| {
+        text.append_to(&mut job, ui.style(), FontSelection::Default, Align::BOTTOM);
+    };
+    add(RichText::new(&f.name).family(theme::semibold()));
+    if f.when_missing == WhenMissing::Required {
+        let color = theme::current(ui).text_weak;
+        add(RichText::new(" required").small().color(color));
+    }
+    job
+}
+
+/// Returns the tooltip of the data column of `f`: the description and what
+/// an empty cell gives; `None` when there is nothing beyond the name.
+fn column_hover(f: &Field) -> Option<String> {
+    let mut lines = Vec::new();
+    if !f.description.is_empty() {
+        lines.push(f.description.clone());
+    }
+    match &f.when_missing {
+        WhenMissing::Default(d) => lines.push(format!("Default: {d}")),
+        WhenMissing::Required => lines.push("Required, no default".to_owned()),
+        WhenMissing::Empty => {}
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 fn table(ui: &mut Ui, editor: &mut Editor) {
     let pages = editor.template().media.as_page().is_some();
     let p = theme::current(ui);
@@ -488,33 +519,16 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                 .show(ui, |ui| {
                     ui.label("");
                     for f in &fields {
-                        let mut text = RichText::new(&f.name).family(theme::semibold());
-                        if f.when_missing == WhenMissing::Required {
-                            text = RichText::new(format!("{} *", f.name)).family(theme::semibold());
-                        }
-                        let mut hover = if f.label.is_empty() {
-                            f.name.clone()
-                        } else {
-                            f.label.clone()
-                        };
-                        if !f.description.is_empty() {
-                            hover.push('\n');
-                            hover.push_str(&f.description);
-                        }
-                        match &f.when_missing {
-                            WhenMissing::Default(d) => hover.push_str(&format!("\nDefault: {d}")),
-                            WhenMissing::Required => hover.push_str("\nRequired, no default"),
-                            WhenMissing::Empty => {}
-                        }
                         // Past the drag threshold a press becomes a drag of
                         // the field onto the canvas.
-                        let header = ui
-                            .add(
-                                egui::Label::new(text)
-                                    .selectable(false)
-                                    .sense(Sense::click_and_drag()),
-                            )
-                            .on_hover_text(hover);
+                        let mut header = ui.add(
+                            egui::Label::new(column_title(ui, f))
+                                .selectable(false)
+                                .sense(Sense::click_and_drag()),
+                        );
+                        if let Some(text) = column_hover(f) {
+                            header = header.on_hover_text(text);
+                        }
                         header.dnd_set_drag_payload(FieldDrag {
                             field: f.name.clone(),
                         });

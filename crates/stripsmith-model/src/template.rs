@@ -123,10 +123,7 @@ pub struct Field {
     /// Identifier used in placeholders: letters, digits and `_`, not
     /// starting with a digit.
     pub name: String,
-    /// Label in input forms.
-    #[serde(default)]
-    pub label: String,
-    /// Help text.
+    /// Note on the field, such as the values it takes.
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -147,11 +144,10 @@ pub enum WhenMissing {
 }
 
 impl Field {
-    /// Returns a required field without label or description.
+    /// Returns a required field without description.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            label: String::new(),
             description: String::new(),
             when_missing: WhenMissing::Required,
         }

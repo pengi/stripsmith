@@ -178,7 +178,9 @@ fn all_commands() -> Vec<Command> {
         },
         Command::UpdateField {
             name: "name".into(),
-            properties: props(json!({"name": "person", "when_missing": null, "label": "Person"})),
+            properties: props(
+                json!({"name": "person", "when_missing": null, "description": "Person"}),
+            ),
         },
         Command::ReplaceField {
             name: "name".into(),

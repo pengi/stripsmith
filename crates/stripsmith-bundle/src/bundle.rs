@@ -263,8 +263,7 @@ impl Bundle {
         let raw = entries
             .remove(&manifest.main)
             .ok_or_else(|| BundleError::MissingEntry(manifest.main.clone()))?;
-        let template: Template =
-            serde_json::from_slice(&raw).map_err(|e| BundleError::json(&manifest.main, e))?;
+        let template = parse_template(&manifest.main, &raw)?;
 
         let mut bundle = Self::new(template);
         bundle.manifest = manifest;
@@ -317,5 +316,36 @@ fn to_pretty(entry: &str, value: &impl Serialize) -> Result<Vec<u8>> {
 pub fn load_template_json(path: impl AsRef<Path>) -> Result<Template> {
     let path = path.as_ref();
     let raw = fs::read(path).map_err(|e| BundleError::io(path, e))?;
-    serde_json::from_slice(&raw).map_err(|e| BundleError::json(path.display().to_string(), e))
+    parse_template(&path.display().to_string(), &raw)
+}
+
+/// Parses the template JSON of file or bundle entry `name`. Fields of older
+/// files carry a `label`, which is ignored; every other unknown key is an
+/// error.
+fn parse_template(name: &str, raw: &[u8]) -> Result<Template> {
+    // Parses the bytes first: errors of a parsed `Value` have no position.
+    let error = match serde_json::from_slice(raw) {
+        Ok(template) => return Ok(template),
+        Err(e) => BundleError::json(name, e),
+    };
+    let Ok(mut value) = serde_json::from_slice::<Value>(raw) else {
+        return Err(error);
+    };
+    if !remove_field_labels(&mut value) {
+        return Err(error);
+    }
+    serde_json::from_value(value).map_err(|e| BundleError::json(name, e))
+}
+
+/// Removes `label` from every field of a template; returns whether any
+/// field had one.
+fn remove_field_labels(template: &mut Value) -> bool {
+    let fields = template.get_mut("fields").and_then(Value::as_array_mut);
+    let mut removed = false;
+    for field in fields.into_iter().flatten() {
+        removed |= field
+            .as_object_mut()
+            .is_some_and(|f| f.remove("label").is_some());
+    }
+    removed
 }

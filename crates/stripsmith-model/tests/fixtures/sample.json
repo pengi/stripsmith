@@ -36,7 +36,6 @@
   "fields": [
     {
       "name": "name",
-      "label": "Name",
       "description": "Name printed on the label and encoded in the QR code",
       "when_missing": {
         "default": "Ada Lovelace"

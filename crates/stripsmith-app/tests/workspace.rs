@@ -1308,6 +1308,28 @@ fn data_rows_are_session_data_of_the_document() {
     assert!(ws.rows(&id).is_err());
 }
 
+/// A file with the field labels of older versions opens unchanged; the
+/// next save drops the labels.
+#[test]
+fn field_labels_of_older_files_do_not_mark_the_document_changed() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("old.json");
+    let old = json!({
+        "name": "old",
+        "media": {"type": "label", "width": 50, "height": 30},
+        "fields": [{"name": "room", "label": "Room"}]
+    });
+    std::fs::write(&path, old.to_string()).unwrap();
+    let mut ws = workspace();
+    let id = ws.open(&path).unwrap();
+    assert!(!ws.list()[0].dirty);
+    assert_eq!(ws.template(&id).unwrap().fields[0].name, "room");
+    ws.save(&id, None).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["fields"][0]["name"], "room");
+    assert!(saved["fields"][0].get("label").is_none());
+}
+
 #[test]
 fn field_renames_move_data_row_values() {
     let dir = TempDir::new().unwrap();

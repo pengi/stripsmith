@@ -459,6 +459,8 @@ fn old_shapes_do_not_parse() {
     assert!(err.contains("unknown variant `rect`"), "{err}");
     let err = parse_err::<Field>(json!({"name": "a", "required": true}));
     assert!(err.contains("unknown field `required`"), "{err}");
+    let err = parse_err::<Field>(json!({"name": "a", "label": "A"}));
+    assert!(err.contains("unknown field `label`"), "{err}");
 }
 
 #[test]
@@ -471,8 +473,26 @@ fn field_when_missing() {
     assert_eq!(f.default_value(), Some("x"));
     assert_eq!(
         serde_json::to_value(&f).unwrap(),
-        json!({"name": "a", "label": "", "description": "", "when_missing": {"default": "x"}})
+        json!({"name": "a", "description": "", "when_missing": {"default": "x"}})
     );
+}
+
+#[test]
+fn field_update_refuses_unknown_keys() {
+    let mut t: Template = serde_json::from_value(json!({
+        "name": "t",
+        "media": {"type": "label", "width": 50, "height": 30},
+        "fields": [{"name": "room"}]
+    }))
+    .unwrap();
+    let before = t.clone();
+    let cmd: Command = serde_json::from_value(
+        json!({"op": "update_field", "name": "room", "properties": {"label": "Room"}}),
+    )
+    .unwrap();
+    let err = cmd.apply(&mut t).unwrap_err().to_string();
+    assert!(err.contains("unknown field `label`"), "{err}");
+    assert_eq!(t, before);
 }
 
 #[test]

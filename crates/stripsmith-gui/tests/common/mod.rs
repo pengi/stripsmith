@@ -509,17 +509,21 @@ pub fn field_row<'a>(h: &'a Harness<'_, StripsmithApp>, name: &'a str) -> egui_k
     h.get_by_role_and_label(egui::accesskit::Role::Button, name)
 }
 
-/// Double-clicks the row of field `name` in the Fields table, which
-/// turns its name into a text edit.
-pub fn double_click_field(h: &mut Harness<'_, StripsmithApp>, name: &str) {
-    // A harness step advances the clock by a second, more than egui's
-    // double click delay.
-    h.ctx
-        .options_mut(|o| o.input_options.max_double_click_delay = 1.5);
-    field_row(h, name).click();
-    h.step();
-    field_row(h, name).click();
+/// Returns the centre of the drag handle of field `name`'s row in the
+/// Fields table.
+pub fn field_handle(h: &Harness<'_, StripsmithApp>, name: &str) -> Pos2 {
+    field_row(h, name).rect().left_top() + vec2(10.0, 14.0)
+}
+
+/// Clicks the name input of field `name` in the Fields table and selects
+/// its text, so typing replaces it.
+pub fn edit_field_name(h: &mut Harness<'_, StripsmithApp>, name: &str) {
+    h.get_by_role_and_label(
+        egui::accesskit::Role::TextInput,
+        &format!("Name of `{name}`"),
+    )
+    .click();
     h.run();
-    h.ctx
-        .options_mut(|o| o.input_options.max_double_click_delay = 0.3);
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.run();
 }

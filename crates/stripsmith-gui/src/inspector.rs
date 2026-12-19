@@ -14,9 +14,9 @@ use std::ops::RangeInclusive;
 
 use eframe::egui::{self, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use stripsmith_model::{Command, DeviceProfile, ElementKind, ElementRef, Template};
+use stripsmith_model::{Command, DeviceProfile, ElementKind, ElementRef, Field, Template};
 
-use stripsmith_app::{DocId, LayoutFacts};
+use stripsmith_app::{DocId, LayoutFacts, field_renames};
 use stripsmith_mcp::SharedWorkspace;
 
 use crate::actions::{self, EditAction};
@@ -164,8 +164,8 @@ pub(crate) struct Form<'a> {
     /// Commands of discrete edits (combo boxes, checkboxes), applied after
     /// the pass, each as its own undo step.
     pub immediate: Vec<Command>,
-    /// Field names of the template, for placeholder hints.
-    pub fields: Vec<String>,
+    /// Fields of the template, for placeholder hints and the insert menu.
+    pub fields: Vec<Field>,
     /// Workspace and document, for font samples.
     pub workspace: &'a SharedWorkspace,
     pub doc: &'a DocId,
@@ -364,7 +364,7 @@ pub(crate) fn form_pass(
     let mut form = Form {
         state: inspector,
         immediate: Vec::new(),
-        fields: template.fields.iter().map(|f| f.name.clone()).collect(),
+        fields: template.fields.clone(),
         workspace,
         doc: &doc,
         fonts,
@@ -388,7 +388,9 @@ pub(crate) fn form_pass(
     } = form;
     let released = editor.inspector.take_released();
     apply_edits(editor, released);
-    for cmd in immediate {
+    let renames = field_renames(&template.fields, &editor.template().fields);
+    for mut cmd in immediate {
+        fields::follow_renames(&mut cmd, &renames);
         editor.apply(vec![cmd]);
     }
     if let Some(id) = replace_image {

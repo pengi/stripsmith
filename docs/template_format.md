@@ -234,15 +234,17 @@ Attributes checked against the loaded media at print time.
 ### Fields
 
 ```json
-{"name": "room", "label": "Room", "description": "", "when_missing": "required"}
+{"name": "room", "description": "Room number on the door sign", "when_missing": "required"}
 ```
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `name` | required | Identifier in placeholders: letters, digits and `_`, not starting with a digit. |
-| `label` | `""` | Label in input forms. |
-| `description` | `""` | Help text. |
+| `description` | `""` | Note on the field, such as the values it takes. |
 | `when_missing` | `"empty"` | Value when a data row has none: `"empty"` (empty text), `"required"` (the row fails to bind), or `{"default": "<text>"}`. Previews use the default when there is one. |
+
+Older files may contain a `label` in a field. Reading ignores it; saving
+does not write it.
 
 ## Coordinates
 
