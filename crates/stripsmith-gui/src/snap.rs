@@ -2,7 +2,7 @@
 //! to other elements. Works in mm; the caller converts the screen-pixel
 //! threshold.
 
-use stripsmith_model::{Bounds, Template};
+use stripsmith_model::{Axis, Bounds, Template};
 
 /// Pointer distance within which an edge or centre snaps, screen points.
 pub const SNAP_POINTS: f32 = 6.0;
@@ -17,8 +17,9 @@ pub struct Targets {
 }
 
 /// Returns the snap targets: the printable area's top, centre and bottom,
-/// the leading margin edge (x = 0), with a fixed length the trailing margin
-/// edge and the content centre, and the edges and centres of all elements
+/// the left margin edge (x = 0), the right margin edge and the horizontal
+/// centre unless the width follows the content (tape of automatic
+/// length), and the edges and centres of all elements
 /// at their `bounds` in label coordinates, except those in `exclude` and
 /// their descendants and those without a box.
 pub fn targets(
@@ -31,8 +32,8 @@ pub fn targets(
         xs: vec![0.0],
         ys: vec![0.0, printable_h / 2.0, printable_h],
     };
-    if let Some(len) = template.fixed_content_length() {
-        t.xs.extend([len / 2.0, len]);
+    if let Some(width) = template.media.canvas(Axis::X) {
+        t.xs.extend([width / 2.0, width]);
     }
     let mut excluded: Vec<&str> = Vec::new();
     for n in template.walk() {

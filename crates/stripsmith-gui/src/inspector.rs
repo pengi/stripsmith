@@ -233,6 +233,9 @@ impl Form<'_> {
         let r = ui.add(
             DragValue::new(&mut v)
                 .range(range)
+                // Clamping a shown value would edit the template without
+                // any input; the range limits entered values only.
+                .clamp_existing_to_range(false)
                 .speed(speed)
                 .max_decimals(2)
                 .suffix(suffix),
@@ -262,7 +265,8 @@ impl Form<'_> {
         };
         let r = ui.add(
             DragValue::new(&mut v)
-                .range(0.0..=1000.0)
+                .range(0.0..=f64::INFINITY)
+                .clamp_existing_to_range(false)
                 .speed(speed)
                 .custom_formatter(|v, _| {
                     if v == 0.0 {

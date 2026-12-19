@@ -373,23 +373,39 @@ fn position_line(
             };
             cell(ui, table.col_w, |ui| {
                 fields_wide(ui, table.col_w, |ui| {
-                    let r = form.number(ui, ("x", id), at.x, -1000.0..=1000.0, 0.1, " mm", |v| {
-                        set(Point {
-                            x: round_mm(v - origin.x),
-                            ..stored
-                        })
-                    });
+                    let r = form.number(
+                        ui,
+                        ("x", id),
+                        at.x,
+                        f64::NEG_INFINITY..=f64::INFINITY,
+                        0.1,
+                        " mm",
+                        |v| {
+                            set(Point {
+                                x: round_mm(v - origin.x),
+                                ..stored
+                            })
+                        },
+                    );
                     name(ui, &r, "Position x");
                 });
             });
             cell(ui, table.col_w, |ui| {
                 fields_wide(ui, table.col_w, |ui| {
-                    let r = form.number(ui, ("y", id), at.y, -100.0..=100.0, 0.1, " mm", |v| {
-                        set(Point {
-                            y: round_mm(v - origin.y),
-                            ..stored
-                        })
-                    });
+                    let r = form.number(
+                        ui,
+                        ("y", id),
+                        at.y,
+                        f64::NEG_INFINITY..=f64::INFINITY,
+                        0.1,
+                        " mm",
+                        |v| {
+                            set(Point {
+                                y: round_mm(v - origin.y),
+                                ..stored
+                            })
+                        },
+                    );
                     name(ui, &r, "Position y");
                 });
             });
@@ -483,13 +499,9 @@ fn axis_line(
             let SizeRule::Fixed(value) = rule else {
                 return;
             };
-            let (key, max) = if axis == 0 {
-                ("w", 1000.0)
-            } else {
-                ("h", 100.0)
-            };
+            let key = if axis == 0 { "w" } else { "h" };
             fields_wide(ui, width, |ui| {
-                let r = form.number(ui, (key, id), value, 0.1..=max, 0.1, " mm", |v| {
+                let r = form.number(ui, (key, id), value, 0.1..=f64::INFINITY, 0.1, " mm", |v| {
                     set_axis(e, axis, SizeRule::Fixed(v))
                 });
                 name(ui, &r, cap);
@@ -1210,9 +1222,15 @@ pub(crate) fn auto_layout_section(ui: &mut Ui, form: &mut Form<'_>, e: ElementRe
 
         let label = row_label(ui, "Gap");
         let field = form
-            .number(ui, ("gap", id), l.gap(), 0.0..=100.0, 0.05, " mm", |v| {
-                layout_update(id, json!({ "gap": v }))
-            })
+            .number(
+                ui,
+                ("gap", id),
+                l.gap(),
+                0.0..=f64::INFINITY,
+                0.05,
+                " mm",
+                |v| layout_update(id, json!({ "gap": v })),
+            )
             .labelled_by(label);
         if l.justify() == Justify::SpaceBetween {
             field.on_hover_text("Least space between children");
@@ -1399,10 +1417,18 @@ fn padding_rows(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &AutoLayout) {
         })
         .inner;
     if !expanded {
-        form.number(ui, ("padding", id), p.left, 0.0..=100.0, 0.05, " mm", |v| {
-            let all = json!({ "left": v, "right": v, "top": v, "bottom": v });
-            layout_update(id, json!({ "padding": all }))
-        })
+        form.number(
+            ui,
+            ("padding", id),
+            p.left,
+            0.0..=f64::INFINITY,
+            0.05,
+            " mm",
+            |v| {
+                let all = json!({ "left": v, "right": v, "top": v, "bottom": v });
+                layout_update(id, json!({ "padding": all }))
+            },
+        )
         .labelled_by(label);
         ui.end_row();
         return;
@@ -1445,7 +1471,7 @@ fn padding_rows(ui: &mut Ui, form: &mut Form<'_>, id: &str, l: &AutoLayout) {
                     ui,
                     ("padding-side", key, id),
                     value,
-                    0.0..=100.0,
+                    0.0..=f64::INFINITY,
                     0.05,
                     " mm",
                     side(key),

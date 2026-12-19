@@ -579,7 +579,7 @@ fn frame_style(ui: &mut Ui, form: &mut Form<'_>, id: &str, r: &FrameProps) {
             ui,
             ("radius", id),
             r.corner_radius,
-            0.0..=50.0,
+            0.0..=f64::INFINITY,
             0.05,
             " mm",
             |v| update(id, "corner_radius", v),

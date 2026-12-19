@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use eframe::egui::accesskit::Role;
-use eframe::egui::{Key, Modifiers, ThemePreference};
+use eframe::egui::{Key, Modifiers, ThemePreference, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -25,7 +25,7 @@ use stripsmith_gui::printer_dialogs::AddPrinterDialog;
 use stripsmith_gui::printer_panel::MediaSummary;
 use stripsmith_gui::toasts::Level;
 use stripsmith_model::{
-    Command, ElementKind, Field, FontRef, Media, PageOutput, PageSize, TextProps,
+    Command, ElementKind, Field, FontRef, FrameProps, Media, PageOutput, PageSize, TextProps,
 };
 
 fn page_of(h: &Harness<'_, StripsmithApp>) -> stripsmith_model::PageMedia {
@@ -204,6 +204,104 @@ fn page_canvas_renders() {
     let five = (5.0 * m.points_per_mm()) as f32;
     assert!((inset.x - five).abs() < 0.01 && (inset.y - five).abs() < 0.01);
     snapshot(&mut h, "page_canvas_light");
+}
+
+/// A rectangle dragged near the right margin snaps to it and to the
+/// horizontal centre, on sheets of either orientation and on tape of a
+/// fixed length. A portrait sheet feeds along its height, so the feed
+/// length is no horizontal target there.
+#[test]
+fn moves_snap_to_the_right_margin_and_centre() {
+    let a4 = PageSize::from_pwg("iso_a4_210x297mm").unwrap();
+    let portrait = Media::page(a4);
+    let mut landscape = portrait.as_page().unwrap().clone();
+    (landscape.width, landscape.height) = (landscape.height, landscape.width);
+    let cases = [
+        (Some(Command::SetMedia { media: portrait }), 200.0),
+        (
+            Some(Command::SetMedia {
+                media: Media::Page(landscape),
+            }),
+            287.0,
+        ),
+        (None, 0.0),
+    ];
+    for (media, width) in cases {
+        let mut h = harness_with(None, ThemePreference::Light);
+        h.run();
+        let command = media.unwrap_or_else(|| set_length(80.0));
+        assert!(h.state_mut().editor.apply(vec![command]));
+        // A longer tape does not refit the view by itself.
+        h.state_mut().editor.view.fit_pending = true;
+        h.run();
+        // Tape margins come from the template.
+        let width = if width > 0.0 {
+            width
+        } else {
+            tape_of(&h).fixed_content_length().unwrap()
+        };
+        let size = width / 10.0;
+        assert!(h.state_mut().editor.apply(vec![add_element(
+            ElementKind::Frame(FrameProps::rectangle()),
+            [width * 0.2, 1.0, size, 5.0],
+        )]));
+        h.run();
+        let id = h.state().editor.template().elements[0].node.id.clone();
+        for target in [width, width / 2.0] {
+            // The resize handles of a selected small element cover it.
+            h.state_mut().editor.selection.clear();
+            h.run();
+            let f = bounds_of(&h, &id);
+            let per_mm = h.state().editor.canvas.mapping.unwrap().points_per_mm();
+            // Ends 3 points short of the target; snapping reaches 6.
+            let edge = if target == width {
+                f.right()
+            } else {
+                f.x + f.width / 2.0
+            };
+            let dx = ((target - edge) * per_mm) as f32 - 3.0;
+            let start = center_of(&h, &id);
+            drag(&mut h, start, vec2(dx, 0.0));
+            let f = bounds_of(&h, &id);
+            let edge = if target == width {
+                f.right()
+            } else {
+                f.x + f.width / 2.0
+            };
+            assert!((edge - target).abs() < 0.011, "{width}: {target}, {f:?}");
+        }
+    }
+}
+
+/// Selecting an element larger than a tape shows its size and changes
+/// nothing: the panel's fields have no upper size limit.
+#[test]
+fn tall_elements_keep_their_size_when_selected() {
+    let mut h = harness_with(None, ThemePreference::Light);
+    h.run();
+    let a4 = PageSize::from_pwg("iso_a4_210x297mm").unwrap();
+    assert!(h.state_mut().editor.apply(vec![
+        Command::SetMedia {
+            media: Media::page(a4),
+        },
+        add_element(
+            ElementKind::Text(TextProps {
+                content: "Tall".into(),
+                ..TextProps::default()
+            }),
+            [20.0, 120.0, 150.0, 160.0],
+        ),
+    ]));
+    h.run();
+    let id = h.state().editor.template().elements[0].node.id.clone();
+    let steps = undo_len(&h);
+    h.state_mut().editor.selection = vec![id.clone()];
+    h.run();
+    h.state_mut().editor.selection.clear();
+    h.run();
+    let f = bounds_of(&h, &id);
+    assert_eq!((f.x, f.y, f.width, f.height), (20.0, 120.0, 150.0, 160.0));
+    assert_eq!(undo_len(&h), steps);
 }
 
 /// Discovered rows show their kind beside the URI; an `ipp://` URI hides
