@@ -9,7 +9,6 @@ mod fake;
 mod support;
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use fake::Fake;
 use serde_json::{Value, json};
@@ -18,6 +17,7 @@ use stripsmith_app::{
     WorkspaceOptions,
 };
 use stripsmith_model::{Axis, Bitmap, LabelSheetMedia, Media, PageOutput, Template};
+use stripsmith_printer::PrinterUri;
 use stripsmith_printer::ipp::{group, op};
 use stripsmith_printer::page::{DocumentFormat, JobMedia, Margins, RasterType, pwg};
 use support::ippeve::EvePrinter;
@@ -527,11 +527,12 @@ fn refuses_other_media_and_unloaded_paper() {
     assert!(printer.ops().is_empty());
 
     let dir = tempfile::TempDir::new().unwrap();
-    let file = format!("file://{}", Path::new(dir.path()).join("x.bin").display());
+    let path = dir.path().join("x.bin");
+    let file = PrinterUri::File { path: path.clone() }.to_string();
     let labels = snapshot("vector", false, 0.0, dense_grid());
     let e = refusal(&labels, &file).to_string();
     assert!(e.contains("reference sheet"), "{e}");
-    assert!(!dir.path().join("x.bin").exists());
+    assert!(!path.exists());
 
     let Some(eve) = EvePrinter::start("reference-refuse") else {
         return;
