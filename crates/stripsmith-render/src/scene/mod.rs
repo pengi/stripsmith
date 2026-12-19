@@ -11,8 +11,8 @@
 //! A scene lives on its design dot grid ([`Scene::grid`]): the printer dots
 //! of a tape profile (`dpi_x` along the tape, `dpi_y` across it) or of a
 //! page printer. The canvas spans [`Scene::size_dots`]: the printable area
-//! of the tape (raster lines × printable pins), or the whole page in the
-//! design view.
+//! of the tape (raster lines × printable pins), or the whole page or one
+//! label of a sheet in the design view.
 //!
 //! - A group's box ([`Group::bounds`]) is in whole canvas dots: element
 //!   edges round to the nearest dot, so adjacent elements share edges
@@ -63,6 +63,12 @@
 //! [`pdf::write`] writes page scenes as a PDF document with the same
 //! placement, clipping and coordinates.
 //!
+//! # Pages of several scenes
+//!
+//! [`ScenePage`] holds scenes at whole-dot positions of one page, such as
+//! the labels of a label sheet, and draws them as a bitmap, a PDF page
+//! ([`pdf::write_pages`]) or a preview.
+//!
 //! # Benchmark
 //!
 //! `tests/scene_bench.rs` times scene building and rasterizing for an A4
@@ -73,6 +79,7 @@
 //! ```
 
 mod build;
+mod page;
 pub mod pdf;
 mod rasterize;
 
@@ -88,6 +95,7 @@ use crate::raster::{DotBounds, to_bitmap, to_page_bitmap};
 use crate::{Dpi, ElementBounds, ElementFacts, LabelGeometry, RenderIssue, RenderedLabel};
 
 pub(crate) use build::{Canvas, build_groups};
+pub use page::{DotPoint, ScenePage};
 pub use rasterize::Rasterizer;
 
 /// Largest raster [`Rasterizer::rasterize`] allocates, in pixels: an A4

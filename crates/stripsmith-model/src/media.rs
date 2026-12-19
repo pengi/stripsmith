@@ -1,4 +1,5 @@
-//! Media of a template: the tape, label or page the design is laid out on,
+//! Media of a template: the tape, label, page or label sheet the design is
+//! laid out on,
 //! its direction in the design view, resolution, material, printer system
 //! and the attributes checked against the loaded media at print time.
 //!
@@ -7,12 +8,14 @@
 //! `length` along it.
 
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::element::Padding;
 use crate::error::ModelError;
+use crate::label_sheet::{LabelGap, LabelSheetMedia};
 use crate::number_or::{NumberOr, number_or_schema};
 use crate::page_size::PageSize;
 use crate::placement::Axis;
@@ -23,14 +26,14 @@ use crate::tape::{Cassette, Color, Material, MaterialType, TapeMismatch};
 /// (PT-P750W and others).
 pub const DEFAULT_RESOLUTION: u32 = 180;
 
-/// Resolution of page media that state none.
+/// Resolution of page and label sheet media that state none.
 pub const DEFAULT_PAGE_RESOLUTION: u32 = 300;
 
 /// Margin on every side of page media that state none, in mm: outside the
 /// unprintable edge of common office printers.
 pub const DEFAULT_PAGE_MARGIN_MM: f64 = 5.0;
 
-/// Material of every page: white paper printed in black.
+/// Material of every page and label sheet: white paper printed in black.
 static PAPER: Material = Material {
     r#type: MaterialType::Paper,
     color: Color::White,
@@ -323,7 +326,7 @@ number_or_schema!(
     "Label length along the feed in mm, margins included: a number is a fixed length; `{\"mode\": \"auto\", \"min\"}` the margins plus the extent of the laid-out content, at least `min`."
 );
 
-/// Keys shared by every media type.
+/// Keys shared by tape and label media.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaCommon {
     pub orientation: Orientation,
@@ -374,21 +377,27 @@ pub struct LabelMedia {
 
 /// Sheet of white paper on a page printer (A4, Letter, ...), printed in
 /// black. Page printers take the short edge first, so the orientation
-/// follows from the shape ([`PageMedia::orientation`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct PageMedia {
+/// follows from the shape ([`PaperSpec::orientation`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaperSpec {
     /// Horizontal size in the design view, mm; larger than `height` for a
-    /// landscape page.
+    /// landscape sheet.
     pub width: f64,
     /// Vertical size in the design view, mm.
     pub height: f64,
-    /// Unprintable edges in the design view, mm.
-    pub margins: Padding,
     /// Dots per inch of the design grid: QR modules and barcode bars snap
     /// to it, dot-based checks count in it, and raster output prints at
     /// it.
     pub resolution: u32,
     pub output: PageOutput,
+}
+
+/// Sheet of paper designed as a whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageMedia {
+    pub paper: PaperSpec,
+    /// Unprintable edges in the design view, mm.
+    pub margins: Padding,
 }
 
 /// Media the template is designed for.
@@ -397,6 +406,7 @@ pub enum Media {
     Tape(TapeMedia),
     Label(LabelMedia),
     Page(PageMedia),
+    LabelSheet(LabelSheetMedia),
 }
 
 /// Wire form of [`Media`]: the shared keys sit beside the type's keys, and
@@ -480,6 +490,36 @@ enum MediaRepr {
         #[serde(default)]
         output: PageOutput,
     },
+    /// Sheet of white paper on a page printer with a grid of equal labels,
+    /// printed in black. The design is one label.
+    LabelSheet {
+        /// Horizontal size of the sheet in the design view, mm; larger
+        /// than `height` for a landscape sheet.
+        width: f64,
+        /// Vertical size of the sheet in the design view, mm.
+        height: f64,
+        /// Labels across the width, at least 1.
+        columns: NonZeroU32,
+        /// Labels down the height, at least 1.
+        rows: NonZeroU32,
+        /// Blank space between neighbouring labels.
+        #[serde(default)]
+        gap: LabelGap,
+        /// Space at the edges of the sheet outside the label area.
+        #[serde(default)]
+        sheet_margins: Padding,
+        /// Unused space inside every label.
+        #[serde(default)]
+        label_margins: Padding,
+        /// Dots per inch of the design grid: QR modules and barcode bars
+        /// snap to it, and raster output prints at it.
+        #[serde(default = "default_page_resolution")]
+        resolution: u32,
+        /// How sheets go to the printer: `vector` PDF, or `raster` at
+        /// `resolution`.
+        #[serde(default)]
+        output: PageOutput,
+    },
 }
 
 impl From<MediaRepr> for Media {
@@ -538,11 +578,36 @@ impl From<MediaRepr> for Media {
                 resolution,
                 output,
             } => Media::Page(PageMedia {
+                paper: PaperSpec {
+                    width,
+                    height,
+                    resolution,
+                    output,
+                },
+                margins,
+            }),
+            MediaRepr::LabelSheet {
                 width,
                 height,
-                margins,
+                columns,
+                rows,
+                gap,
+                sheet_margins,
+                label_margins,
                 resolution,
                 output,
+            } => Media::LabelSheet(LabelSheetMedia {
+                paper: PaperSpec {
+                    width,
+                    height,
+                    resolution,
+                    output,
+                },
+                columns,
+                rows,
+                gap,
+                sheet_margins,
+                label_margins,
             }),
         }
     }
@@ -579,12 +644,23 @@ impl From<&Media> for MediaRepr {
                     enforce: c.enforce,
                 }
             }
-            Media::Page(p) => MediaRepr::Page {
-                width: p.width,
-                height: p.height,
-                margins: p.margins,
-                resolution: p.resolution,
-                output: p.output,
+            Media::Page(PageMedia { paper, margins }) => MediaRepr::Page {
+                width: paper.width,
+                height: paper.height,
+                margins,
+                resolution: paper.resolution,
+                output: paper.output,
+            },
+            Media::LabelSheet(s) => MediaRepr::LabelSheet {
+                width: s.paper.width,
+                height: s.paper.height,
+                columns: s.columns,
+                rows: s.rows,
+                gap: s.gap,
+                sheet_margins: s.sheet_margins,
+                label_margins: s.label_margins,
+                resolution: s.paper.resolution,
+                output: s.paper.output,
             },
         }
     }
@@ -611,7 +687,7 @@ impl JsonSchema for Media {
         let mut s = MediaRepr::json_schema(g);
         s.insert(
             "description".to_owned(),
-            "Media the template is designed for: `tape` (continuous roll), `label` (fixed-size die-cut label) or `page` (sheet on a page printer). Renders: horizontal `brother_ptouch` tape for tape printers, `page` for page printers."
+            "Media the template is designed for: `tape` (continuous roll), `label` (fixed-size die-cut label), `page` (sheet on a page printer) or `label_sheet` (sheet on a page printer with a grid of equal labels). Renders: horizontal `brother_ptouch` tape for tape printers, `page` for page printers, `label_sheet` as one label of the sheet. A label sheet prints one label per data row on a page printer."
                 .into(),
         );
         s
@@ -731,50 +807,141 @@ impl LabelMedia {
     }
 }
 
-impl PageMedia {
-    /// Returns a page of `width` × `height` mm in the design view with
+impl PaperSpec {
+    /// Returns paper of `width` × `height` mm in the design view with
     /// vector output.
-    pub fn new(width: f64, height: f64, margins: Padding, resolution: u32) -> Self {
+    pub fn new(width: f64, height: f64, resolution: u32) -> Self {
         Self {
             width,
             height,
-            margins,
             resolution,
             output: PageOutput::Vector,
         }
     }
 
-    /// Returns the direction the page feeds in the design view: page
-    /// printers take the short edge first, so a landscape page feeds its
-    /// left edge first (horizontal), a portrait or square one its top
-    /// edge (vertical).
+    /// Returns whether the design is wider than high.
+    pub fn is_landscape(&self) -> bool {
+        self.width > self.height
+    }
+
+    pub(crate) fn is_square(&self) -> bool {
+        self.width == self.height
+    }
+
+    /// Returns the direction the paper feeds in the design view: page
+    /// printers take the short edge first, so landscape paper feeds its
+    /// left edge first (horizontal), portrait or square paper its top edge
+    /// (vertical).
     pub fn orientation(&self) -> Orientation {
-        if self.width > self.height {
+        if self.is_landscape() {
             Orientation::Horizontal
         } else {
             Orientation::Vertical
         }
     }
 
-    /// Returns the material of every page: white paper printed in black.
+    /// Returns the material of all paper: white, printed in black.
     pub fn material() -> &'static Material {
         &PAPER
     }
 
-    /// Returns the printable size inside the margins on `axis`.
-    pub fn inner(&self, axis: Axis) -> f64 {
-        let m = &self.margins;
-        match axis {
-            Axis::X => self.width - m.left - m.right,
-            Axis::Y => self.height - m.top - m.bottom,
-        }
-    }
-
-    /// Returns the outer size on `axis`.
+    /// Returns the size of the sheet on `axis`.
     pub fn outer(&self, axis: Axis) -> f64 {
         match axis {
             Axis::X => self.width,
             Axis::Y => self.height,
+        }
+    }
+
+    /// Returns the paper with width and height swapped.
+    pub fn turned(&self) -> Self {
+        Self {
+            width: self.height,
+            height: self.width,
+            ..*self
+        }
+    }
+
+    /// Returns margins given on the portrait sheet, as printers report
+    /// them, in the design view.
+    pub fn design_margins(&self, portrait: &Padding) -> Padding {
+        if self.is_landscape() {
+            to_landscape(portrait)
+        } else {
+            *portrait
+        }
+    }
+
+    /// Returns margins of the design view on the portrait sheet, the
+    /// inverse of [`PaperSpec::design_margins`].
+    pub fn portrait_margins(&self, design: &Padding) -> Padding {
+        if self.is_landscape() {
+            to_portrait(design)
+        } else {
+            *design
+        }
+    }
+
+    /// Returns margins of the design view of this paper in the design view
+    /// of the [`PaperSpec::turned`] one, each on the same edge of the sheet.
+    pub(crate) fn turned_margins(&self, design: &Padding) -> Padding {
+        if self.is_landscape() {
+            to_portrait(design)
+        } else {
+            to_landscape(design)
+        }
+    }
+}
+
+/// Turns margins of a portrait sheet into the landscape design view. A
+/// landscape design lies turned 90° clockwise on the portrait sheet, so the
+/// sheet's top edge is its left edge and the sheet's left edge its bottom
+/// edge.
+fn to_landscape(m: &Padding) -> Padding {
+    Padding {
+        left: m.top,
+        right: m.bottom,
+        bottom: m.left,
+        top: m.right,
+    }
+}
+
+/// Reverses [`to_landscape`].
+fn to_portrait(m: &Padding) -> Padding {
+    Padding {
+        top: m.left,
+        bottom: m.right,
+        left: m.bottom,
+        right: m.top,
+    }
+}
+
+impl PageMedia {
+    /// Returns a page of `width` × `height` mm in the design view with
+    /// vector output.
+    pub fn new(width: f64, height: f64, margins: Padding, resolution: u32) -> Self {
+        Self {
+            paper: PaperSpec::new(width, height, resolution),
+            margins,
+        }
+    }
+
+    /// Returns the printable size inside the margins on `axis`.
+    pub fn inner(&self, axis: Axis) -> f64 {
+        self.paper.outer(axis) - self.margins.across(axis)
+    }
+
+    /// Returns the page turned to the other orientation: width and height
+    /// swap, and the margins turn with the design, so each stays on the
+    /// same edge of the sheet. Square paper has one orientation and stays
+    /// as it is.
+    pub fn turned(&self) -> Self {
+        if self.paper.is_square() {
+            return self.clone();
+        }
+        Self {
+            paper: self.paper.turned(),
+            margins: self.paper.turned_margins(&self.margins),
         }
     }
 }
@@ -792,40 +959,51 @@ impl Media {
         ))
     }
 
-    /// Returns the `type` name: `tape`, `label` or `page`.
+    /// Returns the `type` name: `tape`, `label`, `page` or `label_sheet`.
     pub fn type_name(&self) -> &'static str {
         match self {
             Media::Tape(_) => "tape",
             Media::Label(_) => "label",
             Media::Page(_) => "page",
+            Media::LabelSheet(_) => "label_sheet",
         }
     }
 
-    /// Returns the keys shared by tape and label media; `None` for a page,
-    /// which derives them ([`Media::orientation`], ...).
+    /// Returns the keys shared by tape and label media; `None` for media on
+    /// paper, which derive them ([`Media::orientation`], ...).
     pub fn common(&self) -> Option<&MediaCommon> {
         match self {
             Media::Tape(t) => Some(&t.common),
             Media::Label(l) => Some(&l.common),
-            Media::Page(_) => None,
+            Media::Page(_) | Media::LabelSheet(_) => None,
         }
     }
 
     /// Returns the keys shared by tape and label media mutably; `None` for
-    /// a page.
+    /// media on paper.
     pub fn common_mut(&mut self) -> Option<&mut MediaCommon> {
         match self {
             Media::Tape(t) => Some(&mut t.common),
             Media::Label(l) => Some(&mut l.common),
-            Media::Page(_) => None,
+            Media::Page(_) | Media::LabelSheet(_) => None,
         }
     }
 
-    /// Returns the direction the media runs in the design view; for a
-    /// page, from its shape.
+    /// Returns the paper of a page or label sheet, `None` for other media.
+    pub fn paper(&self) -> Option<&PaperSpec> {
+        match self {
+            Media::Page(p) => Some(&p.paper),
+            Media::LabelSheet(s) => Some(&s.paper),
+            Media::Tape(_) | Media::Label(_) => None,
+        }
+    }
+
+    /// Returns the direction the media runs in the design view; for a page
+    /// or label sheet, from the shape of the paper.
     pub fn orientation(&self) -> Orientation {
         match self {
-            Media::Page(p) => p.orientation(),
+            Media::Page(PageMedia { paper, .. })
+            | Media::LabelSheet(LabelSheetMedia { paper, .. }) => paper.orientation(),
             Media::Tape(TapeMedia { common, .. }) | Media::Label(LabelMedia { common, .. }) => {
                 common.orientation
             }
@@ -834,29 +1012,33 @@ impl Media {
 
     pub fn resolution(&self) -> u32 {
         match self {
-            Media::Page(p) => p.resolution,
+            Media::Page(PageMedia { paper, .. })
+            | Media::LabelSheet(LabelSheetMedia { paper, .. }) => paper.resolution,
             Media::Tape(TapeMedia { common, .. }) | Media::Label(LabelMedia { common, .. }) => {
                 common.resolution
             }
         }
     }
 
-    /// Returns the material; white paper printed in black for a page.
+    /// Returns the material; white paper printed in black for a page or
+    /// label sheet.
     pub fn material(&self) -> &Material {
         match self {
-            Media::Page(_) => PageMedia::material(),
+            Media::Page(_) | Media::LabelSheet(_) => PaperSpec::material(),
             Media::Tape(TapeMedia { common, .. }) | Media::Label(LabelMedia { common, .. }) => {
                 &common.material
             }
         }
     }
 
-    /// Returns the printer system; `None` for generic media and pages.
+    /// Returns the printer system; `None` for generic media and media on
+    /// paper.
     pub fn system(&self) -> Option<&System> {
         self.common().and_then(|c| c.system.as_ref())
     }
 
-    /// Returns the attributes checked at print time; none for a page.
+    /// Returns the attributes checked at print time; none for media on
+    /// paper.
     pub fn enforce(&self) -> &Enforce {
         self.common().map_or(&NO_CHECKS, |c| &c.enforce)
     }
@@ -865,7 +1047,7 @@ impl Media {
     pub fn as_tape(&self) -> Option<&TapeMedia> {
         match self {
             Media::Tape(t) => Some(t),
-            Media::Label(_) | Media::Page(_) => None,
+            Media::Label(_) | Media::Page(_) | Media::LabelSheet(_) => None,
         }
     }
 
@@ -873,7 +1055,7 @@ impl Media {
     pub fn as_tape_mut(&mut self) -> Option<&mut TapeMedia> {
         match self {
             Media::Tape(t) => Some(t),
-            Media::Label(_) | Media::Page(_) => None,
+            Media::Label(_) | Media::Page(_) | Media::LabelSheet(_) => None,
         }
     }
 
@@ -881,12 +1063,20 @@ impl Media {
     pub fn as_page(&self) -> Option<&PageMedia> {
         match self {
             Media::Page(p) => Some(p),
-            Media::Tape(_) | Media::Label(_) => None,
+            Media::Tape(_) | Media::Label(_) | Media::LabelSheet(_) => None,
         }
     }
 
-    /// Returns the tape of media that the render and print paths support:
-    /// horizontal `brother_ptouch` tape.
+    /// Returns the label sheet variant, `None` for other media.
+    pub fn as_label_sheet(&self) -> Option<&LabelSheetMedia> {
+        match self {
+            Media::LabelSheet(s) => Some(s),
+            Media::Tape(_) | Media::Label(_) | Media::Page(_) => None,
+        }
+    }
+
+    /// Returns the tape of media that tape printers support: horizontal
+    /// `brother_ptouch` tape.
     pub fn brother_tape(&self) -> Result<&TapeMedia, ModelError> {
         let Media::Tape(t) = self else {
             return Err(ModelError::UnsupportedMedia(self.type_name()));
@@ -910,13 +1100,15 @@ impl Media {
     /// Returns the printable size of the design canvas on a view axis, in
     /// mm. Tape: the printable band across the feed; the length between
     /// the margins along it, `None` for an auto length. Label and page:
-    /// the size inside the margins.
+    /// the size inside the margins. Label sheet: the size of one label
+    /// inside its margins.
     pub fn canvas(&self, axis: Axis) -> Option<f64> {
         match self {
             Media::Tape(t) if axis == self.feed_axis() => t.fixed_content_length(),
             Media::Tape(t) => Some(t.printable.size),
             Media::Label(l) => Some(l.inner(axis)),
             Media::Page(p) => Some(p.inner(axis)),
+            Media::LabelSheet(s) => Some(s.usable_size(axis)),
         }
     }
 
@@ -931,18 +1123,19 @@ impl Media {
             Media::Tape(t) => t.printable.size,
             Media::Label(l) => l.inner(across),
             Media::Page(p) => p.inner(across),
+            Media::LabelSheet(s) => s.usable_size(across),
         }
     }
 
     /// Returns the label length along the feed for content of `extent` mm,
     /// margins included. A label's or page's length is its size along the
-    /// feed.
+    /// feed, a label sheet's that of one label.
     pub fn length_for(&self, extent: f64) -> f64 {
         match self {
             Media::Tape(t) => t.length_for(extent),
-            Media::Label(_) | Media::Page(_) => self
+            Media::Label(_) | Media::Page(_) | Media::LabelSheet(_) => self
                 .fixed_length()
-                .expect("labels and pages have a fixed length"),
+                .expect("labels, pages and label sheets have a fixed length"),
         }
     }
 
@@ -955,18 +1148,20 @@ impl Media {
                 LabelLength::Auto { .. } => None,
             },
             Media::Label(l) => Some(l.outer(self.feed_axis())),
-            Media::Page(p) => Some(p.outer(self.feed_axis())),
+            Media::Page(p) => Some(p.paper.outer(self.feed_axis())),
+            Media::LabelSheet(s) => Some(s.label_size(self.feed_axis())),
         }
     }
 
     /// Returns the blank space before the canvas along the feed: the
     /// leading margin of a tape, the margin on the feed's start side of a
-    /// label or page.
+    /// label, page or one label of a sheet.
     pub fn leading(&self) -> f64 {
         let margins = match self {
             Media::Tape(t) => return t.margins.leading,
             Media::Label(l) => &l.margins,
             Media::Page(p) => &p.margins,
+            Media::LabelSheet(s) => &s.label_margins,
         };
         match self.feed_axis() {
             Axis::X => margins.left,
@@ -993,7 +1188,7 @@ mod tests {
         let a4 = PageSize::from_pwg("iso_a4_210x297mm").unwrap();
         let m = Media::page(a4);
         let p = m.as_page().unwrap();
-        assert_eq!((p.width, p.height), (210.0, 297.0));
+        assert_eq!((p.paper.width, p.paper.height), (210.0, 297.0));
         assert_eq!(p.margins, Padding::uniform(5.0));
         assert_eq!(m.type_name(), "page");
         assert_eq!(m.resolution(), 300);
@@ -1025,7 +1220,7 @@ mod tests {
             serde_json::json!({"type": "page", "width": 210, "height": 297, "output": "raster"}),
         )
         .unwrap();
-        assert_eq!(raster.as_page().unwrap().output, PageOutput::Raster);
+        assert_eq!(raster.as_page().unwrap().paper.output, PageOutput::Raster);
         assert!(
             serde_json::from_value::<Media>(serde_json::json!(
                 {"type": "page", "width": 210, "height": 297, "output": "pdf"}
@@ -1042,8 +1237,35 @@ mod tests {
         let landscape = Media::Page(PageMedia::new(297.0, 210.0, Padding::default(), 600));
         assert_eq!(landscape.orientation(), Orientation::Horizontal);
         assert_eq!(landscape.fixed_length(), Some(297.0));
-        let square = PageMedia::new(100.0, 100.0, Padding::default(), 300);
+        let square = PaperSpec::new(100.0, 100.0, 300);
         assert_eq!(square.orientation(), Orientation::Vertical);
+    }
+
+    #[test]
+    fn turning_a_page_keeps_the_sheet_edges() {
+        let margins = Padding {
+            left: 1.0,
+            right: 2.0,
+            top: 3.0,
+            bottom: 4.0,
+        };
+        let portrait = PageMedia::new(210.0, 297.0, margins, 300);
+        let landscape = portrait.turned();
+        let turned = Padding {
+            left: 3.0,
+            right: 4.0,
+            top: 2.0,
+            bottom: 1.0,
+        };
+        assert_eq!(landscape, PageMedia::new(297.0, 210.0, turned, 300));
+        assert_eq!(landscape.turned(), portrait);
+        let square = PageMedia::new(100.0, 100.0, margins, 300);
+        assert_eq!(square.turned(), square);
+
+        assert_eq!(portrait.paper.design_margins(&margins), margins);
+        assert_eq!(portrait.paper.portrait_margins(&margins), margins);
+        assert_eq!(landscape.paper.design_margins(&margins), turned);
+        assert_eq!(landscape.paper.portrait_margins(&turned), margins);
     }
 
     #[test]

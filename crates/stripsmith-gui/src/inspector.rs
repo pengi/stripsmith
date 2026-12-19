@@ -62,11 +62,13 @@ pub struct InspectorState {
     /// Width changes scale the layout (`convert_media`) instead of only
     /// setting the media (`set_media`).
     pub scale_on_width_change: bool,
-    /// Selected printer for the "Tape from printer" button; the app
-    /// writes it each frame.
+    /// Selected printer for the buttons of the Media panel; the app writes
+    /// it each frame.
     pub printer: PrinterView,
     /// The user clicked "Tape from printer"; the app takes the request.
     pub tape_from_printer: bool,
+    /// The user clicked "Print reference sheet"; the app takes the request.
+    pub print_reference_sheet: bool,
     /// The auto layout section shows the padding per side.
     pub padding_expanded: bool,
 }
@@ -80,6 +82,7 @@ impl Default for InspectorState {
             scale_on_width_change: true,
             printer: PrinterView::default(),
             tape_from_printer: false,
+            print_reference_sheet: false,
             padding_expanded: false,
         }
     }
@@ -243,6 +246,34 @@ impl Form<'_> {
         if r.changed() {
             let v = round_mm(v);
             self.state.store(id, Buffered::Num(v), make(v));
+        }
+        self.state.touch(id, r.dragged() || r.has_focus());
+        r
+    }
+
+    /// Shows a field for a whole number.
+    pub fn count(
+        &mut self,
+        ui: &mut Ui,
+        key: impl Hash + std::fmt::Debug,
+        model: u32,
+        range: RangeInclusive<u32>,
+        make: impl FnOnce(u32) -> Command,
+    ) -> egui::Response {
+        let id = Self::key_id(key);
+        let mut v = match self.state.buffered(id) {
+            Some(Buffered::Num(v)) => *v as u32,
+            _ => model,
+        };
+        let r = ui.add(
+            DragValue::new(&mut v)
+                .range(range)
+                // As in `number`: the range limits entered values only.
+                .clamp_existing_to_range(false)
+                .speed(0.05),
+        );
+        if r.changed() {
+            self.state.store(id, Buffered::Num(f64::from(v)), make(v));
         }
         self.state.touch(id, r.dragged() || r.has_focus());
         r

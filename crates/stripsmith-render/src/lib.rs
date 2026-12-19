@@ -13,6 +13,10 @@
 //! so preview equals print. The rasterizer also draws a scene at other
 //! scales and in windows, for screen display.
 //!
+//! On label sheet media the design is one label, which renders as a small
+//! page. [`SheetLayout`] places labels on sheets, and [`ScenePage`] draws a
+//! sheet as a bitmap, a PDF page or a preview.
+//!
 //! Dots are treated as square: content renders at `dpi_y`. Profiles with
 //! `dpi_x != dpi_y` print rotated content distorted by that ratio.
 //!
@@ -33,6 +37,7 @@ mod resolve;
 mod resources;
 pub mod scene;
 mod shapes;
+mod sheet;
 mod text;
 
 use std::collections::BTreeMap;
@@ -41,9 +46,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_model::{
-    Axis, Bitmap, BoundTemplate, Bounds, Cassette, DeviceProfile, FontRef, ModelError, Orientation,
-    Padding, PageMedia, TapeMargins, TapeMedia, TapeWidth, Template, bind, dots_to_mm, mm_to_dots,
-    outside_printable_area,
+    Axis, Bitmap, BoundTemplate, Bounds, Cassette, DeviceProfile, FontRef, LabelSheetMedia, Media,
+    ModelError, Orientation, Padding, PageMedia, PaperSpec, TapeMargins, TapeMedia, TapeWidth,
+    Template, bind, dots_to_mm, mm_to_dots, outside_printable_area,
 };
 
 pub use facts::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
@@ -52,7 +57,12 @@ pub use issue::{RenderError, RenderIssue, RenderIssueCode};
 pub use preview::{Overlays, PreviewMode, PreviewOptions, color_rgb, encode_png, preview};
 pub use resources::{MemoryResources, Resources};
 pub use scene::{
-    GroupContent, LabelScene, PixelRect, RasterMode, RasterScale, Rasterizer, Scene, pdf,
+    DotPoint, GroupContent, LabelScene, PixelRect, RasterMode, RasterScale, Rasterizer, Scene,
+    ScenePage, pdf,
+};
+pub use sheet::{
+    ComposedSheet, FillFromStart, PlacedLabel, SheetAllocator, SheetCell, SheetLayout,
+    allocate_cells,
 };
 pub use text::FontSample;
 
@@ -84,7 +94,7 @@ pub enum RenderTarget<'a> {
     /// limits and resolution. Takes horizontal `brother_ptouch` tape.
     Tape(&'a DeviceProfile),
     /// Page printer printing `dpi` dots per inch on both axes. Takes
-    /// `page` media.
+    /// `page` media, and `label_sheet` media for one label of the sheet.
     Page { dpi: u32 },
 }
 
@@ -173,7 +183,29 @@ pub struct TapeGeometry {
     pub margins: TapeMargins,
 }
 
-/// Page a label was drawn on, in the design view.
+/// Share of a dot that counts as rounding noise when mm turn into dots on a
+/// label sheet: sizes and corners that are exact in mm, such as half an
+/// inch, miss whole and half dots by the error of `f64`.
+const DOT_NOISE: f64 = 1e-6;
+
+/// What a [`PageGeometry`] covers; decides how its size in mm becomes whole
+/// dots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageArea {
+    /// Whole page: rounds to the nearest dot.
+    Page,
+    /// One label of a label sheet: rounds down, at least one dot. Corners of
+    /// the labels round to the nearest dot each on its own
+    /// ([`SheetLayout::corner`]), so two of them may lie one dot closer than
+    /// the rounded distance, never closer than the distance rounded down.
+    /// Labels of this size neither overlap nor leave the sheet, and all have
+    /// the same size.
+    SheetLabel,
+}
+
+/// Page a label was drawn on, in the design view: the whole page, or one
+/// label of a label sheet with its label margins and the orientation of the
+/// sheet.
 ///
 /// The bitmap holds the page in feed order, as the portrait sheet reads:
 /// line 0 is its top row, the edge the printer takes first, and pin 0 its
@@ -194,29 +226,99 @@ pub struct PageGeometry {
     pub orientation: Orientation,
     /// Dots per inch on both axes.
     pub dpi: u32,
+    pub area: PageArea,
 }
 
 impl PageGeometry {
-    fn new(page: &PageMedia, dpi: u32) -> Self {
+    /// Returns the geometry of a whole page of `media`.
+    fn page(media: &PageMedia, dpi: u32) -> Self {
         Self {
-            width_mm: page.width,
-            height_mm: page.height,
-            margins: page.margins,
-            orientation: page.orientation(),
+            width_mm: media.paper.width,
+            height_mm: media.paper.height,
+            margins: media.margins,
+            orientation: media.paper.orientation(),
             dpi,
+            area: PageArea::Page,
         }
+    }
+
+    /// Returns the geometry of one label of `media`.
+    fn sheet_label(media: &LabelSheetMedia, dpi: u32) -> Self {
+        Self {
+            width_mm: media.label_size(Axis::X),
+            height_mm: media.label_size(Axis::Y),
+            margins: media.label_margins,
+            orientation: media.paper.orientation(),
+            dpi,
+            area: PageArea::SheetLabel,
+        }
+    }
+
+    /// Returns the geometry a page printer draws a design on `media` with.
+    fn of_media(media: &Media, dpi: u32) -> Result<Self, RenderError> {
+        match media {
+            Media::Page(p) => Self::page(p, dpi),
+            Media::LabelSheet(s) => Self::sheet_label(s, dpi),
+            Media::Tape(_) | Media::Label(_) => {
+                return Err(RenderError::Media(ModelError::UnsupportedPageMedia(
+                    media.type_name(),
+                )));
+            }
+        }
+        .checked()
+    }
+
+    /// Fails for a resolution of 0 and without an area inside the margins.
+    fn checked(self) -> Result<Self, RenderError> {
+        if self.dpi == 0 {
+            return Err(RenderError::InvalidResolution { dpi: self.dpi });
+        }
+        let positive = |axis| {
+            let v = self.inner(axis);
+            v.is_finite() && v > 0.0
+        };
+        if positive(Axis::X) && positive(Axis::Y) {
+            return Ok(self);
+        }
+        let (width_mm, height_mm) = (self.width_mm, self.height_mm);
+        Err(match self.area {
+            PageArea::Page => RenderError::InvalidPageSize {
+                width_mm,
+                height_mm,
+            },
+            PageArea::SheetLabel => RenderError::InvalidLabelSize {
+                width_mm,
+                height_mm,
+            },
+        })
+    }
+
+    fn outer(&self, axis: Axis) -> f64 {
+        match axis {
+            Axis::X => self.width_mm,
+            Axis::Y => self.height_mm,
+        }
+    }
+
+    /// Returns the size inside the margins on `axis` in mm.
+    fn inner(&self, axis: Axis) -> f64 {
+        self.outer(axis) - self.margins.across(axis)
     }
 
     fn dots(&self, mm: f64) -> usize {
         mm_to_dots(mm, self.dpi).round().max(0.0) as usize
     }
 
-    /// Returns the page size in dots in the design view (width, height).
+    /// Returns the page size in dots in the design view (width, height),
+    /// rounded as [`PageArea`] says.
     pub fn size_dots(&self) -> (usize, usize) {
-        (
-            self.dots(self.width_mm).max(1),
-            self.dots(self.height_mm).max(1),
-        )
+        let size = |mm: f64| match self.area {
+            PageArea::Page => self.dots(mm).max(1),
+            PageArea::SheetLabel => {
+                ((mm_to_dots(mm, self.dpi) + DOT_NOISE).floor() as usize).max(1)
+            }
+        };
+        (size(self.width_mm), size(self.height_mm))
     }
 
     /// Returns the printable area inside the margins in dots in the design
@@ -340,9 +442,7 @@ enum Sheet<'a> {
         profile: &'a DeviceProfile,
         tape_width: TapeWidth,
     },
-    Page {
-        dpi: u32,
-    },
+    Page(PageGeometry),
 }
 
 impl Prepared<'_> {
@@ -362,15 +462,6 @@ impl Prepared<'_> {
 /// `brother_ptouch` tape.
 fn brother_tape(t: &Template) -> Result<&TapeMedia, RenderError> {
     t.media.brother_tape().map_err(RenderError::Media)
-}
-
-/// Returns the page of `t`, which page printers take.
-fn page_media(t: &Template) -> Result<&PageMedia, RenderError> {
-    t.media
-        .as_page()
-        .ok_or(RenderError::Media(ModelError::UnsupportedPageMedia(
-            t.media.type_name(),
-        )))
 }
 
 /// Template renderer. Holds the font database and glyph cache; create one
@@ -501,17 +592,7 @@ impl Renderer {
         dpi: u32,
         resources: &dyn Resources,
     ) -> Result<Prepared<'static>, RenderError> {
-        if dpi == 0 {
-            return Err(RenderError::InvalidResolution { dpi });
-        }
-        let page = page_media(template)?;
-        let inner = [Axis::X, Axis::Y].map(|axis| page.inner(axis));
-        if !inner.iter().all(|v| v.is_finite() && *v > 0.0) {
-            return Err(RenderError::InvalidPageSize {
-                width_mm: page.width,
-                height_mm: page.height,
-            });
-        }
+        let geometry = PageGeometry::of_media(&template.media, dpi)?;
         let BoundTemplate {
             template: t,
             missing,
@@ -522,24 +603,25 @@ impl Renderer {
         let boxes = resolve::resolve(
             &t,
             Dpi::square(dpi),
-            Some(inner[0]),
-            inner[1],
+            Some(geometry.inner(Axis::X)),
+            geometry.inner(Axis::Y),
             &mut self.fonts,
         );
         Ok(Prepared {
             template: t,
             missing,
             incomplete,
-            sheet: Sheet::Page { dpi },
-            length_mm: page.outer(page.orientation().feed_axis()),
+            length_mm: geometry.outer(geometry.orientation.feed_axis()),
+            sheet: Sheet::Page(geometry),
             boxes,
         })
     }
 
     /// Binds each row of `rows` into the template and returns the label
     /// length and resolved element boxes [`Renderer::render`] would use,
-    /// without drawing. Fails per row where [`Renderer::scene`] fails. A
-    /// page's length is its size along the feed.
+    /// without drawing. Fails per row where [`Renderer::scene`] fails. The
+    /// length of a page, or of one label of a sheet, is its size along the
+    /// feed.
     pub fn measure_labels<'a>(
         &mut self,
         template: &Template,
@@ -565,8 +647,8 @@ impl Renderer {
     /// elements become issues; media, binding and geometry failures are
     /// errors, and so is a missing required value an element shows
     /// ([`RenderError::MissingValue`]): [`Renderer::scene`] builds that
-    /// label for previews. Tape media need a tape target, page media a page
-    /// target.
+    /// label for previews. Tape media need a tape target, page and label
+    /// sheet media a page target.
     pub fn render<'a>(
         &mut self,
         template: &Template,
@@ -602,7 +684,7 @@ impl Renderer {
                 profile,
                 tape_width,
             } => self.scene_tape(template, &prepared, profile, tape_width, resources),
-            Sheet::Page { dpi } => self.scene_page(template, &prepared, *dpi, resources),
+            Sheet::Page(geometry) => self.scene_page(template, &prepared, geometry, resources),
         }
     }
 
@@ -668,10 +750,9 @@ impl Renderer {
         &mut self,
         template: &Template,
         prepared: &Prepared<'_>,
-        dpi: u32,
+        page: &PageGeometry,
         resources: &dyn Resources,
     ) -> Result<LabelScene, RenderError> {
-        let page = page_media(&prepared.template)?;
         let mut issues = Vec::new();
         check_outside(
             prepared,
@@ -681,8 +762,8 @@ impl Renderer {
         );
         let canvas = scene::Canvas {
             origin: (page.margins.left, page.margins.top),
-            dpi: Dpi::square(dpi),
-            inverted_codes: preview::inverts_codes(PageMedia::material()),
+            dpi: Dpi::square(page.dpi),
+            inverted_codes: preview::inverts_codes(PaperSpec::material()),
         };
         let (groups, facts) = scene::build_groups(
             &mut self.fonts,
@@ -692,7 +773,7 @@ impl Renderer {
             resources,
             &mut issues,
         );
-        let geometry = LabelGeometry::Page(PageGeometry::new(page, dpi));
+        let geometry = LabelGeometry::Page(page.clone());
         Ok(LabelScene {
             scene: Scene::new(geometry, prepared.length_mm, groups),
             issues,
@@ -1315,7 +1396,7 @@ mod tests {
         assert!(matches!(err, RenderError::Media(_)));
         assert_eq!(
             err.to_string(),
-            "[media error]: Unsupported media `tape` for page printer, expected `page`"
+            "[media error]: Unsupported media `tape` for page printer, expected `page` or `label_sheet`"
         );
         let err = r
             .render(&a4_page(vec![]), &Map::new(), &pt_p750w(), &res)
@@ -1331,7 +1412,7 @@ mod tests {
         let m = r.measure_labels(&t, &[Map::new()], page, &res);
         assert_eq!(
             m[0].as_ref().unwrap_err().to_string(),
-            "[media error]: Unsupported media `label` for page printer, expected `page`"
+            "[media error]: Unsupported media `label` for page printer, expected `page` or `label_sheet`"
         );
         let err = r
             .render(

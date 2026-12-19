@@ -24,7 +24,7 @@ use crate::issue::{Issue, Note, Warning, row_tag};
 use crate::model::{
     DetectedModel, UnsupportedModel, detect_model, effective_profile, mismatch_warning,
 };
-use crate::page_print::{PageJob, print_page};
+use crate::page_print::{PageJob, SHEET_ALLOCATOR, print_page};
 use crate::state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session, now_utc};
 use crate::tapes::tape_products;
 use crate::target::{PageTarget, PtouchTarget, Target, open, resolve};
@@ -1358,8 +1358,9 @@ pub fn job_warnings(profile: &DeviceProfile, loaded: &LoadedTape, half_cut: bool
 
 /// Prints all rows as one job, one label per row.
 ///
-/// A page printer prints one page per row as one IPP job, without session
-/// or tape checks (see [`crate::page_print`]); `opts.finish` refuses it.
+/// A page printer prints one page per row, or label sheets with one label
+/// per row from the first cell on, as one IPP job, without session or tape
+/// checks (see [`crate::page_print`]); `opts.finish` refuses it.
 ///
 /// On a P-touch, in a session the job chains, so its last label waits in the printer; with `opts.auto` the job
 /// needs no session and its last page feeds and cuts, with no finish page.
@@ -1396,9 +1397,8 @@ fn print_into<'a>(
         Target::Ptouch(t) => {
             print_ptouch(&t, opts, renderer, input, notes).map(|j| j.map(PrintedJob::Tape))
         }
-        Target::Page(t) => {
-            print_page(&t, opts, renderer, input, notes).map(|j| j.map(PrintedJob::Page))
-        }
+        Target::Page(t) => print_page(&t, opts, renderer, &SHEET_ALLOCATOR, input, notes)
+            .map(|j| j.map(PrintedJob::Page)),
     }
 }
 
@@ -1429,9 +1429,10 @@ fn print_ptouch<'a>(
         _ => {}
     }
     let input = input()?;
-    if input.template.media.as_page().is_some() {
+    if input.template.media.paper().is_some() {
         return Err(AppError::Print(format!(
-            "Unsupported page media on P-touch printer `{}`: choose a page printer",
+            "Unsupported {} media on P-touch printer `{}`: choose a page printer",
+            input.template.media.type_name(),
             target.name
         )));
     }

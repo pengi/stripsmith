@@ -285,6 +285,7 @@ async fn tools_have_titles_and_structured_output() {
             "set_data_rows",
             "show_data_row",
             "show_in_editor",
+            "use_printer_paper",
             "validate"
         ]
     );

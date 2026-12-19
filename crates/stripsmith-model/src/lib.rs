@@ -18,6 +18,7 @@ pub mod content;
 pub mod document;
 pub mod element;
 pub mod error;
+pub mod label_sheet;
 pub mod media;
 pub mod media_table;
 mod number_or;
@@ -53,10 +54,13 @@ pub use element::{
     TextProps,
 };
 pub use error::ModelError;
+pub use label_sheet::{
+    DEFAULT_SHEET_COLUMNS, DEFAULT_SHEET_ROWS, LabelGap, LabelSheetMedia, SheetGrid,
+};
 pub use media::{
     DEFAULT_PAGE_MARGIN_MM, DEFAULT_PAGE_RESOLUTION, DEFAULT_RESOLUTION, Enforce, EnforceMaterial,
-    LabelLength, LabelMedia, Media, MediaCommon, Orientation, PageMedia, PageOutput, System,
-    TapeMargins, TapeMedia, TapePrintable, brother_printable_size,
+    LabelLength, LabelMedia, Media, MediaCommon, Orientation, PageMedia, PageOutput, PaperSpec,
+    System, TapeMargins, TapeMedia, TapePrintable, brother_printable_size,
 };
 pub use media_table::{
     MediaEntry, MediaSeries, media_by_id, media_for, media_for_cassette, media_table,

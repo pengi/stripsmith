@@ -25,6 +25,8 @@ thiserror = "2.0.21"
 toml = "1.2.3"
 
 [dev-dependencies]
+# Content streams of printed PDFs; the version of stripsmith-render.
+miniz_oxide = "0.9.1"
 tempfile = "3.27.0"
 
 [lints]

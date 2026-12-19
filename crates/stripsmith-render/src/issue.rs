@@ -2,8 +2,10 @@
 
 use std::fmt;
 
-use stripsmith_model::{ModelError, Severity};
+use stripsmith_model::{ModelError, Orientation, Severity, SheetGrid, format_mm};
 use thiserror::Error;
+
+use crate::sheet::SheetCell;
 
 /// Failure that prevents rendering a label at all.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -13,7 +15,7 @@ pub enum RenderError {
     Bind(#[from] ModelError),
     /// Media the render target does not support: on a tape printer labels,
     /// pages, vertical tape, tape without the `brother_ptouch` system; on a
-    /// page printer anything but pages.
+    /// page printer anything but pages and label sheets.
     #[error(transparent)]
     Media(ModelError),
     #[error("[render error]: Unsupported tape width {width_mm} mm for device `{device}`")]
@@ -28,6 +30,13 @@ pub enum RenderError {
         "[render error]: Invalid page size {width_mm} × {height_mm} mm, expected positive size inside margins"
     )]
     InvalidPageSize { width_mm: f64, height_mm: f64 },
+    /// One label of a label sheet.
+    #[error(
+        "[render error]: Invalid label size {} × {} mm, expected positive size inside margins",
+        format_mm(*width_mm),
+        format_mm(*height_mm)
+    )]
+    InvalidLabelSize { width_mm: f64, height_mm: f64 },
     #[error("[render error]: Invalid raster scale {scale}, expected positive")]
     InvalidRasterScale { scale: f64 },
     #[error("[render error]: Invalid raster size {width} x {height} px, expected at most {max} px")]
@@ -44,8 +53,45 @@ pub enum RenderError {
     MissingValue { fields: Vec<String> },
     #[error("[render error]: Missing pages for PDF output")]
     MissingPages,
-    #[error("[render error]: Unsupported tape scene in PDF output, expected page scene")]
-    TapeSceneInPdf,
+    #[error("[render error]: Unsupported tape scene on page, expected page scene")]
+    TapeSceneOnPage,
+    #[error(
+        "[render error]: Invalid scene on page: {scene_dpi} dpi {}, expected {page_dpi} dpi {}",
+        scene_orientation.as_str(),
+        page_orientation.as_str()
+    )]
+    SceneGridMismatch {
+        scene_dpi: u32,
+        scene_orientation: Orientation,
+        page_dpi: u32,
+        page_orientation: Orientation,
+    },
+    /// A [`crate::SheetAllocator`] returned more or fewer cells than labels.
+    #[error("[render error]: Invalid sheet cell count {cells}, expected {labels}")]
+    SheetCellCount { labels: usize, cells: usize },
+    /// `label` counts from 0, the message from 1.
+    #[error(
+        "[render error]: Invalid cell for label {}: {cell}, expected {} columns and {} rows",
+        *label as u128 + 1,
+        grid.columns,
+        grid.rows
+    )]
+    SheetCellOutsideGrid {
+        label: usize,
+        cell: SheetCell,
+        grid: SheetGrid,
+    },
+    /// Labels count from 0, the message from 1.
+    #[error(
+        "[render error]: Duplicate cell for labels {} and {}: {cell}",
+        *first as u128 + 1,
+        *second as u128 + 1
+    )]
+    DuplicateSheetCell {
+        first: usize,
+        second: usize,
+        cell: SheetCell,
+    },
 }
 
 /// Returns the headline for missing values of the required `fields`.

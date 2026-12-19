@@ -15,6 +15,7 @@ use stripsmith_model::{
 };
 
 use crate::actions::{self, EditAction};
+use crate::sheet_form;
 use crate::state::{Editor, outermost};
 use crate::theme::{self, Palette};
 use crate::tools::Tool;
@@ -253,9 +254,16 @@ fn chips(e: &Node) -> Vec<Chip> {
 }
 
 fn length_chip(t: &Template) -> Chip {
-    if let Some(page) = t.media.as_page() {
+    if let Some(sheet) = t.media.as_label_sheet() {
         return Chip {
-            text: stripsmith_app::describe_page_size(page.width, page.height),
+            text: sheet_form::label_size_text(sheet),
+            accent: false,
+            hover: "Label size",
+        };
+    }
+    if let Some(paper) = t.media.paper() {
+        return Chip {
+            text: stripsmith_app::describe_page_size(paper.width, paper.height),
             accent: false,
             hover: "Paper size",
         };

@@ -16,16 +16,18 @@
 //! (panel forms, Properties panel), [`properties`] and [`layout_form`]
 //! (property, sizing and auto layout forms), [`template_panels`] (Media
 //! and Label panels), [`fonts`] (font selector, Fonts panel),
+//! [`sheet_form`] (label sheet rows of the Media panel),
 //! [`products`] (tape product picker), [`from_printer`] ("Tape from
 //! printer" button), [`fields`] (Fields table, field rename),
-//! [`data_panel`] (data rows, batch preview),
+//! [`data_panel`] (data rows, batch preview), [`sheets`] (cells of the
+//! data rows on label sheets),
 //! [`outline`] (element tree, rename, drag and drop),
 //! [`files`] (dialogs, open/save), [`prefs`] (persisted preferences),
 //! [`ui_font`] (UI font preparation), [`printer_panel`] (printer
 //! selection, status pill, session), [`printer_dialogs`] (add printer,
 //! confirm tape), [`status_worker`] (background status polling),
-//! [`print_dialog`] (print dialog and job), [`task`] (background
-//! operations), [`mcp_host`] (MCP endpoint), [`settings`] (settings
+//! [`print_dialog`] (print dialog and job), [`reference_sheet`] ("Print
+//! reference sheet" button and job), [`task`] (background operations), [`mcp_host`] (MCP endpoint), [`settings`] (settings
 //! dialog, MCP indicator) and [`toasts`] (results and errors).
 
 pub mod actions;
@@ -59,9 +61,12 @@ pub mod printer_dialogs;
 pub mod printer_panel;
 pub mod products;
 pub mod properties;
+pub mod reference_sheet;
 pub mod resolved;
 pub mod ruler;
 pub mod settings;
+pub mod sheet_form;
+pub mod sheets;
 pub mod snap;
 pub mod state;
 pub mod status_worker;

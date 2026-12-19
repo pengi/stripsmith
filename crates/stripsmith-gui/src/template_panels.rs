@@ -1,21 +1,23 @@
-//! Panels of the template's media: Media (tape or paper; target tape,
-//! resolution, material checks at print; paper size, orientation,
-//! margins) and Label (name, length, margins, cutting).
+//! Panels of the template's media: Media (tape, paper or label sheet;
+//! target tape, resolution, material checks at print; paper size,
+//! orientation, margins; the rows of [`crate::sheet_form`]) and Label
+//! (name, length, margins, cutting).
 
 use eframe::egui::{self, RichText, Ui};
 use egui_phosphor::regular as icon;
 use serde_json::{Map, Value, json};
-use stripsmith_app::describe_page_size;
+use stripsmith_app::{PaperFromPrinter, PaperMedia, describe_page_size};
 use stripsmith_model::{
-    Command, DEFAULT_RESOLUTION, DeviceProfile, EnforceMaterial, LabelLength, Media, Padding,
-    PageMedia, PageOutput, PageSize, System, TapeMedia, Template, ceil_mm, common_page_sizes,
-    device_profiles, floor_mm, page_display_name, resolutions,
+    Command, DEFAULT_RESOLUTION, DeviceProfile, EnforceMaterial, LabelLength, Media, PageOutput,
+    PageSize, System, TapeMedia, Template, ceil_mm, common_page_sizes, device_profiles, floor_mm,
+    page_display_name, resolutions,
 };
-use stripsmith_printer::Margins;
 
 use crate::from_printer::PaperView;
 use crate::inspector::{self, Form, fixed_combo, grid, row_label};
 use crate::products;
+use crate::reference_sheet;
+use crate::sheet_form;
 use crate::state::{DEFAULT_TAPE_WIDTH_MM, Editor, round_mm};
 use crate::theme;
 
@@ -24,67 +26,101 @@ use crate::theme;
 enum MediaKind {
     Tape,
     Paper,
+    LabelSheet,
 }
 
-/// Shows the Media panel: the Tape | Paper choice, then the sections of
-/// the media. Media other than Brother tape and pages parse and save; the
-/// panel shows why the editor cannot edit or print them.
+impl MediaKind {
+    /// Returns the kind of `media`; `None` for media the panel does not
+    /// offer.
+    fn of(media: &Media) -> Option<Self> {
+        match media {
+            Media::Tape(_) => Some(Self::Tape),
+            Media::Page(_) => Some(Self::Paper),
+            Media::LabelSheet(_) => Some(Self::LabelSheet),
+            Media::Label(_) => None,
+        }
+    }
+}
+
+/// Shows the Media panel: the Tape | Paper | Label sheet choice, then the
+/// sections of the media. Other media parse and save; the panel shows why
+/// the editor cannot edit or print them.
 pub fn show_media(ui: &mut Ui, editor: &mut Editor) {
     inspector::panel(ui, editor, "media", |ui, form, t| {
         media_kind_choice(ui, form, t);
-        if let Some(page) = t.media.as_page() {
-            paper_sections(ui, form, page);
-            return;
-        }
-        match t.media.brother_tape() {
-            Ok(tape) => media_sections(ui, form, t, tape),
-            Err(e) => {
-                let p = theme::current(ui);
-                ui.label(RichText::new(e.to_string()).color(p.error_text));
-            }
+        match &t.media {
+            Media::Page(page) => paper_sections(ui, form, PaperMedia::Page(page)),
+            Media::LabelSheet(sheet) => paper_sections(ui, form, PaperMedia::LabelSheet(sheet)),
+            Media::Tape(_) | Media::Label(_) => match t.media.brother_tape() {
+                Ok(tape) => media_sections(ui, form, t, tape),
+                Err(e) => {
+                    let p = theme::current(ui);
+                    ui.label(RichText::new(e.to_string()).color(p.error_text));
+                }
+            },
         }
     });
 }
 
-/// Shows the Tape | Paper choice. A switch replaces the media in one undo
-/// step and keeps the layout: paper of the selected page printer's
-/// default size (else A4), or the default 12 mm tape at the printer's
-/// resolution.
+/// Shows the Tape | Paper | Label sheet choice. A switch replaces the media
+/// in one undo step and keeps the layout.
 fn media_kind_choice(ui: &mut Ui, form: &mut Form<'_>, t: &Template) {
-    let current = match &t.media {
-        Media::Tape(_) => Some(MediaKind::Tape),
-        Media::Page(_) => Some(MediaKind::Paper),
-        Media::Label(_) => None,
-    };
+    let current = MediaKind::of(&t.media);
     let mut sel = current;
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut sel, Some(MediaKind::Tape), "Tape")
-            .on_hover_text("Brother P-touch tape");
-        ui.selectable_value(&mut sel, Some(MediaKind::Paper), "Paper")
-            .on_hover_text("Sheets on a page printer, one page per data row");
+        for (kind, name, hover) in [
+            (MediaKind::Tape, "Tape", "Brother P-touch tape"),
+            (
+                MediaKind::Paper,
+                "Paper",
+                "Sheets on a page printer, one page per data row",
+            ),
+            (
+                MediaKind::LabelSheet,
+                "Label sheet",
+                "Sheets of equal labels on a page printer, one label per data row",
+            ),
+        ] {
+            ui.selectable_value(&mut sel, Some(kind), name)
+                .on_hover_text(hover);
+        }
     });
     if sel == current {
         return;
     }
-    let media = match sel {
-        Some(MediaKind::Paper) => {
-            let view = form.state.printer.paper.as_ref();
-            let sheet = view.and_then(PaperView::default_sheet);
-            match sheet {
-                Some(m) => Media::page(PageSize::mm(mm(m.width), mm(m.height))),
-                None => Media::page(PageSize::from_pwg(A4).expect("A4 is self-describing")),
-            }
-        }
-        Some(MediaKind::Tape) => {
+    if let Some(media) = sel.and_then(|kind| switched(form, &t.media, kind)) {
+        form.immediate.push(Command::SetMedia { media });
+    }
+}
+
+/// Returns the media a switch from `media` to `kind` gives. Paper and label
+/// sheets convert into each other on the same paper. Other media give way to
+/// the selected page printer's default paper (else A4), or the default 12 mm
+/// tape at the printer's resolution.
+fn switched(form: &Form<'_>, media: &Media, kind: MediaKind) -> Option<Media> {
+    Some(match (media, kind) {
+        (_, MediaKind::Tape) => {
             let dpi = form.state.printer.dpi.unwrap_or(DEFAULT_RESOLUTION);
-            match stripsmith_app::new_template("", DEFAULT_TAPE_WIDTH_MM, dpi) {
-                Ok(tape) => tape.media,
-                Err(_) => return,
-            }
+            stripsmith_app::new_template("", DEFAULT_TAPE_WIDTH_MM, dpi)
+                .ok()?
+                .media
         }
-        None => return,
-    };
-    form.immediate.push(Command::SetMedia { media });
+        (Media::LabelSheet(sheet), MediaKind::Paper) => Media::Page(sheet.to_page()),
+        (Media::Page(page), MediaKind::LabelSheet) => Media::LabelSheet(page.to_label_sheet()),
+        (_, MediaKind::Paper) => default_paper(form),
+        (_, MediaKind::LabelSheet) => {
+            Media::LabelSheet(default_paper(form).as_page()?.to_label_sheet())
+        }
+    })
+}
+
+/// Returns a page of the selected page printer's default size, else A4.
+fn default_paper(form: &Form<'_>) -> Media {
+    let view = form.state.printer.paper.as_ref();
+    Media::page(match view.and_then(|v| v.paper.default_paper()) {
+        Some(m) => PageSize::mm(mm(m.width), mm(m.height)),
+        None => PageSize::from_pwg(A4).expect("A4 is self-describing"),
+    })
 }
 
 /// PWG name of the paper a switch to Paper takes without a page printer.
@@ -99,75 +135,61 @@ fn mm(hundredths: u32) -> f64 {
     f64::from(hundredths) / 100.0
 }
 
-/// Returns the margins of a sheet in the design view of `landscape`: a
-/// landscape design lies turned 90° clockwise on the portrait sheet, so
-/// the sheet's top edge is its left edge and the sheet's left edge its
-/// bottom edge.
-fn design_margins(sheet: &Margins, landscape: bool) -> Padding {
-    let (top, bottom, left, right) = (
-        mm(sheet.top),
-        mm(sheet.bottom),
-        mm(sheet.left),
-        mm(sheet.right),
-    );
-    if landscape {
-        Padding {
-            left: top,
-            right: bottom,
-            bottom: left,
-            top: right,
-        }
-    } else {
-        Padding {
-            left,
-            right,
-            top,
-            bottom,
+/// Returns `media` turned to the other orientation; `None` for square paper,
+/// which has one.
+fn turned(media: PaperMedia<'_>) -> Option<Media> {
+    match media {
+        PaperMedia::Page(page) => Some(page.turned())
+            .filter(|next| next != page)
+            .map(Media::Page),
+        PaperMedia::LabelSheet(sheet) => Some(sheet.turned())
+            .filter(|next| next != sheet)
+            .map(Media::LabelSheet),
+    }
+}
+
+/// Returns what "Paper from printer" sets on `media`, or the reason the
+/// button is disabled.
+fn from_printer(
+    media: PaperMedia<'_>,
+    view: Option<&PaperView>,
+) -> Result<PaperFromPrinter, String> {
+    let view = view.ok_or("Select a reachable page printer first")?;
+    view.paper
+        .take(&view.printer, media)
+        .map_err(|e| e.to_string())
+}
+
+/// Returns the tooltip of the button that sets `taken`.
+fn from_printer_hover(taken: &PaperFromPrinter) -> String {
+    let name = taken.paper_name();
+    match &taken.media {
+        Media::LabelSheet(_) => format!(
+            "Sets {name}, and label margins where the sheet margins are narrower than \
+             the printer's"
+        ),
+        Media::Page(_) | Media::Tape(_) | Media::Label(_) => {
+            format!("Sets {name} with the printer's margins")
         }
     }
 }
 
-/// Returns `page` turned to the other orientation: width and height swap,
-/// and the margins turn with the design, so each stays on the same edge of
-/// the sheet.
-fn turned(page: &PageMedia) -> PageMedia {
-    let m = page.margins;
-    let margins = if page.width > page.height {
-        // Landscape to portrait.
-        Padding {
-            top: m.left,
-            bottom: m.right,
-            left: m.bottom,
-            right: m.top,
-        }
-    } else {
-        Padding {
-            left: m.top,
-            right: m.bottom,
-            bottom: m.left,
-            top: m.right,
-        }
-    };
-    PageMedia {
-        width: page.height,
-        height: page.width,
-        margins,
-        ..page.clone()
-    }
-}
-
-/// Shows the paper size, orientation, margins, resolution and output of
-/// page media, and "Paper from printer".
-fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
+/// Shows the paper size, orientation, resolution and output of media for a
+/// page printer, the margins of a page or the rows of a label sheet
+/// ([`sheet_form`]), "Paper from printer", and "Print reference sheet" for
+/// a label sheet.
+fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, media: PaperMedia<'_>) {
     let p = theme::current(ui);
-    let landscape = page.width > page.height;
+    let paper = media.paper();
+    let landscape = paper.is_landscape();
     let view = form.state.printer.paper.clone();
     theme::section_heading(ui, "Paper");
     grid("paper-grid").show(ui, |ui| {
         row_label(ui, "Size");
-        let current = describe_page_size(page.width, page.height);
+        let current = describe_page_size(paper.width, paper.height);
         let sizes: Vec<(String, f64, f64)> = match &view {
             Some(v) => v
+                .paper
                 .sizes()
                 .into_iter()
                 .map(|m| {
@@ -209,7 +231,7 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
             } else {
                 (short, long)
             };
-            if (width, height) != (page.width, page.height) {
+            if (width, height) != (paper.width, paper.height) {
                 form.immediate
                     .push(media_update(json!({ "width": width, "height": height })));
             }
@@ -222,15 +244,18 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
             ui.selectable_value(&mut sel, false, "Portrait");
             ui.selectable_value(&mut sel, true, "Landscape");
         });
-        if sel != landscape {
-            form.immediate.push(Command::SetMedia {
-                media: Media::Page(turned(page)),
-            });
+        if sel != landscape
+            && let Some(media) = turned(media)
+        {
+            form.immediate.push(Command::SetMedia { media });
         }
         ui.end_row();
 
+        let PaperMedia::Page(page) = media else {
+            return;
+        };
         let m = page.margins;
-        let max = page.width.min(page.height) / 2.0;
+        let max = paper.width.min(paper.height) / 2.0;
         for (key, name, value) in [
             ("top", "Top margin", m.top),
             ("bottom", "Bottom margin", m.bottom),
@@ -252,20 +277,24 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
         }
     });
 
+    if let PaperMedia::LabelSheet(sheet) = media {
+        sheet_form::show(ui, form, sheet);
+    }
+
     theme::section_heading(ui, "Resolution");
     let mut dpis: Vec<u32> = match &view {
         Some(v) if !v.dpis.is_empty() => v.dpis.clone(),
         _ => PAGE_RESOLUTIONS.to_vec(),
     };
-    if !dpis.contains(&page.resolution) {
-        dpis.push(page.resolution);
+    if !dpis.contains(&paper.resolution) {
+        dpis.push(paper.resolution);
         dpis.sort_unstable();
     }
-    let mut sel = page.resolution;
+    let mut sel = paper.resolution;
     let response = fixed_combo(
         ui,
         egui::ComboBox::from_id_salt("page-dpi"),
-        &format!("{} dpi", page.resolution),
+        &format!("{} dpi", paper.resolution),
         150.0,
         |ui| {
             for dpi in &dpis {
@@ -280,7 +309,7 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
         "Dot grid of QR codes and barcodes, and resolution of raster output; \
          printers without it get their own",
     );
-    if sel != page.resolution {
+    if sel != paper.resolution {
         form.immediate
             .push(media_update(json!({ "resolution": sel })));
     }
@@ -288,7 +317,7 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
     ui.add_space(4.0);
     grid("page-output-grid").show(ui, |ui| {
         row_label(ui, "Output");
-        let mut sel = page.output;
+        let mut sel = paper.output;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut sel, PageOutput::Vector, "Vector")
                 .on_hover_text(
@@ -300,7 +329,7 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
                     "Prints a bitmap at the resolution above; zooming in shows its dots",
                 );
         });
-        if sel != page.output {
+        if sel != paper.output {
             form.immediate
                 .push(media_update(json!({ "output": sel.as_str() })));
         }
@@ -308,45 +337,28 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
     });
 
     ui.add_space(6.0);
-    let sheet = view.as_ref().and_then(|v| {
-        v.sheet(page.width, page.height)
-            .or_else(|| v.default_sheet())
-            .cloned()
-    });
-    let hover = match (&view, &sheet) {
-        (None, _) => "Select a reachable page printer first".to_owned(),
-        (Some(_), None) => "The printer reports no paper sizes with margins".to_owned(),
-        (Some(_), Some(m)) => format!(
-            "Sets {} with the printer's margins",
-            page_display_name(&m.name).unwrap_or_else(|| m.name.clone())
-        ),
+    let next = from_printer(media, view.as_ref());
+    let hover = match &next {
+        Ok(taken) => from_printer_hover(taken),
+        Err(reason) => reason.clone(),
     };
     let r = ui
         .add_enabled(
-            sheet.is_some(),
+            next.is_ok(),
             egui::Button::new(format!("{}  Paper from printer", icon::TRAY_ARROW_DOWN)),
         )
         .on_hover_text(&hover)
         .on_disabled_hover_text(&hover);
     if r.clicked()
-        && let Some(m) = sheet
+        && let Ok(PaperFromPrinter { media: next, .. }) = next
     {
-        let (short, long) = (mm(m.width.min(m.height)), mm(m.width.max(m.height)));
-        let (width, height) = if landscape {
-            (long, short)
-        } else {
-            (short, long)
+        let same = match (&next, media) {
+            (Media::Page(a), PaperMedia::Page(b)) => a == b,
+            (Media::LabelSheet(a), PaperMedia::LabelSheet(b)) => a == b,
+            _ => false,
         };
-        let next = PageMedia {
-            width,
-            height,
-            margins: design_margins(&m.margins, landscape),
-            ..page.clone()
-        };
-        if next != *page {
-            form.immediate.push(Command::SetMedia {
-                media: Media::Page(next),
-            });
+        if !same {
+            form.immediate.push(Command::SetMedia { media: next });
         }
     }
     if view.is_none() {
@@ -355,6 +367,12 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
                 .small()
                 .color(p.text_weak),
         );
+    }
+    if let PaperMedia::LabelSheet(_) = media {
+        ui.add_space(4.0);
+        if reference_sheet::button(ui, &form.state.printer.reference_sheet) {
+            form.state.print_reference_sheet = true;
+        }
     }
 }
 
@@ -405,7 +423,7 @@ fn enforce_checkboxes(ui: &mut Ui, current: &EnforceMaterial) -> Option<EnforceM
 }
 
 /// Returns an `update_media` command that merges `patch` into the media.
-fn media_update(patch: Value) -> Command {
+pub(crate) fn media_update(patch: Value) -> Command {
     let properties = match patch {
         Value::Object(map) => map,
         _ => Map::new(),

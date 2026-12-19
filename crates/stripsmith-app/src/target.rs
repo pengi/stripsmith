@@ -3,12 +3,13 @@
 use stripsmith_model::{Cassette, Material, PT_P750W_ID, device_profile};
 use stripsmith_printer::brother::status::{STATUS_HEADER, STATUS_LEN, Status};
 use stripsmith_printer::{
-    BrotherPt, CompletionPolicy, FakeProbe, PrinterState, PrinterUri, ProbeResult, ProbeSource,
-    transport::connector_for,
+    BrotherPt, CompletionPolicy, FakeProbe, PageCapabilities, PrinterState, PrinterUri,
+    ProbeResult, ProbeSource, page_capabilities, transport::connector_for,
 };
 
 use crate::config::{Config, PrinterKind};
 use crate::error::AppError;
+use crate::printing::strip_code;
 
 /// A printer chosen by name or URI, per print path. The P-touch path
 /// never sees an `ipp://` URI and the page path only sees `ipp://`.
@@ -68,6 +69,30 @@ impl Target {
                 t.name
             ))),
         }
+    }
+
+    /// Returns the page printer; a P-touch fails with
+    /// `[print error]: Unsupported <what> on P-touch printer `name`: choose a
+    /// page printer`.
+    pub fn into_page(self, what: &str) -> Result<PageTarget, AppError> {
+        match self {
+            Self::Page(t) => Ok(t),
+            Self::Ptouch(t) => Err(AppError::Print(format!(
+                "Unsupported {what} on P-touch printer `{}`: choose a page printer",
+                t.name
+            ))),
+        }
+    }
+}
+
+impl PageTarget {
+    /// Reads what the printer reports: state, media, formats. Contacts the
+    /// printer and changes nothing there.
+    pub fn capabilities(&self) -> Result<PageCapabilities, AppError> {
+        page_capabilities(&self.uri).map_err(|e| AppError::PrinterUnavailable {
+            headline: format!("Cannot reach `{}`", self.name),
+            detail: Some(strip_code(&e.to_string()).to_owned()),
+        })
     }
 }
 

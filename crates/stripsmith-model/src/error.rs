@@ -1,5 +1,6 @@
 use thiserror::Error;
 
+use crate::placement::Axis;
 use crate::profile::format_mm;
 
 /// Errors from editing, binding and converting templates.
@@ -65,8 +66,22 @@ pub enum ModelError {
     UnsupportedOrientation(&'static str),
     #[error("[media error]: Missing media system, expected `brother_ptouch`")]
     MissingSystem,
-    #[error("[media error]: Unsupported media `{0}` for page printer, expected `page`")]
+    #[error(
+        "[media error]: Unsupported media `{0}` for page printer, expected `page` or `label_sheet`"
+    )]
     UnsupportedPageMedia(&'static str),
+    /// The label margins leave nothing of a sheet's labels on `axis`.
+    #[error(
+        "[media error]: Missing usable area in label: margins across {0} {1} mm, label {0} {2} mm",
+        axis.size_name(),
+        format_mm(*margins),
+        format_mm(*label)
+    )]
+    NoUsableLabelArea {
+        axis: Axis,
+        margins: f64,
+        label: f64,
+    },
     #[error("[model error]: Cannot apply batch step {step}: {source}")]
     BatchStep {
         step: usize,

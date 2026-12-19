@@ -262,7 +262,11 @@ pub enum Command {
     /// `brother_ptouch` resolution in the patch must be 180 or 360. The
     /// layout stays; `convert_media` scales it. A `page` takes `width`,
     /// `height`, `margins` and `resolution` in mm and dots per inch, and
-    /// `output` (`vector` or `raster`).
+    /// `output` (`vector` or `raster`). A `label_sheet` takes `width`,
+    /// `height`, `resolution` and `output` of its paper, `columns`, `rows`,
+    /// `gap` (`x`, `y`), `sheet_margins` and `label_margins`. Every key
+    /// stays as it is until a patch names it: to turn a sheet, swap `width`
+    /// and `height`, `columns` and `rows`, and `gap.x` and `gap.y`.
     UpdateMedia { properties: Map<String, Value> },
     /// Replaces the media object. The layout stays.
     SetMedia { media: Media },
@@ -272,10 +276,10 @@ pub enum Command {
     DescribeTemplate { description: String },
     /// Replaces the media object and scales the layout by the ratio of the
     /// printable sizes across the feed (`printable.size` of tape, the size
-    /// inside the margins of a label): positions, fixed sizes, size
-    /// limits, strokes, corner radii, layout spacing and font sizes scale
-    /// uniformly about the canvas origin. Margins stay as given; a fixed
-    /// tape length scales its content part.
+    /// inside the margins of a label, page or one label of a sheet):
+    /// positions, fixed sizes, size limits, strokes, corner radii, layout
+    /// spacing and font sizes scale uniformly about the canvas origin.
+    /// Margins stay as given; a fixed tape length scales its content part.
     ConvertMedia { media: Media },
     /// Replaces the whole template.
     ReplaceTemplate { template: Box<Template> },
@@ -1159,7 +1163,16 @@ fn check_media_numbers(media: &Media) -> Result<(), ModelError> {
         }
         Media::Page(p) => {
             let m = p.margins.values();
-            check_finite("media", &[p.width, p.height, m[0], m[1], m[2], m[3]])
+            let paper = &p.paper;
+            check_finite(
+                "media",
+                &[paper.width, paper.height, m[0], m[1], m[2], m[3]],
+            )
+        }
+        Media::LabelSheet(s) => {
+            check_finite("media", &[s.paper.width, s.paper.height, s.gap.x, s.gap.y])?;
+            check_finite("media", &s.sheet_margins.values())?;
+            check_finite("media", &s.label_margins.values())
         }
     }
 }
@@ -1361,7 +1374,7 @@ fn tape_media(t: &Template) -> Result<&TapeMedia, ModelError> {
 /// [`Command::ConvertMedia`] scales the layout with it; else
 /// [`Command::SetMedia`] keeps the layout. A size no profile of the
 /// resolution takes keeps the printable size; validation reports it.
-/// Fails for label media.
+/// Fails for other media than tape.
 pub fn tape_command(
     t: &Template,
     tape: Cassette,
@@ -1389,7 +1402,7 @@ pub fn tape_command(
 /// then [`tape_command`] at that resolution when the cassette differs; the
 /// layout scales with the tape only with `scale`. `None` when the media is
 /// `brother_ptouch` tape of that cassette and resolution already. Fails
-/// for label media.
+/// for other media than tape.
 pub fn adapt_to_printer(
     t: &Template,
     tape: &Cassette,

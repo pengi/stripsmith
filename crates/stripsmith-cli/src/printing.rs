@@ -7,17 +7,15 @@ use std::time::Duration;
 
 use stripsmith_app::{
     AddedPrinter, AppError, Config, DetectedModel, DetectedTape, DeviceChoice, Failure,
-    FinishAction, ModelSource, PageStatus, PrintInput, PrintOptions, PrintedJob, PrinterEntry,
-    PtouchStatus, StatusReport, TapeSetRequest, Warning, describe_spec, describe_tape,
-    load_template, parse_sets, read_rows, renderer, select_rows, state_name,
+    FinishAction, ModelSource, PageJob, PageStatus, PrintInput, PrintOptions, PrintedJob,
+    PrinterEntry, PtouchStatus, StatusReport, TapeSetRequest, Warning, describe_spec,
+    describe_tape, load_template, parse_sets, read_rows, renderer, select_rows, state_name,
 };
-use stripsmith_model::{
-    Color, MaterialType, PageOutput, ProfileWarning, Severity, device_profile, page_display_name,
-};
+use stripsmith_model::{Color, MaterialType, PageOutput, ProfileWarning, Severity, device_profile};
 use stripsmith_printer::ProbeSource;
 use stripsmith_printer::error::{Mm, describe_reasons};
 
-use crate::cli::{PrintArgs, PrintersCmd, TapeCmd, TapesCmd};
+use crate::cli::{PrintArgs, PrintersCmd, ReferenceSheetArgs, TapeCmd, TapesCmd};
 
 /// Options every printer command shares.
 pub struct Ctx<'a> {
@@ -468,21 +466,40 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool, finish: bool) -> Result<bo
                 );
             }
         }
-        PrintedJob::Page(job) => {
-            let how = match job.output {
-                PageOutput::Vector => "as vector".to_owned(),
-                PageOutput::Raster => format!("at {} dpi as", job.dpi),
-            };
-            println!(
-                "printed {} page{} on {} {how} {} (job {}, {})",
-                job.pages,
-                if job.pages == 1 { "" } else { "s" },
-                page_display_name(&job.media).unwrap_or(job.media.clone()),
-                job.format.mime_type(),
-                job.job_id,
-                job.state.keyword()
-            );
-        }
+        PrintedJob::Page(job) => println!("printed {}", page_job_text(&job)),
     }
     Ok(true)
+}
+
+/// Returns `3 pages on A4 as vector application/pdf (job 12, completed)`.
+fn page_job_text(job: &PageJob) -> String {
+    let how = match job.output {
+        PageOutput::Vector => "as vector".to_owned(),
+        PageOutput::Raster => format!("at {} dpi as", job.dpi),
+    };
+    format!(
+        "{} {how} {} (job {}, {})",
+        job.describe(),
+        job.format.mime_type(),
+        job.job_id,
+        job.state.keyword()
+    )
+}
+
+/// Prints the reference sheet of a label sheet template.
+pub fn reference_sheet(ctx: &Ctx, args: &ReferenceSheetArgs) -> Result<(), AppError> {
+    let loaded = load_template(&args.template, ctx.font_dirs)?;
+    let out = stripsmith_app::print_reference_sheet(
+        ctx.printer,
+        &loaded.template,
+        args.allow_media_mismatch,
+        &mut renderer(ctx.no_system_fonts),
+        &loaded.resources,
+    )
+    .map_err(report_failure)?;
+    for note in &out.notes {
+        eprintln!("{note}");
+    }
+    println!("printed reference sheet, {}", page_job_text(&out.job));
+    Ok(())
 }

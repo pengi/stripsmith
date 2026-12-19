@@ -121,12 +121,15 @@ impl EvePrinter {
 
 /// Returns a page template (5 mm margins, 300 dpi, vector output) with
 /// one text bound to field `name`, as JSON.
+// Each test binary uses another part.
+#[allow(dead_code)]
 pub fn a4_template(width: f64, height: f64) -> String {
     page_template(width, height, "vector")
 }
 
 /// Returns a page template like [`a4_template`] with `output` (`vector`
 /// or `raster`).
+#[allow(dead_code)]
 pub fn page_template(width: f64, height: f64, output: &str) -> String {
     serde_json::json!({
         "name": "Page test",

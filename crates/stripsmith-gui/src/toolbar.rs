@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, RichText, ThemePreference, Ui};
 use egui_phosphor::regular as icon;
+use stripsmith_model::LabelSheetMedia;
 
 use crate::actions::{self, EditAction};
 use crate::auto_layout;
@@ -15,6 +16,7 @@ use crate::settings::{self, SettingsState};
 use crate::state::{Editor, template_cassette};
 use crate::theme::{self, IconButton};
 use crate::tools::Tool;
+use crate::{sheet_form, sheets};
 
 /// Accessible label and tooltip of the toolbar's Panels button.
 pub const PANELS_LABEL: &str = "Panels";
@@ -335,19 +337,22 @@ pub fn status(
         ui.label(
             RichText::new(format!("{}  {}{dirty}", icon::FILE, editor.display_name())).size(12.0),
         );
-        if let Some(page) = editor.template().media.as_page() {
+        if let Some(paper) = editor.template().media.paper() {
             ui.label(weak(format!(
                 "{}  {}",
                 icon::FILE_TEXT,
-                printer_panel::page_text(page)
+                printer_panel::paper_text(paper)
             )));
             let n = editor.rows().count();
-            ui.label(weak(format!(
-                "{}  {n} page{}",
-                icon::STACK,
-                if n == 1 { "" } else { "s" }
-            )))
-            .on_hover_text("One page per data row");
+            let (count, hover) = match editor.template().media.as_label_sheet() {
+                Some(sheet) => sheet_count_texts(ui.ctx(), sheet, n),
+                None => (
+                    sheets::counted(n, "page"),
+                    "One page per data row".to_owned(),
+                ),
+            };
+            ui.label(weak(format!("{}  {count}", icon::STACK)))
+                .on_hover_text(hover);
         } else {
             let media = template_cassette(editor.template())
                 .map_or_else(|| "Unsupported media".to_owned(), |c| c.to_string());
@@ -375,6 +380,21 @@ pub fn status(
             session_status(ui, printers);
         });
     });
+}
+
+/// Returns the label and sheet count of `n` data rows on `sheet`, e.g. `23
+/// labels on 1 sheet`, and its hover text.
+fn sheet_count_texts(ctx: &egui::Context, sheet: &LabelSheetMedia, n: usize) -> (String, String) {
+    let count = match sheets::cells(ctx, n, sheet.grid()).as_ref() {
+        Ok(cells) => sheets::labels_on_sheets(n, sheets::sheet_count(cells)),
+        Err(_) => sheets::counted(n, "label"),
+    };
+    let hover = format!(
+        "One label per data row\nLabels of {}, {} on a sheet",
+        sheet_form::label_size_text(sheet),
+        sheet_form::grid_text(sheet.grid())
+    );
+    (count, hover)
 }
 
 /// Returns the label length range of the data rows for the status bar,

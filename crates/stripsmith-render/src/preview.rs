@@ -3,12 +3,14 @@
 use image::{ImageFormat, Rgba, RgbaImage};
 use schemars::JsonSchema;
 use serde::Serialize;
-use stripsmith_model::{Color, Material, PageMedia, mm_to_dots};
+use stripsmith_model::{Color, Material, PaperSpec, mm_to_dots};
 
 use crate::issue::RenderError;
 use crate::raster::{Coverage, DotBounds, INK_THRESHOLD, row_to_pin};
-use crate::scene::{MAX_RASTER_PIXELS, PixelRect, RasterMode, RasterScale, Rasterizer, Scene};
-use crate::{ElementBounds, LabelGeometry, PageGeometry, RenderedLabel, TapeGeometry};
+use crate::scene::{
+    MAX_RASTER_PIXELS, PixelRect, RasterMode, RasterScale, Rasterizer, Scene, ScenePage,
+};
+use crate::{ElementBounds, LabelGeometry, PageGeometry, RenderedLabel, SheetLayout, TapeGeometry};
 
 /// Preview settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +65,8 @@ pub struct Overlays {
 const PRINTABLE_OUTLINE: [u8; 4] = [0, 140, 255, 170];
 const MARGIN_MARK: [u8; 4] = [230, 0, 120, 190];
 const BOUNDS_OUTLINE: [u8; 4] = [0, 170, 80, 200];
+/// Outline of a label on the preview of a whole label sheet.
+const LABEL_OUTLINE: [u8; 4] = [110, 110, 110, 255];
 /// Frame and fill over the box of an element with missing values.
 const MISSING_FRAME: [u8; 4] = [220, 20, 40, 255];
 const MISSING_FILL: [u8; 4] = [220, 20, 40, 40];
@@ -392,7 +396,7 @@ fn page_preview(
         dots: (w, h),
         ..
     } = frame;
-    let material = PageMedia::material();
+    let material = PaperSpec::material();
     let ink = color_rgb(&material.text_color).unwrap_or(DEFAULT_INK);
     let paper = color_rgb(&material.color);
     let cell = (2.0 * scale).round().max(4.0) as u32;
@@ -672,7 +676,7 @@ impl Scene {
                 color_rgb(&g.cassette.material.color),
             ),
             LabelGeometry::Page(_) => {
-                let m = PageMedia::material();
+                let m = PaperSpec::material();
                 (
                     color_rgb(&m.text_color).unwrap_or(DEFAULT_INK),
                     color_rgb(&m.color),
@@ -811,6 +815,82 @@ impl Scene {
         sample(&cols, &rows, |rect| {
             rasterizer.rasterize_as(self, scale, Some(rect), RasterMode::Smooth)
         })
+    }
+}
+
+impl ScenePage<'_> {
+    /// Returns the size of the page's preview image at `scale` preview
+    /// pixels per printer dot.
+    pub fn preview_size(&self, scale: RasterScale) -> (u32, u32) {
+        Frame::Page(PageFrame::new(self.geometry(), scale.px_per_dot())).size()
+    }
+
+    /// Draws the page in the design view: white paper with the preview of
+    /// every scene ([`Scene::preview`]) in place, elements with missing
+    /// values highlighted. Corners round to whole preview pixels, so at
+    /// fractional scales a scene may lie up to half a pixel off. Fails for
+    /// images over [`MAX_RASTER_PIXELS`].
+    pub fn preview(
+        &self,
+        rasterizer: &mut Rasterizer,
+        scale: RasterScale,
+        mode: PreviewMode,
+    ) -> Result<RgbaImage, RenderError> {
+        let (width, height) = self.preview_size(scale);
+        let max = MAX_RASTER_PIXELS;
+        if (width as usize).saturating_mul(height as usize) > max {
+            return Err(RenderError::RasterTooLarge {
+                width: width as usize,
+                height: height as usize,
+                max,
+            });
+        }
+        let paper = color_rgb(&PaperSpec::material().color);
+        let mut img = RgbaImage::from_pixel(width, height, background(paper, 1, 0, 0));
+        let px = |dots: usize| (dots as f64 * scale.px_per_dot()).round() as u32;
+        for placed in self.scenes() {
+            let part =
+                placed
+                    .scene
+                    .preview_image(rasterizer, scale, mode, Overlays::default(), &[])?;
+            let (x0, y0) = (px(placed.corner.x), px(placed.corner.y));
+            for (x, y, p) in part.enumerate_pixels() {
+                let Some(to) = img.get_pixel_mut_checked(x0 + x, y0 + y) else {
+                    continue;
+                };
+                // The darker value: paper of a scene keeps what lies below,
+                // as ink adds up in the print.
+                for (d, s) in to.0.iter_mut().zip(p.0) {
+                    *d = (*d).min(s);
+                }
+            }
+        }
+        Ok(img)
+    }
+}
+
+impl SheetLayout {
+    /// Outlines every label of the sheet, used or not, on `img`, the
+    /// [`ScenePage::preview`] of [`SheetLayout::page`] at `scale`. Draws
+    /// nothing where a label covers fewer than two preview pixels per axis:
+    /// the outlines would fill the sheet.
+    pub fn outline_labels(&self, img: &mut RgbaImage, scale: RasterScale) {
+        let s = scale.px_per_dot();
+        let (width, height) = Frame::Page(PageFrame::new(&self.label(), s)).size();
+        if width < 2 || height < 2 {
+            return;
+        }
+        let px = |dots: usize| (dots as f64 * s).round() as u32;
+        let grid = self.grid();
+        for row in 0..grid.rows.get() {
+            for column in 0..grid.columns.get() {
+                let Some(corner) = self.corner(column, row) else {
+                    continue;
+                };
+                let (x, y) = (px(corner.x), px(corner.y));
+                outline(img, (x, y), (x + width - 1, y + height - 1), LABEL_OUTLINE);
+            }
+        }
     }
 }
 

@@ -16,25 +16,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stripsmith_bundle::{Bundle, load_template_json};
 use stripsmith_model::{
-    Cassette, Command, DeviceProfile, Document, ElementKind, FontRef, Media, Template, format_mm,
-    mm_to_dots,
+    Axis, Cassette, Command, DeviceProfile, Document, ElementKind, FontRef, Media, Template,
+    format_mm, mm_to_dots,
 };
+use stripsmith_printer::PageCapabilities;
 use stripsmith_render::{
     ElementBounds, ElementFacts, FontFamilyInfo, FontSample, LabelScene, MeasuredLabel,
     MemoryResources, Overlays, PreviewMode, RasterScale, Rasterizer, RenderedLabel, Renderer,
-    RendererOptions, Resources, encode_png,
+    RendererOptions, Resources, SheetAllocator, encode_png,
 };
 
 use crate::check::{ValidateOutcome, check_template_rows};
 use crate::complete::complete_commands;
 use crate::data::{Row, write_csv};
 use crate::error::{AppError, Failure, Result};
-use crate::issue::Issue;
+use crate::issue::{Issue, row_tag};
 use crate::load::{
     DesignTarget, missing_assets, new_template, read_font_dirs, template_profile, template_target,
 };
-use crate::preview::{PreviewRequest, draw_preview};
+use crate::paper::{PaperFromPrinter, paper_from_printer};
+use crate::preview::{PreviewRequest, PreviewSheets, draw_preview};
 use crate::printing::{self, PrintInput, PrintOptions, PrintOutcome};
+use crate::reference_sheet::{self, ReferenceSheetOutcome};
 use crate::rows::{DataRows, field_renames};
 use crate::state::write_atomic;
 
@@ -176,7 +179,8 @@ pub struct ApplyOptions {
 }
 
 /// Printable area of a document's tape at the template's resolution; for
-/// a page, the area inside its margins (height across, width along).
+/// a page or one label of a label sheet, the area inside its margins
+/// (height across, width along).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, JsonSchema)]
 pub struct LayoutFacts {
     /// Height of the printable area across the tape in mm: the pins at
@@ -231,6 +235,48 @@ pub struct PreviewOutcome {
     /// Resolved boxes of all elements in label coordinates.
     pub bounds: Vec<ElementBounds>,
     pub layout: LayoutFacts,
+}
+
+/// Result of [`Workspace::render_sheet_preview`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetPreviewOutcome {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Look the image was drawn in.
+    pub mode: PreviewMode,
+    /// Length of the sheet along the feed in mm: its long side.
+    pub length_mm: f64,
+    /// Number of sheets the rows fill.
+    pub sheets: usize,
+    /// Number of labels on all sheets, one per row.
+    pub labels: usize,
+    /// 1-based numbers of the rows on the sheet drawn, in label order.
+    pub rows: Vec<usize>,
+    /// Render issues of the rows on the sheet drawn.
+    pub issues: Vec<Issue>,
+    /// Printable area of one label.
+    pub layout: LayoutFacts,
+}
+
+/// Result of [`Workspace::use_printer_paper`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrinterPaperOutcome {
+    /// Paper taken and the document's media on it.
+    pub taken: PaperFromPrinter,
+    /// Media before the change.
+    pub previous_media: Media,
+    /// Issues of the document after the change; see
+    /// [`ApplyOutcome::issues`].
+    pub issues: Vec<Issue>,
+}
+
+impl PrinterPaperOutcome {
+    /// Returns whether the document changed; without a change there is no
+    /// undo step.
+    pub fn changed(&self) -> bool {
+        self.taken.media != self.previous_media
+    }
 }
 
 /// Construction options of a [`Workspace`].
@@ -328,20 +374,23 @@ fn target_of(template: &Template) -> Result<DesignTarget> {
 }
 
 /// Returns the printable area of the template's tape at its resolution, or
-/// of a page inside its margins. Fails for other media than horizontal
-/// `brother_ptouch` tape and pages.
+/// of a page or one label of a label sheet inside its margins. Fails for
+/// other media than horizontal `brother_ptouch` tape, pages and label
+/// sheets.
 pub fn layout_of(template: &Template) -> Result<LayoutFacts> {
-    if let Some(page) = template.media.as_page() {
-        let m = &page.margins;
-        let height = (page.height - m.top - m.bottom).max(0.0);
+    let media = &template.media;
+    if let (Some(paper), Some(width), Some(height)) =
+        (media.paper(), media.canvas(Axis::X), media.canvas(Axis::Y))
+    {
+        let height = height.max(0.0);
         return Ok(LayoutFacts {
             printable_height: (height * 100.0).floor() / 100.0,
-            printable_dots: mm_to_dots(height, page.resolution).floor() as u32,
-            resolution: page.resolution,
-            content_length: Some((page.width - m.left - m.right).max(0.0)),
+            printable_dots: mm_to_dots(height, paper.resolution).floor() as u32,
+            resolution: paper.resolution,
+            content_length: Some(width.max(0.0)),
         });
     }
-    let tape = template.media.brother_tape()?;
+    let tape = media.brother_tape()?;
     let cassette = tape.cassette();
     let profile = profile_of(template)?;
     let unsupported = || {
@@ -1096,6 +1145,93 @@ impl Workspace {
         )
     }
 
+    /// Draws a whole sheet of a document on label sheet media as PNG, with
+    /// one label per row (no rows: one label with field defaults) where
+    /// `allocator` puts them. `sheet` counts the sheets that hold labels
+    /// from 0. Renders only the rows on that sheet. Fails for other media.
+    pub fn render_sheet_preview(
+        &mut self,
+        id: &DocId,
+        rows: &[Row],
+        sheet: usize,
+        allocator: &dyn SheetAllocator,
+        request: PreviewRequest,
+    ) -> Result<SheetPreviewOutcome> {
+        let idx = self.index(id)?;
+        let doc = &self.docs[idx].1;
+        let template = &doc.document.template;
+        let rows = numbered(rows);
+        let sheets = PreviewSheets::new(&template.media, rows.len(), allocator)?;
+        let count = sheets.sheets().len();
+        let composed = sheets.sheets().get(sheet).ok_or_else(|| {
+            AppError::workspace(format!(
+                "Invalid sheet number {}, expected 1 to {count}",
+                sheet as u128 + 1
+            ))
+        })?;
+        let target = target_of(template)?;
+        let resources = Layered {
+            doc: &doc.resources,
+            extra: &self.extra_fonts,
+        };
+        let renderer = &mut self.renderer;
+        let mut issues = Vec::new();
+        let drawn = sheets.draw(
+            composed,
+            |label| {
+                let (n, row) = &rows[label];
+                let label = renderer.scene(template, row, target.render_target(), &resources)?;
+                let tag = row_tag(*n, rows.len());
+                issues.extend(label.issues.into_iter().map(|i| Issue::from_render(i, tag)));
+                Ok(label.scene)
+            },
+            request,
+            &mut self.rasterizer,
+        )?;
+        let paper = sheets.paper();
+        Ok(SheetPreviewOutcome {
+            png: encode_png(&drawn.image)?,
+            width: drawn.image.width(),
+            height: drawn.image.height(),
+            mode: drawn.mode,
+            length_mm: paper.outer(paper.orientation().feed_axis()),
+            sheets: count,
+            labels: rows.len(),
+            rows: composed.labels.iter().map(|l| rows[l.label].0).collect(),
+            issues,
+            layout: layout_of(template)?,
+        })
+    }
+
+    /// Takes the paper size and margins of page printer `printer` with the
+    /// capabilities `caps` into the document's media
+    /// ([`paper_from_printer`]), as one undo step. A document that has them
+    /// already stays unchanged. Contacts no printer: read `caps` with
+    /// [`crate::PageTarget::capabilities`] while the workspace is unlocked.
+    pub fn use_printer_paper(
+        &mut self,
+        id: &DocId,
+        printer: &str,
+        caps: &PageCapabilities,
+        options: ApplyOptions,
+    ) -> Result<PrinterPaperOutcome> {
+        let previous_media = self.template(id)?.media.clone();
+        let taken = paper_from_printer(printer, &previous_media, caps)?;
+        let commands = if taken.media == previous_media {
+            Vec::new()
+        } else {
+            vec![Command::SetMedia {
+                media: taken.media.clone(),
+            }]
+        };
+        let issues = self.apply_with(id, commands, options)?.issues;
+        Ok(PrinterPaperOutcome {
+            taken,
+            previous_media,
+            issues,
+        })
+    }
+
     /// Returns the printable area of the document's tape.
     pub fn layout(&self, id: &DocId) -> Result<LayoutFacts> {
         layout_of(self.template(id)?)
@@ -1273,6 +1409,25 @@ impl PrintSnapshot {
                 rows: self.rows,
             })
         })
+    }
+
+    /// Prints the reference sheet of the snapshot's label sheet
+    /// ([`reference_sheet::print_reference_sheet`]); the rows take no part.
+    pub fn print_reference_sheet(
+        &self,
+        printer: Option<&str>,
+        allow_media_mismatch: bool,
+    ) -> std::result::Result<ReferenceSheetOutcome, Failure> {
+        let mut renderer = Renderer::new(RendererOptions {
+            system_fonts: self.system_fonts,
+        });
+        reference_sheet::print_reference_sheet(
+            printer,
+            &self.template,
+            allow_media_mismatch,
+            &mut renderer,
+            &self.resources,
+        )
     }
 }
 

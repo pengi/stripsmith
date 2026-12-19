@@ -5,7 +5,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::number_or::{NumberOr, number_or_schema};
-use crate::placement::{AutoChild, Element, Elements, FreeChild};
+use crate::placement::{AutoChild, Axis, Element, Elements, FreeChild};
 
 /// Element of the tree without its placement: id, display name and content.
 ///
@@ -1019,7 +1019,7 @@ impl AutoLayout {
     }
 }
 
-/// Inner space of an auto-layout frame in mm.
+/// Space inside the four edges of an auto-layout frame or of media, in mm.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Padding {
@@ -1048,6 +1048,14 @@ impl Padding {
     /// Returns the sides in the order left, right, top, bottom.
     pub fn values(&self) -> [f64; 4] {
         [self.left, self.right, self.top, self.bottom]
+    }
+
+    /// Returns the sum of both sides on `axis`.
+    pub fn across(&self, axis: Axis) -> f64 {
+        match axis {
+            Axis::X => self.left + self.right,
+            Axis::Y => self.top + self.bottom,
+        }
     }
 }
 

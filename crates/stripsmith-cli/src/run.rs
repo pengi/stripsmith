@@ -4,9 +4,10 @@ use std::path::Path;
 
 use serde_json::Value;
 use stripsmith_app::{
-    AppError, DesignTarget, Issue, ModeRequest, PreviewRequest, PreviewScale, check_template,
-    default_dpi, design_target, draw_preview, has_errors, load_template, new_template, parse_sets,
-    read_font_dirs, read_rows, renderer, row_tag, select_rows,
+    AppError, DesignTarget, DrawnPreview, Issue, LabelScene, ModeRequest, PreviewRequest,
+    PreviewScale, PreviewSheets, Row, SHEET_ALLOCATOR, check_template, default_dpi, design_target,
+    draw_preview, has_errors, load_template, new_template, parse_sets, read_font_dirs, read_rows,
+    renderer, row_tag, select_rows,
 };
 use stripsmith_bundle::Bundle;
 use stripsmith_model::{
@@ -49,6 +50,7 @@ pub fn run(cli: Cli) -> Result<bool, AppError> {
         Cmd::Print(a) => printing::print(&ctx, &a.print, false, a.finish),
         Cmd::Finish { defer } => printing::finish(&ctx, defer).map(|()| true),
         Cmd::Auto(a) => printing::print(&ctx, &a, true, false),
+        Cmd::ReferenceSheet(a) => printing::reference_sheet(&ctx, &a).map(|()| true),
     }
 }
 
@@ -69,18 +71,25 @@ fn preview(
     let sets = parse_sets(&args.set)?;
     let rows = args.input.data.as_deref().map(read_rows).transpose()?;
     let rows = select_rows(rows, args.row, &sets)?;
-    let output = match (&args.output, rows.len()) {
+    let loaded = load_template(&args.input.template, font_dirs)?;
+    let media = &loaded.template.media;
+    let sheets = (!args.labels && media.as_label_sheet().is_some())
+        .then(|| PreviewSheets::new(media, rows.len(), &SHEET_ALLOCATOR))
+        .transpose()?;
+    let (count, noun) = match &sheets {
+        Some(s) => (s.sheets().len(), "sheets"),
+        None => (rows.len(), "rows"),
+    };
+    let output = match (&args.output, count) {
         (Some(o), _) => o.clone(),
         (None, 1) => "preview.png".to_owned(),
         (None, _) => "preview-{n}.png".to_owned(),
     };
-    if rows.len() > 1 && !output.contains("{n}") {
+    if count > 1 && !output.contains("{n}") {
         return Err(AppError::usage(format!(
-            "Missing `{{n}}` in output path for {} rows",
-            rows.len()
+            "Missing `{{n}}` in output path for {count} {noun}"
         )));
     }
-    let loaded = load_template(&args.input.template, font_dirs)?;
     let target = design_target(&loaded.template, args.input.device.as_deref())?;
     let mut renderer = renderer(no_system_fonts);
     let request = PreviewRequest {
@@ -97,7 +106,7 @@ fn preview(
         overlays: args.overlays,
     };
     let mut rasterizer = Rasterizer::new();
-    for (n, row) in &rows {
+    let mut render = |(n, row): &(usize, Row)| -> Result<LabelScene, AppError> {
         let label = renderer.scene(
             &loaded.template,
             row,
@@ -110,10 +119,29 @@ fn preview(
                 Issue::from_render(issue.clone(), row_tag(*n, rows.len()))
             );
         }
-        let drawn = draw_preview(&label, &loaded.template.media, request, &mut rasterizer)?;
+        Ok(label)
+    };
+    let write = |n: usize, drawn: DrawnPreview| {
         let png = encode_png(&drawn.image)?;
         let path = output.replace("{n}", &n.to_string());
-        std::fs::write(&path, png).map_err(|e| AppError::io(Path::new(&path), e))?;
+        std::fs::write(&path, png).map_err(|e| AppError::io(Path::new(&path), e))
+    };
+    match &sheets {
+        Some(sheets) => {
+            for (i, sheet) in sheets.sheets().iter().enumerate() {
+                let scene = |label: usize| Ok(render(&rows[label])?.scene);
+                write(i + 1, sheets.draw(sheet, scene, request, &mut rasterizer)?)?;
+            }
+        }
+        None => {
+            for row in &rows {
+                let label = render(row)?;
+                write(
+                    row.0,
+                    draw_preview(&label, media, request, &mut rasterizer)?,
+                )?;
+            }
+        }
     }
     Ok(())
 }

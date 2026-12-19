@@ -14,13 +14,11 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    AppError, Config, FinishAction, PageStatus, PrinterKind, PrinterStateFile, PtouchStatus,
-    Session, StatusReport, TapeChecks, TapeSource, UnsupportedModel, describe_page_size,
-    describe_spec, plan_page_job, tape_check,
+    AppError, Config, FinishAction, PageStatus, PaperMedia, PrinterKind, PrinterStateFile,
+    PtouchStatus, Session, StatusReport, TapeChecks, TapeSource, UnsupportedModel,
+    describe_page_size, describe_spec, plan_page_job, tape_check,
 };
-use stripsmith_model::{
-    Cassette, DeviceProfile, Media, PageMedia, TapeProduct, Template, device_profile,
-};
+use stripsmith_model::{Cassette, DeviceProfile, PaperSpec, TapeProduct, Template, device_profile};
 use stripsmith_printer::error::{Mm, describe_reasons};
 use stripsmith_printer::{PrinterState, ProbeResult};
 
@@ -29,7 +27,7 @@ use crate::state::{Editor, template_cassette};
 use crate::status_worker::{StatusUpdate, StatusWorker};
 use crate::task::Task;
 use crate::toasts::{self, Message, Toasts};
-use crate::{tape_legend, theme};
+use crate::{sheet_form, tape_legend, theme};
 
 /// Severity of the pill colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,11 +240,18 @@ fn switch_text(t: &Template, catalogue: &[TapeProduct]) -> String {
     }
 }
 
-/// Returns the template's media for the details popup: the target tape,
-/// or the page size and orientation.
+/// Returns the template's media for the details popup: the target tape, the
+/// size and orientation of the paper, and the labels of a label sheet.
 pub fn template_media_text(t: &Template) -> String {
-    if let Some(page) = t.media.as_page() {
-        return page_text(page);
+    if let Some(sheet) = t.media.as_label_sheet() {
+        return format!(
+            "{}, labels {}",
+            paper_text(&sheet.paper),
+            sheet_form::grid_text(sheet.grid())
+        );
+    }
+    if let Some(paper) = t.media.paper() {
+        return paper_text(paper);
     }
     match t.media.brother_tape() {
         Ok(tape) => describe_spec(&tape.cassette()),
@@ -255,13 +260,13 @@ pub fn template_media_text(t: &Template) -> String {
 }
 
 /// Returns `A4 portrait` or `100 × 150 mm landscape`.
-pub fn page_text(page: &PageMedia) -> String {
-    let shape = if page.width > page.height {
+pub fn paper_text(paper: &PaperSpec) -> String {
+    let shape = if paper.is_landscape() {
         "landscape"
     } else {
         "portrait"
     };
-    format!("{} {shape}", describe_page_size(page.width, page.height))
+    format!("{} {shape}", describe_page_size(paper.width, paper.height))
 }
 
 /// Evaluates a status update of a printer of `kind` for template `t`.
@@ -287,7 +292,7 @@ pub fn evaluate(
 }
 
 /// Evaluates the capabilities of a page printer for template `t`: its
-/// state, and whether it takes and holds the template's page.
+/// state, and whether it takes and holds the template's paper.
 fn evaluate_page(report: &PageStatus, t: &Template) -> Summary {
     let caps = match &report.capabilities {
         Ok(c) => c,
@@ -320,24 +325,17 @@ fn evaluate_page(report: &PageStatus, t: &Template) -> Summary {
     let paper_match = if state_level == Level::Error {
         PaperMatch::Unknown
     } else {
-        match &t.media {
-            Media::Page(page) => {
-                match plan_page_job(&report.target.name, page, caps, false, &mut warnings) {
-                    Ok(_) => PaperMatch::Match {
-                        paper: describe_page_size(page.width, page.height),
-                    },
-                    Err(e) if e.is_overridable() => PaperMatch::NotLoaded(e.to_string()),
-                    Err(e) => PaperMatch::Refused(e.to_string()),
-                }
-            }
-            other => PaperMatch::Refused(
-                AppError::Print(format!(
-                    "Unsupported {} media on page printer `{}`, expected page media",
-                    other.type_name(),
-                    report.target.name
-                ))
-                .to_string(),
-            ),
+        let name = &report.target.name;
+        let planned = PaperMedia::new(&t.media, name).and_then(|media| {
+            plan_page_job(name, media, caps, false, &mut warnings)?;
+            Ok(media.paper())
+        });
+        match planned {
+            Ok(paper) => PaperMatch::Match {
+                paper: describe_page_size(paper.width, paper.height),
+            },
+            Err(e) if e.is_overridable() => PaperMatch::NotLoaded(e.to_string()),
+            Err(e) => PaperMatch::Refused(e.to_string()),
         }
     };
     summary.level = match paper_match {

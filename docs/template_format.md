@@ -72,7 +72,7 @@ Absent keys take the default listed in the tables below.
 |-----|---------|---------|
 | `name` | required | Display name. |
 | `description` | `""` | Free text. |
-| `media` | required | Tape or label the template is designed for, see below. |
+| `media` | required | Tape, label, page or label sheet the template is designed for, see below. |
 | `fields` | `[]` | Inputs that `{{ name }}` placeholders refer to. |
 | `elements` | `[]` | Top-level elements in draw order. |
 
@@ -87,8 +87,10 @@ view, as for frames. Tape is orientation-neutral: `size` runs across the
 feed and `length` along it.
 
 Horizontal `tape` with system `brother_ptouch` renders for tape printers,
-and `page` renders for page printers. Other media parse, save and
-validate; validation reports them as unsupported (`unsupported_media`).
+and `page` renders for page printers. `label_sheet` renders as one label of
+the sheet and prints as whole sheets on page printers. Other media parse,
+save and validate; validation reports them as unsupported
+(`unsupported_media`).
 
 ### Tape
 
@@ -199,6 +201,67 @@ turned 90° clockwise on the sheet. A page has no material, system or
 enforcement keys; nothing is compared at print time. Validation requires
 positive sizes and margins smaller than the size.
 
+### Label sheet
+
+A sheet of white paper on a page printer, as for [Page](#page), with a grid
+of equal labels. The template designs one label, and each data row prints
+one label. A job fills every sheet from its first label: left to right,
+then down, in the design view. The editor's canvas and a preview of one data
+row show a single label; `stripsmith preview` and the `sheet` parameter of
+the MCP tool `render_preview` draw whole sheets. Labels on a
+sheet print at their size: a printer that does not let a job turn scaling
+off prints with a warning.
+
+A reference sheet shows whether the labels land on the sheet. It is one page
+on normal paper to hold against an unprinted label sheet: "Print reference
+sheet" in the editor's Media panel, `stripsmith reference-sheet`, or the MCP
+tool `print_reference_sheet`. It shows the borders of the labels, drawn on
+through the sheet margins as far as the printer prints, and in every label
+its number, its column and row, and a box 5 mm inside its edge. Labels with
+a side of 10 mm or less have no box, and text that does not fit at 4 pt is
+left out. The page prints with the paper, output, resolution and scaling of
+a label job, so an offset or scaling of the printer shows on it as on the
+labels.
+
+```json
+"media": {
+  "type": "label_sheet",
+  "width": 210,
+  "height": 297,
+  "columns": 3,
+  "rows": 8,
+  "gap": {"x": 2, "y": 0},
+  "sheet_margins": {"left": 7, "right": 7, "top": 12, "bottom": 13},
+  "label_margins": {"left": 2, "right": 2, "top": 1, "bottom": 1},
+  "resolution": 300,
+  "output": "vector"
+}
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `type` | required | `"label_sheet"`. |
+| `width` | required | Horizontal size of the sheet in the design view; larger than `height` for a landscape sheet. |
+| `height` | required | Vertical size of the sheet in the design view. |
+| `columns` | required | Labels across the width, at least 1. |
+| `rows` | required | Labels down the height, at least 1. |
+| `gap` | all `0` | Blank space between neighbouring labels: `x` between columns, `y` between rows. |
+| `sheet_margins` | all `0` | Space at the edges of the sheet outside the label area: `left`, `right`, `top`, `bottom`. |
+| `label_margins` | all `0` | Unused space inside every label: `left`, `right`, `top`, `bottom`. |
+| `resolution` | `300` | As for a page. |
+| `output` | `"vector"` | As for a page. |
+
+The size of a label follows from the other keys and is not stored. Per axis
+it is the size of the sheet minus both sheet margins and the gaps, divided
+by the number of labels; the usable area is the label minus its margins. In
+the example a label is (210 - 14 - 2 × 2) / 3 = 64 mm wide and
+(297 - 25) / 8 = 34 mm high, with a usable area of 60 × 32 mm.
+
+The orientation follows from the shape of the sheet, not of the label.
+Material, system and enforcement keys do not exist, as for a page.
+Validation requires positive sizes of the sheet, the label and the usable
+area, and margins and gaps of at least 0.
+
 ### Material
 
 | Key | Default | Values |
@@ -268,6 +331,7 @@ corner of the printable canvas:
 | Horizontal tape | `length` minus margins wide, `printable.size` high | End of the leading margin | Top of the printable band |
 | Vertical tape | `printable.size` wide, `length` minus margins high | Left of the printable band | End of the leading margin |
 | Label, page | `width` and `height` minus the margins | Inside the left margin | Inside the top margin |
+| Label sheet | Usable area of one label | Inside the left label margin | Inside the top label margin |
 
 A horizontal medium feeds left to right, a vertical one top to bottom. A
 child's position is relative to the top-left corner of its parent frame,

@@ -1,7 +1,7 @@
-//! Data panel: rows of field values with one column per template
-//! field and the label length of each row, CSV and JSON import, CSV
-//! export and a batch preview strip. A column header dragged onto the
-//! label adds a text bound to its field ([`crate::field_drag`]).
+//! Data panel: rows of field values with one column per template field and
+//! the label length, page or sheet position of each row, CSV and JSON
+//! import, CSV export and a batch preview strip. A column header dragged onto
+//! the label adds a text bound to its field ([`crate::field_drag`]).
 //!
 //! Rows are session data of the document in the shared workspace
 //! ([`DataRows`]), not part of the template, so MCP clients read and change
@@ -23,11 +23,12 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use serde_json::Value;
 use stripsmith_app::{DataRows, DocId, Row, import_rows, read_rows};
-use stripsmith_model::{Field, WhenMissing, missing_fields};
+use stripsmith_model::{Field, Media, WhenMissing, missing_fields};
 
 use crate::field_drag::FieldDrag;
 use crate::preview::{PreviewImage, Region};
 use crate::preview_worker::{Job, Reply, SceneKey, Slot};
+use crate::sheets::{self, Cells};
 use crate::state::Editor;
 use crate::theme::{self, IconButton};
 
@@ -166,12 +167,14 @@ pub fn row_hash(row: &Row) -> u64 {
 }
 
 /// Returns a hash of the values all `rows` bind, in order.
-pub fn rows_hash(rows: &[Row]) -> u64 {
+pub fn rows_hash<'a>(rows: impl IntoIterator<Item = &'a Row>) -> u64 {
     let mut h = DefaultHasher::new();
-    rows.len().hash(&mut h);
+    let mut count = 0_usize;
     for row in rows {
         row_hash(row).hash(&mut h);
+        count += 1;
     }
+    count.hash(&mut h);
     h.finish()
 }
 
@@ -487,8 +490,64 @@ fn column_hover(f: &Field) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// Last column of the table: where or how long each row prints.
+enum PrintColumn {
+    /// Label length.
+    Length,
+    /// Page number.
+    Page,
+    /// Cell on the label sheets.
+    Cell(Cells),
+}
+
+impl PrintColumn {
+    fn of(ctx: &egui::Context, media: &Media, rows: usize) -> Self {
+        match media {
+            Media::Tape(_) | Media::Label(_) => Self::Length,
+            Media::Page(_) => Self::Page,
+            Media::LabelSheet(sheet) => Self::Cell(sheets::cells(ctx, rows, sheet.grid())),
+        }
+    }
+
+    /// Returns the heading and its hover text.
+    fn heading(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Length => ("Length", "Label length with the row's values"),
+            Self::Page => ("Page", "Page number in the job; one page per row"),
+            Self::Cell(_) => (
+                "Position",
+                "Sheet and label the row prints on when all rows print; one label per row",
+            ),
+        }
+    }
+
+    /// Shows the entry of row `i`, whose label measured `length`; a warning
+    /// icon with the reason on hover when the row does not print.
+    fn show(
+        &self,
+        ui: &mut Ui,
+        i: usize,
+        length: Option<&Result<f64, String>>,
+        p: &theme::Palette,
+    ) {
+        match (self, length) {
+            (Self::Length, _) => length_cell(ui, length, p),
+            (Self::Page, Some(Err(e))) => warning_cell(ui, LENGTH_WIDTH, e, p),
+            (Self::Page, _) => page_cell(ui, i + 1, p),
+            (Self::Cell(_), Some(Err(e))) => warning_cell(ui, POSITION_WIDTH, e, p),
+            (Self::Cell(cells), _) => match cells.as_ref() {
+                Ok(cells) => {
+                    let position = cells.get(i).map(sheets::cell_text).unwrap_or_default();
+                    position_cell(ui, &position, p);
+                }
+                Err(e) => warning_cell(ui, POSITION_WIDTH, e, p),
+            },
+        }
+    }
+}
+
 fn table(ui: &mut Ui, editor: &mut Editor) {
-    let pages = editor.template().media.as_page().is_some();
+    let print_column = PrintColumn::of(ui.ctx(), &editor.template().media, editor.rows().count());
     let p = theme::current(ui);
     let fields = editor.template().fields.clone();
     if fields.is_empty() {
@@ -527,11 +586,7 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                         }
                     }
-                    let (heading, hover) = if pages {
-                        ("Page", "Page number in the job; one page per row")
-                    } else {
-                        ("Length", "Label length with the row's values")
-                    };
+                    let (heading, hover) = print_column.heading();
                     ui.label(
                         RichText::new(heading)
                             .family(theme::semibold())
@@ -591,12 +646,7 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
                                 edits.push((i, &f.name, value));
                             }
                         }
-                        let length = editor.row_length(i);
-                        if pages {
-                            page_cell(ui, i + 1, length, &p);
-                        } else {
-                            length_cell(ui, length, &p);
-                        }
+                        print_column.show(ui, i, editor.row_length(i), &p);
                         ui.end_row();
                     }
                 });
@@ -611,6 +661,8 @@ fn table(ui: &mut Ui, editor: &mut Editor) {
 
 /// Width of the length column, points.
 const LENGTH_WIDTH: f32 = 64.0;
+/// Width of the sheet position column, points.
+const POSITION_WIDTH: f32 = 180.0;
 
 /// Shows the label length of a row, or a warning icon with the reason it
 /// has none on hover.
@@ -623,38 +675,38 @@ fn length_cell(ui: &mut Ui, length: Option<&Result<f64, String>>, p: &theme::Pal
                 egui::Label::new(RichText::new(format!("{mm:.1} mm")).color(p.text_weak)),
             );
         }
-        Some(Err(e)) => {
-            ui.add_sized(
-                size,
-                egui::Label::new(RichText::new(icon::WARNING).color(p.warn)),
-            )
-            .on_hover_text(e);
-        }
+        Some(Err(e)) => warning_cell(ui, LENGTH_WIDTH, e, p),
         None => {
             ui.add_sized(size, egui::Label::new(""));
         }
     }
 }
 
-/// Shows the page number of a row on a page template, or a warning icon
-/// with the reason it does not print on hover.
-fn page_cell(ui: &mut Ui, page: usize, length: Option<&Result<f64, String>>, p: &theme::Palette) {
-    let size = [LENGTH_WIDTH, 24.0];
-    match length {
-        Some(Err(e)) => {
-            ui.add_sized(
-                size,
-                egui::Label::new(RichText::new(icon::WARNING).color(p.warn)),
-            )
-            .on_hover_text(e);
-        }
-        _ => {
-            ui.add_sized(
-                size,
-                egui::Label::new(RichText::new(format!("{page}")).color(p.text_weak)),
-            );
-        }
-    }
+/// Shows a warning icon with `reason` on hover in a cell of `width` points.
+fn warning_cell(ui: &mut Ui, width: f32, reason: &str, p: &theme::Palette) {
+    ui.add_sized(
+        [width, 24.0],
+        egui::Label::new(RichText::new(icon::WARNING).color(p.warn)),
+    )
+    .on_hover_text(reason);
+}
+
+/// Shows the number of the page a row prints.
+fn page_cell(ui: &mut Ui, page: usize, p: &theme::Palette) {
+    ui.add_sized(
+        [LENGTH_WIDTH, 24.0],
+        egui::Label::new(RichText::new(format!("{page}")).color(p.text_weak)),
+    );
+}
+
+/// Shows the sheet, column and row a label prints at, aligned at the start:
+/// the words form columns over the rows.
+fn position_cell(ui: &mut Ui, position: &str, p: &theme::Palette) {
+    let size = vec2(POSITION_WIDTH, 24.0);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(size);
+        ui.label(RichText::new(position).color(p.text_weak));
+    });
 }
 
 /// Shows small previews of all rows; only visible ones render, cached

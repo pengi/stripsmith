@@ -4564,6 +4564,7 @@ dependencies = [
  "directories",
  "image",
  "mdns-sd",
+ "miniz_oxide 0.9.1",
  "schemars",
  "serde",
  "serde_json",

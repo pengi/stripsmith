@@ -8,11 +8,12 @@ use std::process::Command;
 
 use image::{Rgba, RgbaImage};
 use serde_json::{Map, Value, json};
-use stripsmith_model::Template;
+use stripsmith_model::{Bitmap, Media, Orientation, Template};
 use stripsmith_render::pdf::{self, Paper};
+use stripsmith_render::raster::INK_THRESHOLD;
 use stripsmith_render::{
-    LabelGeometry, MemoryResources, RasterMode, RasterScale, Rasterizer, RenderIssueCode,
-    RenderTarget, Renderer, RendererOptions, Scene, encode_png,
+    FillFromStart, LabelGeometry, MemoryResources, RasterMode, RasterScale, Rasterizer,
+    RenderIssueCode, RenderTarget, Renderer, RendererOptions, Scene, SheetLayout, encode_png,
 };
 
 const PDFTOPPM: &str = "/usr/bin/pdftoppm";
@@ -282,17 +283,42 @@ struct Diff {
     mean_abs: f64,
 }
 
-/// Writes `scenes` as a PDF on `paper`, renders each page with
-/// `pdftoppm` at `dpi` and compares it with the expected sheet.
+/// Returns the size of `paper` in dots.
+fn paper_dots(paper: Paper, dpi: u32) -> (usize, usize) {
+    let dots = |mm: f64| (mm / 25.4 * f64::from(dpi)).round() as usize;
+    (dots(paper.width_mm), dots(paper.height_mm))
+}
+
+/// Writes `scenes` as a PDF on `paper` and compares each page with the
+/// expected sheet.
 fn compare(name: &str, scenes: &[Scene], paper: Paper, dpi: u32) -> Vec<Diff> {
+    let (w, h) = paper_dots(paper, dpi);
+    let expected: Vec<_> = scenes.iter().map(|s| expected_sheet(s, w, h)).collect();
+    compare_document(
+        name,
+        &pdf::write(scenes, paper).unwrap(),
+        &expected,
+        paper,
+        dpi,
+    )
+}
+
+/// Renders each page of `doc` with `pdftoppm` at `dpi` and compares it with
+/// its `expected` ink on `paper`.
+fn compare_document(
+    name: &str,
+    doc: &[u8],
+    expected: &[Vec<u8>],
+    paper: Paper,
+    dpi: u32,
+) -> Vec<Diff> {
     let dir = std::env::temp_dir().join(format!(
         "stripsmith-pdf-raster-{}-{name}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let doc = pdf::write(scenes, paper).unwrap();
     let file = dir.join("doc.pdf");
-    std::fs::write(&file, &doc).unwrap();
+    std::fs::write(&file, doc).unwrap();
     let status = Command::new(PDFTOPPM)
         .args([
             "-r",
@@ -308,10 +334,9 @@ fn compare(name: &str, scenes: &[Scene], paper: Paper, dpi: u32) -> Vec<Diff> {
         .status()
         .unwrap();
     assert!(status.success());
-    let sheet_w = (paper.width_mm / 25.4 * f64::from(dpi)).round() as usize;
-    let sheet_h = (paper.height_mm / 25.4 * f64::from(dpi)).round() as usize;
+    let (sheet_w, sheet_h) = paper_dots(paper, dpi);
     let mut out = Vec::new();
-    for (n, scene) in scenes.iter().enumerate() {
+    for (n, expected) in expected.iter().enumerate() {
         let pages: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -335,7 +360,6 @@ fn compare(name: &str, scenes: &[Scene], paper: Paper, dpi: u32) -> Vec<Diff> {
             w.abs_diff(sheet_w) <= 1 && h.abs_diff(sheet_h) <= 1,
             "{name}: page {w}x{h}, sheet {sheet_w}x{sheet_h}"
         );
-        let expected = expected_sheet(scene, sheet_w, sheet_h);
         if std::env::var_os("PDF_RASTER_KEEP").is_some() {
             let mut pgm = format!("P5\n{sheet_w} {sheet_h}\n255\n").into_bytes();
             pgm.extend(expected.iter().map(|v| 255 - v));
@@ -459,6 +483,173 @@ fn centred_on_near_paper_with_two_pages() {
         },
         200,
     );
+}
+
+/// Returns the design of one label: text, code and shapes inside, and a
+/// frame across the right and bottom label margins.
+fn label_elements() -> Vec<Value> {
+    vec![
+        text("name", 0.0, 0.0, 26.0, 8.0, "{{ name }}", json!({})),
+        text(
+            "turned",
+            34.0,
+            0.0,
+            6.0,
+            20.0,
+            "{{ name }}",
+            json!({"rotation": 90}),
+        ),
+        element(
+            "qr",
+            0.0,
+            9.0,
+            15.0,
+            15.0,
+            json!({"type": "qr", "data": "https://example.com/{{ name }}"}),
+        ),
+        element(
+            "stroke",
+            17.0,
+            9.0,
+            15.0,
+            11.0,
+            json!({"type": "frame", "stroke": {"width": 0.5}, "corner_radius": 2}),
+        ),
+        element(
+            "bleed",
+            20.0,
+            25.0,
+            100.0,
+            100.0,
+            json!({"type": "frame", "fill": true}),
+        ),
+    ]
+}
+
+/// Compares the PDF of a label sheet with its composed bitmaps, and both
+/// with the smooth raster of every label placed here from the corners in
+/// mm. Two sheets of 2 × 3 labels (turned: 3 × 2), the last one partly
+/// filled, on paper 0.4 mm off.
+fn compare_label_sheets(name: &str, turned: bool) {
+    let dpi = 300;
+    let mut t: Template = serde_json::from_value(json!({
+        "name": "sheet",
+        "media": {"type": "label_sheet", "width": 100, "height": 130, "columns": 2, "rows": 3,
+                  "gap": {"x": 2, "y": 3},
+                  "sheet_margins": {"left": 4, "right": 5, "top": 6, "bottom": 7},
+                  "label_margins": {"left": 2, "right": 1.5, "top": 1, "bottom": 2.5}},
+        "fields": [{"name": "name"}],
+        "elements": label_elements()
+    }))
+    .unwrap();
+    if turned {
+        let sheet = t.media.as_label_sheet().unwrap().turned();
+        t.media = Media::LabelSheet(sheet);
+    }
+    let media = t.media.as_label_sheet().unwrap().clone();
+    let res = resources();
+    let mut renderer = Renderer::new(RendererOptions {
+        system_fonts: false,
+    });
+    let names = ["Ada", "Bo", "Cleo", "Dag", "Eva", "Finn", "Gro", "Hal"];
+    let scenes: Vec<Scene> = names
+        .iter()
+        .map(|n| {
+            let row = Map::from_iter([("name".to_owned(), json!(n))]);
+            renderer
+                .scene(&t, &row, RenderTarget::Page { dpi }, &res)
+                .unwrap()
+                .scene
+        })
+        .collect();
+    let layout = SheetLayout::new(&media, dpi).unwrap();
+    let pages: Vec<_> = layout
+        .compose(names.len(), &FillFromStart)
+        .unwrap()
+        .iter()
+        .map(|s| layout.page(s, |i| &scenes[i]).unwrap())
+        .collect();
+    assert_eq!(pages.len(), 2);
+
+    let paper = Paper {
+        width_mm: 100.4,
+        height_mm: 129.6,
+    };
+    let (w, h) = paper_dots(paper, dpi);
+    let dots = |mm: f64| (mm / 25.4 * f64::from(dpi)).round() as usize;
+    let (sheet_w, sheet_h) = (dots(media.paper.width), dots(media.paper.height));
+    let (pins, lines) = match turned {
+        false => (sheet_w, sheet_h),
+        true => (sheet_h, sheet_w),
+    };
+    // Whole-dot centring of the whole sheet.
+    let dp = (w as isize - pins as isize) / 2;
+    let dl = (h as isize - lines as isize) / 2;
+    let mut rasterizer = Rasterizer::new();
+    let mut expected = vec![vec![0u8; w * h]; 2];
+    for (i, scene) in scenes.iter().enumerate() {
+        let LabelGeometry::Page(g) = scene.geometry() else {
+            panic!("page scene expected");
+        };
+        let feed = if turned {
+            Orientation::Horizontal
+        } else {
+            Orientation::Vertical
+        };
+        assert_eq!(g.orientation, feed);
+        let cov = rasterizer
+            .rasterize_as(scene, RasterScale::DESIGN, None, RasterMode::Smooth)
+            .unwrap();
+        let columns = media.columns.get() as usize;
+        let (column, row) = (i % 6 % columns, i % 6 / columns);
+        let corner = media.cell_corner(column as u32, row as u32).unwrap();
+        let (x0, y0, x1, y1) = g.content_dots();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (sx, sy) = (dots(corner.x) + x, dots(corner.y) + y);
+                let (line, pin) = if turned {
+                    (sx, sheet_h - 1 - sy)
+                } else {
+                    (sy, sx)
+                };
+                let (line, pin) = (line as isize + dl, pin as isize + dp);
+                if (0..h as isize).contains(&line) && (0..w as isize).contains(&pin) {
+                    expected[i / 6][line as usize * w + pin as usize] = cov.get(x, y);
+                }
+            }
+        }
+    }
+    let doc = pdf::write_pages(&pages, paper).unwrap();
+    compare_document(name, &doc, &expected, paper, dpi);
+
+    for (page, expected) in pages.iter().zip(&expected) {
+        let bitmap: Bitmap = page.bitmap(&mut rasterizer).unwrap();
+        assert_eq!((bitmap.width(), bitmap.length()), (pins, lines));
+        let differing = (0..h)
+            .flat_map(|line| (0..w).map(move |pin| (line, pin)))
+            .filter(|&(line, pin)| {
+                let at = |v: usize, d: isize| v.checked_add_signed(-d).unwrap_or(usize::MAX);
+                let ink = bitmap.get(at(line, dl), at(pin, dp));
+                ink != (expected[line * w + pin] >= INK_THRESHOLD)
+            })
+            .count();
+        assert_eq!(differing, 0, "{name}: bitmap differs from raster");
+    }
+}
+
+#[test]
+fn label_sheets_match_raster() {
+    if have_pdftoppm() {
+        compare_label_sheets("label-sheet", false);
+    }
+}
+
+/// A landscape sheet turns as a whole, its labels with it.
+#[test]
+fn landscape_label_sheets_match_raster() {
+    if have_pdftoppm() {
+        compare_label_sheets("label-sheet-landscape", true);
+    }
 }
 
 /// Variable font at an intermediate weight: the outline must follow the

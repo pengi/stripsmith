@@ -50,7 +50,7 @@ Units are mm. x runs along the tape, y across it, from the top-left of the print
 
 ## Tools
 
-Documents: `open_template {path}`, `new_template {size, resolution?, name?}`,
+Documents: `open_template {path}`, `new_template {size | page_size | label_sheet, resolution?, name?}`,
 `save_template {doc, path?}`, `close_template {doc}`, `list_documents`,
 `list_templates {dir}`, `get_template {doc}`, `get_schema {which}`
 (`template` or `command`). `open_template` returns a document of the same
@@ -69,6 +69,26 @@ template for an ordinary page printer: `page_size` is a common name
 margins at 300 dpi (`resolution` 72 to 1200) with `output` `vector` (a PDF
 of outlines) instead of `raster`, and `layout` is the area inside the
 margins; `update_media` with `output` changes it later. `update_media` with `type` `page` converts a template.
+
+`new_template {label_sheet, resolution?, output?}` creates a template for one
+label of a sheet of equal labels on a page printer. `label_sheet` holds
+`page_size` (as above), `landscape?`, `columns?`, `rows?`, `gap? {x, y}`,
+`sheet_margins?` and `label_margins?` (`{left, right, top, bottom}`), in mm and
+in the design view after `landscape`. Defaults: 3 × 8 labels (8 × 3 in
+landscape), no gap, no sheet margins, 5 mm label margins; a side left out of
+given margins is 0. `layout` is the area inside the margins of one label.
+`size`, `page_size` and `label_sheet` exclude each other, and the top-level
+`landscape` applies to `page_size` only.
+
+```json
+{"label_sheet": {"page_size": "A4", "columns": 2, "rows": 7, "gap": {"x": 2.5},
+                 "sheet_margins": {"left": 5, "right": 5, "top": 15, "bottom": 15}}}
+```
+
+`update_media` changes single keys of a label sheet, e.g. `{"columns": 4}` or
+`{"label_margins": {"top": 2}}`; a change between `page` and `label_sheet`
+starts from the defaults of the new type and needs its required keys (see
+[docs/commands.md](../../docs/commands.md#other-commands)).
 
 Editing: `apply_commands {doc, commands, label?, expected_revision?, row?}`
 (one undo step, all or nothing). `get_schema command` lists the commands
@@ -126,12 +146,14 @@ Tapes: `list_tape_products {search?}` lists cassettes by order code
 (built-in P-touch tape list plus `tapes.toml` in the configuration
 directory); read-only, no printer contact. Pages: `list_page_sizes` lists
 the common page sizes (name, PWG media name, size in mm) for
-`new_template`; read-only, no printer contact.
+`new_template`; read-only, no printer contact. `use_printer_paper` (below)
+sets the paper of a page printer.
 
-Output: `render_preview {doc, data?, scale?, pixels_per_mm?, mode?, overlays?}`
+Output: `render_preview {doc, data? | sheet?, scale?, pixels_per_mm?, mode?, overlays?}`
 returns a PNG image. `scale` is the preview pixels per printer dot, above 0
 and at most 32; it defaults to 4 for tape, which shows printer dots, and for
-a page to the scale that renders its long side at 2000 pixels.
+a page, a label of a sheet or a whole sheet to the scale that renders its
+long side at 2000 pixels, at most 1.
 `pixels_per_mm` sets the size per mm instead (A4 at 4 gives about
 840 × 1188 pixels), with the limit of scale 32 on the media's grid; giving
 both is an error. `mode` chooses what the image shows: `dots` draws printer
@@ -153,6 +175,22 @@ drawing and returns its `length` and the resolved boxes of every element
 printable area), or `error` for a row that cannot render. Hugged text and
 QR codes, and auto-layout frames, change bounds and length per row.
 
+Whole label sheets: `sheet {rows?, number?}` shows sheet `number` (from 1,
+default 1) of a `label_sheet` document with one label per row in the places
+they print in; without `rows`, one label with field defaults.
+
+```json
+{"doc": "doc-1", "sheet": {"rows": [{"name": "Ada"}, {"name": "Grace"}], "number": 1}}
+```
+
+The JSON block then has `sheet` (the number), `sheets` (how many the rows
+fill), `labels` (on all sheets), `rows` (the 1-based numbers of the rows on
+this sheet), `length`, `width_px`, `height_px`, `mode`, the `issues` of the
+rows on this sheet and the `layout` of one label; `measure_labels` has the
+element boxes per row. `overlays` outlines every label of the sheet, used or
+not, in place of the marks inside a label. `data` together with `sheet`,
+`sheet` on other media and a number above `sheets` are errors.
+
 Missing values: a field with `when_missing` `required` has no value when the
 row lacks it, or holds `null` or blank text. `render_preview` still draws the
 label: text shows the placeholder (`{{ name }}`), codes and images stay
@@ -165,7 +203,7 @@ whole job, with the issues and their rows, before anything is sent.
 
 Every tool has a `title`. `open_template`, `new_template`,
 `get_template`, `apply_commands`, `show_in_editor`, `get_data_rows`,
-`set_data_rows`, `show_data_row`, `list_documents`, `list_fonts`, `list_tape_products`, `list_page_sizes`, `validate` and `measure_labels` declare an
+`set_data_rows`, `show_data_row`, `list_documents`, `list_fonts`, `list_tape_products`, `list_page_sizes`, `use_printer_paper`, `validate` and `measure_labels` declare an
 `outputSchema` and return `structuredContent` besides the JSON text.
 `render_preview` returns content only: some clients show only `structuredContent` when present, which would
 drop the image.
@@ -180,10 +218,12 @@ tape_color?, text_color?}` (fallback when no status block is served),
 `use_loaded_tape {doc, printer?, scale?}` (probes the printer, then sets
 the loaded tape and the printer's resolution on the document in one undo
 step; refuses unconfirmed colours: call `set_loaded_tape` first),
+`use_printer_paper {doc, printer?, expected_revision?}` (see below),
 `start_session`,
 `print_labels {doc, rows?, printer?, full_cut?, allow_tape_mismatch?,
 finish?}`, `finish_session {printer?, defer?}`, `print_auto {doc, rows?,
-printer?, allow_tape_mismatch?}`. In a session each job leaves its last
+printer?, allow_tape_mismatch?}`, `print_reference_sheet {doc, printer?,
+allow_media_mismatch?}` (see below). In a session each job leaves its last
 label in the printer for the next job; `print_labels` with `finish` true
 ends the job with a feed and cut and ends the session, with no extra blank
 piece (`job.ended_session` holds the final counters). `finish_session`
@@ -195,17 +235,45 @@ client sets only after asking the user.
 
 Page printers (`ipp://` URIs; see the main README) print through
 `print_labels` or `print_auto` without a session: one page per data row,
-one job, and the result's `job` reports `pages`, `media` (PWG paper name),
+or label sheets with one label per data row, as one job. The result's `job`
+reports `pages` (printed pages or sheets), `labels` (label sheets only),
+`media` (PWG paper name),
 `output` (`vector` or `raster`), `dpi` (the design grid for `vector`), `format`, `state` and `reasons`. A template whose paper size the
 printer does not report as loaded refuses (`[media mismatch]`) unless
 `allow_media_mismatch` is true, which the client sets only after asking the
 user. `start_session`, `finish_session`, `use_loaded_tape` and `finish` of
 `print_labels` refuse page printers.
 
+`print_reference_sheet` is "Print reference sheet" of the editor for
+`label_sheet` documents. It prints one page on normal paper, which the user
+holds against an unprinted label sheet: label borders, and in every label
+its number, its column and row, and a box 5 mm inside its edge. The page
+prints with the paper, output, resolution and scaling of a label job, with
+the same refusal of unloaded paper, and ignores the data rows. The result
+holds `notes` and `job` as for a page job of `print_labels`.
+
+`use_printer_paper` is "Paper from printer" of the editor for `page` and
+`label_sheet` documents. It reads the supported paper from the page printer
+and prints nothing. It takes the printer's paper of the document's size
+(either orientation, within 0.5 mm; paper with margins before borderless
+paper), else the printer's default paper, and keeps the orientation,
+`resolution` and `output`. A page gets the printer's margins. A label sheet
+keeps its grid, gap and sheet margins, and its `label_margins` become, per
+side, the part of the printer's margin that the sheet margin does not cover.
+The change is one undo step, `AI: Paper from printer`. The result holds the
+`paper` taken (as in `supported_media` of `printer_status`), `changed`,
+`media`, `previous_media`, `layout`, `issues` and `revision`. Tape and label
+media, P-touch printers and label sheets whose labels would keep no usable
+area are refused.
+
+```json
+{"doc": "editor", "printer": "ipp://localhost:631/printers/office", "expected_revision": 12}
+```
+
 Failures are tool errors with text `[code]: message`, e.g.
 `[workspace error]: Unknown document `doc-9``. Warnings that arose before
-a failure of `print_labels`, `print_auto`, `set_loaded_tape`,
-`start_session` or `finish_session` follow the error, one per line, as the
+a failure of `print_labels`, `print_auto`, `print_reference_sheet`,
+`set_loaded_tape`, `start_session` or `finish_session` follow the error, one per line, as the
 CLI prints them.
 
 ## Embedding

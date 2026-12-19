@@ -180,7 +180,7 @@ mod tests {
             let media = Media::Page(page.clone());
             assert_eq!(Look::for_screen(&media, scale), Look::Smooth { scale });
         }
-        page.output = PageOutput::Raster;
+        page.paper.output = PageOutput::Raster;
         let media = Media::Page(page);
         assert_eq!(Look::for_screen(&media, 1.0), Look::Dots);
         assert_eq!(Look::for_screen(&media, 0.4), Look::Smooth { scale: 0.4 });

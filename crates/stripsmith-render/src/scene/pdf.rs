@@ -1,5 +1,5 @@
 //! Vector backend: writes page scenes as a PDF document (ISO 32000-1), one
-//! page per scene.
+//! page per [`ScenePage`].
 //!
 //! # Placement
 //!
@@ -7,11 +7,11 @@
 //!
 //! - The sheet is the printer's paper, portrait. A landscape design lies
 //!   turned 90° clockwise on it, as [`PageGeometry::to_feed`] maps it.
-//! - The design is centred on the sheet in whole design dots, as the page
+//! - The page is centred on the sheet in whole design dots, as the page
 //!   job centres the bitmap on paper that differs from the template's page
-//!   by up to 0.5 mm.
-//! - Ink outside the template's margins is clipped, as the page bitmap
-//!   clips it ([`PageGeometry::content_dots`]).
+//!   by up to 0.5 mm. The scenes of a page move together.
+//! - Ink outside the margins of a scene is clipped, as its bitmap clips it
+//!   ([`PageGeometry::content_dots`]).
 //! - Group boxes, rotations and content coordinates are those of the
 //!   rasterizer; one design dot is `72 / dpi` points.
 //!
@@ -43,10 +43,12 @@ use swash::scale::image::Content as ImageContent;
 use swash::zeno::{Command, PathData, Point as ZenoPoint};
 
 use super::rasterize::{GlyphKey, fake_italic, glyph_offset, glyph_scaler, render_glyph};
-use super::{GlyphRun, Group, ImageItem, Item, Modules, PathItem, PathPaint, Scene};
+use super::{
+    DotPoint, GlyphRun, Group, ImageItem, Item, Modules, PathItem, PathPaint, Scene, ScenePage,
+};
 use crate::issue::RenderError;
 use crate::raster::DotBounds;
-use crate::{LabelGeometry, MAX_CONTENT_DOTS, PageGeometry, picture};
+use crate::{MAX_CONTENT_DOTS, PageGeometry, picture};
 
 /// zlib compression level of the streams.
 const LEVEL: u8 = 6;
@@ -69,7 +71,18 @@ impl Paper {
 /// Fails for tape scenes, no scenes, a sheet without area, and with
 /// [`RenderError::MissingValue`] for a scene that shows stand-ins.
 pub fn write(scenes: &[Scene], paper: Paper) -> Result<Vec<u8>, RenderError> {
-    if scenes.is_empty() {
+    let pages = scenes
+        .iter()
+        .map(ScenePage::plain)
+        .collect::<Result<Vec<_>, _>>()?;
+    write_pages(&pages, paper)
+}
+
+/// Writes `pages` as a PDF document on `paper`. The pages share glyph
+/// outlines. Fails for no pages, a sheet without area, and with
+/// [`RenderError::MissingValue`] for a scene that shows stand-ins.
+pub fn write_pages(pages: &[ScenePage<'_>], paper: Paper) -> Result<Vec<u8>, RenderError> {
+    if pages.is_empty() {
         return Err(RenderError::MissingPages);
     }
     if !(paper.width_mm > 0.0 && paper.height_mm > 0.0)
@@ -81,19 +94,13 @@ pub fn write(scenes: &[Scene], paper: Paper) -> Result<Vec<u8>, RenderError> {
             height_mm: paper.height_mm,
         });
     }
-    let pages = scenes
-        .iter()
-        .map(|s| match s.geometry() {
-            LabelGeometry::Page(g) => s.check_complete().map(|()| (s, g)),
-            LabelGeometry::Tape(_) => Err(RenderError::TapeSceneInPdf),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    pages.iter().try_for_each(ScenePage::check_complete)?;
     let mut w = Writer::new();
     let catalog = w.doc.alloc();
     let tree = w.doc.alloc();
     let mut kids = Vec::with_capacity(pages.len());
-    for (scene, geometry) in pages {
-        kids.push(w.page(scene, geometry, paper, tree));
+    for page in pages {
+        kids.push(w.page(page, paper, tree));
     }
     w.doc
         .dict(catalog, &format!("<< /Type /Catalog /Pages {tree} 0 R >>"));
@@ -138,6 +145,13 @@ fn page_matrix(g: &PageGeometry, paper: Paper) -> Matrix {
             [0.0, -k, -k, 0.0, k * (h + dp), sheet_h - k * dl]
         }
     }
+}
+
+/// Returns `m` for coordinates that count from `origin`.
+fn moved(m: &Matrix, origin: DotPoint) -> Matrix {
+    let (x, y) = (origin.x as f64, origin.y as f64);
+    let [a, b, c, d, e, f] = *m;
+    [a, b, c, d, a * x + c * y + e, b * x + d * y + f]
 }
 
 /// Returns the matrix from a group's content dots to design dots: the
@@ -330,19 +344,22 @@ impl Writer {
         }
     }
 
-    /// Writes the page of `scene` and returns its object id.
-    fn page(&mut self, scene: &Scene, g: &PageGeometry, paper: Paper, tree: usize) -> usize {
+    /// Writes `page` and returns its object id.
+    fn page(&mut self, page: &ScenePage<'_>, paper: Paper, tree: usize) -> usize {
         let mut c = Content::default();
         let mut used = Used::new();
-        c.0.push_str("q\n");
-        c.transform(&page_matrix(g, paper));
-        let (x0, y0, x1, y1) = g.content_dots();
-        c.rect(x0 as f64, y0 as f64, x1 as f64, y1 as f64, "re W n");
-        c.0.push_str("0 g\n");
-        for group in scene.groups() {
-            self.group(group, &mut c, &mut used);
+        let matrix = page_matrix(page.geometry(), paper);
+        for placed in page.scenes() {
+            c.0.push_str("q\n");
+            c.transform(&moved(&matrix, placed.corner));
+            let (x0, y0, x1, y1) = placed.clip(page.geometry());
+            c.rect(x0 as f64, y0 as f64, x1 as f64, y1 as f64, "re W n");
+            c.0.push_str("0 g\n");
+            for group in placed.scene.groups() {
+                self.group(group, &mut c, &mut used);
+            }
+            c.0.push_str("Q\n");
         }
-        c.0.push_str("Q\n");
         let content = self.doc.alloc();
         self.doc.stream(content, "", c.0.as_bytes());
         let mut resources = String::from("<< /XObject << ");
@@ -697,6 +714,7 @@ fn draw_modules(modules: &Modules, c: &mut Content) {
 mod tests {
     use super::*;
     use crate::scene::{ContentRect, GroupContent, Modules as ModuleRects};
+    use crate::{LabelGeometry, PageArea};
     use stripsmith_model::Padding;
 
     fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -712,6 +730,7 @@ mod tests {
             margins: Padding::uniform(2.0),
             orientation: Orientation::Horizontal,
             dpi: 100,
+            area: PageArea::Page,
         });
         let group = Group {
             element_id: "square".to_owned(),
@@ -797,7 +816,7 @@ mod tests {
         let tape = crate::scene::tests::tape_scene(&crate::scene::tests::mixed_tape()).scene;
         assert_eq!(
             write(&[tape], paper).unwrap_err().to_string(),
-            "[render error]: Unsupported tape scene in PDF output, expected page scene"
+            "[render error]: Unsupported tape scene on page, expected page scene"
         );
     }
 
@@ -831,6 +850,7 @@ mod tests {
                 margins: Padding::uniform(5.0),
                 orientation: Orientation::Vertical,
                 dpi,
+                area: PageArea::Page,
             };
             let mut c = Content::default();
             c.transform(&page_matrix(&g, paper));

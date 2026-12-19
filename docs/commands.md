@@ -133,6 +133,34 @@ Media (see [template_format.md](template_format.md#media)):
 {"op": "update_media", "properties": {"length": {"mode": "auto", "min": 30}}}
 ```
 
+On `page` and `label_sheet` media, a patch changes only the keys it names,
+down to one side of the margins:
+
+```json
+{"op": "update_media", "properties": {"columns": 4}}
+{"op": "update_media", "properties": {"label_margins": {"top": 2}, "gap": {"x": 1.5}}}
+```
+
+A change between `page` and `label_sheet` is a change of `type`: the patch
+holds `width` and `height`, for a label sheet also `columns` and `rows`, and
+the keys it leaves out (`resolution`, `output`, margins) take their defaults,
+not the values of the old media.
+
+```json
+{"op": "update_media", "properties":
+ {"type": "label_sheet", "width": 210, "height": 297, "columns": 3, "rows": 8}}
+```
+
+The orientation follows from `width` and `height`. A patch that swaps them
+leaves the other keys as they are in the design view. To turn the paper with
+everything on it, the patch also swaps `columns` and `rows`, and `gap.x` and
+`gap.y`, and moves each margin along: from portrait to landscape, `top`
+becomes `left`, `right` becomes `top`, `bottom` becomes `right` and `left`
+becomes `bottom`.
+
+The MCP tool `use_printer_paper` and `Workspace::use_printer_paper` set the
+paper size and margins a page printer reports, as one `set_media` step.
+
 Template: `rename_template` (`name`), `describe_template` (`description`),
 `replace_template` (`template`).
 

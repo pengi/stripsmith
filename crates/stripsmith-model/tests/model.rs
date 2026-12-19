@@ -1433,6 +1433,155 @@ fn page_media_validation() {
     );
 }
 
+/// A label sheet validates its own dimensions and the usable area of one
+/// label.
+#[test]
+fn label_sheet_validation() {
+    let p = pt_p750w();
+    let messages = |media: Value| -> Vec<String> {
+        let mut t = sample();
+        t.elements.clear();
+        t.media = serde_json::from_value(media).unwrap();
+        validate(&t, &p, None)
+            .into_iter()
+            .map(|i| i.message)
+            .collect()
+    };
+    assert_eq!(
+        messages(json!({"type": "label_sheet", "width": 210, "height": 297,
+            "columns": 3, "rows": 8, "label_margins": {"left": 5, "right": 5}})),
+        [""; 0]
+    );
+    assert_eq!(
+        messages(json!({"type": "label_sheet", "width": 0, "height": 100,
+            "columns": 2, "rows": 3, "gap": {"y": 45},
+            "sheet_margins": {"top": 10}})),
+        [
+            "Invalid media width 0 mm, expected positive",
+            "Invalid media sheet margins and gaps across height: 100 mm, expected less than 100 mm",
+        ]
+    );
+    assert_eq!(
+        messages(json!({"type": "label_sheet", "width": 100, "height": 100,
+            "columns": 2, "rows": 1, "gap": {"x": -2, "y": -1},
+            "sheet_margins": {"left": -3}, "label_margins": {"top": 50, "bottom": 60, "right": -4}})),
+        [
+            "Invalid media label margins across height: 110 mm, expected less than label height 100 mm",
+            "Invalid media horizontal gap -2 mm, expected non-negative",
+            "Invalid media vertical gap -1 mm, expected non-negative",
+            "Invalid media sheet margin -3 mm, expected non-negative",
+            "Invalid media label margin -4 mm, expected non-negative",
+        ]
+    );
+
+    // The usable area of one label bounds stored boxes.
+    let mut far = sample();
+    far.media = serde_json::from_value(json!({"type": "label_sheet",
+        "width": 210, "height": 297, "columns": 1, "rows": 2}))
+    .unwrap();
+    far.elements[0].position = Point::new(0.0, 140.0);
+    let issues = validate(&far, &p, None);
+    assert_eq!(codes(&issues), [IssueCode::OutsidePrintableArea]);
+}
+
+#[test]
+fn update_media_of_label_sheets() {
+    let mut t = sample();
+    let original = t.clone();
+    let inverse = update_media(
+        &mut t,
+        json!({"type": "page", "width": 210, "height": 297, "resolution": 600}),
+    );
+    inverse.apply(&mut t).unwrap();
+    assert_eq!(t, original);
+    update_media(
+        &mut t,
+        json!({"type": "page", "width": 210, "height": 297, "resolution": 600}),
+    );
+
+    // Another type starts from the patch alone: the grid is required, and
+    // the paper's resolution falls back to the default.
+    let page = t.clone();
+    let err = Command::UpdateMedia {
+        properties: props(json!({"type": "label_sheet", "columns": 3, "rows": 8})),
+    }
+    .apply(&mut t)
+    .unwrap_err();
+    assert!(err.to_string().contains("missing field `width`"), "{err}");
+    assert_eq!(t, page);
+    update_media(
+        &mut t,
+        json!({"type": "label_sheet", "width": 210, "height": 297, "columns": 3, "rows": 8}),
+    );
+    let sheet = |t: &Template| t.media.as_label_sheet().unwrap().clone();
+    let mut expected = sheet(&t);
+    assert_eq!(expected.paper.resolution, 300);
+    assert!(expected.label_margins.is_zero());
+
+    update_media(&mut t, json!({"columns": 4}));
+    update_media(&mut t, json!({"sheet_margins": {"top": 10}}));
+    let before_gap = t.clone();
+    let inverse = update_media(&mut t, json!({"gap": {"x": 2.5}}));
+    expected.columns = 4.try_into().unwrap();
+    expected.sheet_margins.top = 10.0;
+    expected.gap.x = 2.5;
+    assert_eq!(sheet(&t), expected);
+    inverse.apply(&mut t).unwrap();
+    assert_eq!(t, before_gap);
+    update_media(&mut t, json!({"sheet_margins": null}));
+    assert!(sheet(&t).sheet_margins.is_zero());
+
+    // One patch turns the sheet as [`LabelSheetMedia::turned`] does.
+    update_media(
+        &mut t,
+        json!({"gap": {"x": 2, "y": 1},
+               "sheet_margins": {"left": 1, "right": 2, "top": 3, "bottom": 4},
+               "label_margins": {"left": 5, "right": 6, "top": 7, "bottom": 8}}),
+    );
+    let turned = sheet(&t).turned();
+    update_media(
+        &mut t,
+        json!({"width": 297, "height": 210, "columns": 8, "rows": 4,
+               "gap": {"x": 1, "y": 2},
+               "sheet_margins": {"left": 3, "right": 4, "top": 2, "bottom": 1},
+               "label_margins": {"left": 7, "right": 8, "top": 6, "bottom": 5}}),
+    );
+    assert_eq!(sheet(&t), turned);
+
+    for (patch, reason) in [
+        (json!({"columns": 0}), "expected a nonzero u32"),
+        (json!({"rows": null}), "missing field `rows`"),
+        (json!({"margins": {"top": 1}}), "unknown field `margins`"),
+        (json!({"resolution": 0}), "Invalid resolution"),
+    ] {
+        let before = t.clone();
+        let err = Command::UpdateMedia {
+            properties: props(patch),
+        }
+        .apply(&mut t)
+        .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(t, before);
+    }
+    assert!(tape_command(&t, cassette(&sample()), 180, false).is_err());
+}
+
+/// The layout scales with the usable size of one label across the feed of
+/// the sheet.
+#[test]
+fn convert_media_to_label_sheet() {
+    let t = sample();
+    let media: Media = serde_json::from_value(json!({"type": "label_sheet",
+        "width": 210, "height": 297, "columns": 3, "rows": 8,
+        "label_margins": {"left": 5, "right": 5}}))
+    .unwrap();
+    assert_eq!(media.printable_across(), 60.0);
+    let out = convert_media(&t, &media).unwrap();
+    let s = 60.0 / t.media.printable_across();
+    let (a, b) = (t.elements[0].position, out.elements[0].position);
+    assert!((b.x - a.x * s).abs() < 1e-9 && (b.y - a.y * s).abs() < 1e-9);
+}
+
 #[test]
 fn messages_show_values_with_at_most_two_decimals() {
     let p = pt_p750w();

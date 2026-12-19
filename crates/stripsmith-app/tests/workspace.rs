@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, json};
 use stripsmith_app::{
-    AppError, ApplyOptions, DocId, ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row,
-    Workspace, WorkspaceOptions, auto_mode, import_rows, read_rows,
+    AppError, ApplyOptions, DocId, FillFromStart, ModeRequest, PreviewMode, PreviewRequest,
+    PreviewScale, Row, Workspace, WorkspaceOptions, auto_mode, import_rows, read_rows,
 };
 use stripsmith_model::{
     AutoLayout, Cassette, Color, Command, ElementKind, Field, FontRef, FontSize, FrameProps,
     LineLayout, Point, Size, SizeRule, TextProps, WhenMissing,
 };
-use stripsmith_model::{Media, PageMedia, PageOutput};
-use stripsmith_render::PreviewOptions;
+use stripsmith_model::{Media, PageOutput};
+use stripsmith_render::{PreviewOptions, SheetAllocator, SheetCell, SheetLayout};
 use tempfile::TempDir;
 
 fn fonts_dir() -> PathBuf {
@@ -636,6 +636,220 @@ fn layout_and_preview_facts() {
         err.to_string(),
         "[media error]: Unsupported media `label`, expected `tape`"
     );
+
+    ws.apply(
+        &id,
+        vec![update_media(json!(
+            {"type": "label_sheet", "width": 210, "height": 297, "columns": 3, "rows": 8}
+        ))],
+    )
+    .unwrap();
+    // The layout and preview are those of one label: 70 × 37.125 mm.
+    let preview = ws
+        .render_preview(&id, &Map::new(), PreviewRequest::default())
+        .unwrap();
+    assert_eq!((preview.width, preview.height), (826, 438));
+    assert_eq!(preview.length_mm, 37.125);
+    assert_eq!(preview.layout, ws.layout(&id).unwrap());
+    assert_eq!(preview.layout.content_length, Some(70.0));
+    assert_eq!(preview.layout.printable_height, 37.12);
+    assert_eq!(preview.layout.printable_dots, 438);
+}
+
+/// Returns a 2 × 3 label sheet of 60 × 80 mm with another value in every
+/// margin and gap, turned to landscape when `turned`.
+fn small_sheet(turned: bool) -> Media {
+    let media: Media = serde_json::from_value(json!({
+        "type": "label_sheet", "width": 60, "height": 80, "columns": 2, "rows": 3,
+        "gap": {"x": 1.5, "y": 0.7}, "resolution": 150,
+        "sheet_margins": {"left": 3, "right": 4, "top": 5, "bottom": 2},
+        "label_margins": {"left": 1, "right": 2, "top": 1.5, "bottom": 0.5}
+    }))
+    .unwrap();
+    if turned {
+        Media::LabelSheet(media.as_label_sheet().unwrap().turned())
+    } else {
+        media
+    }
+}
+
+fn decode(png: &[u8]) -> image::RgbaImage {
+    image::load_from_memory(png).unwrap().to_rgba8()
+}
+
+/// Fills sheets from the last cell back.
+struct FromEnd;
+
+impl SheetAllocator for FromEnd {
+    fn allocate(&self, labels: usize, grid: stripsmith_model::SheetGrid) -> Vec<SheetCell> {
+        let mut cells = FillFromStart.allocate(labels, grid);
+        for c in &mut cells {
+            c.column = grid.columns.get() - 1 - c.column;
+            c.row = grid.rows.get() - 1 - c.row;
+        }
+        cells
+    }
+}
+
+/// A whole sheet shows the preview of every row at the place the allocator
+/// and [`SheetLayout`] give it, and blank paper elsewhere.
+#[test]
+fn sheet_preview_places_every_row() {
+    let names = ["Ada", "Bo", "Cleo", "Dag", "Eva", "Finn", "Gro", "Hal"];
+    let rows: Vec<Row> = names
+        .iter()
+        .map(|n| Row::from_iter([("name".to_owned(), json!(n))]))
+        .collect();
+    let request = PreviewRequest {
+        scale: PreviewScale::PerDot(1.0),
+        mode: ModeRequest::Dots,
+        overlays: false,
+    };
+    for turned in [false, true] {
+        let media = small_sheet(turned);
+        let layout = SheetLayout::new(media.as_label_sheet().unwrap(), 150).unwrap();
+        let mut ws = workspace();
+        let id = ws.new_document_on(media, "labels");
+        ws.apply(
+            &id,
+            vec![
+                Command::AddField {
+                    field: Field::new("name"),
+                    index: None,
+                },
+                text("{{ name }}", "DejaVu Sans"),
+                rect(),
+            ],
+        )
+        .unwrap();
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|r| decode(&ws.render_preview(&id, r, request).unwrap().png))
+            .collect();
+        for allocator in [&FillFromStart as &dyn SheetAllocator, &FromEnd] {
+            for (i, sheet) in layout
+                .compose(rows.len(), allocator)
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let out = ws
+                    .render_sheet_preview(&id, &rows, i, allocator, request)
+                    .unwrap();
+                assert_eq!((out.sheets, out.labels), (2, 8));
+                assert_eq!(out.rows, [&[1, 2, 3, 4, 5, 6][..], &[7, 8]][i]);
+                assert_eq!(out.length_mm, 80.0);
+                assert_eq!(out.layout, ws.layout(&id).unwrap());
+                let (w, h) = layout.sheet().size_dots();
+                let mut expected =
+                    image::RgbaImage::from_pixel(w as u32, h as u32, image::Rgba([255; 4]));
+                for placed in &sheet.labels {
+                    for (x, y, p) in labels[placed.label].enumerate_pixels() {
+                        let at = placed.corner;
+                        expected.put_pixel(at.x as u32 + x, at.y as u32 + y, *p);
+                    }
+                }
+                assert!(
+                    decode(&out.png) == expected,
+                    "turned {turned}, sheet {}",
+                    i + 1
+                );
+            }
+        }
+
+        // Overlays outline every cell, also those without a label.
+        let overlays = PreviewRequest {
+            overlays: true,
+            ..request
+        };
+        let out = ws
+            .render_sheet_preview(&id, &rows, 1, &FillFromStart, overlays)
+            .unwrap();
+        let img = decode(&out.png);
+        let (w, h) = layout.label().size_dots();
+        let grid = layout.grid();
+        for row in 0..grid.rows.get() {
+            for column in 0..grid.columns.get() {
+                let at = layout.corner(column, row).unwrap();
+                for (x, y) in [(at.x, at.y), (at.x + w - 1, at.y + h - 1)] {
+                    assert_eq!(img.get_pixel(x as u32, y as u32).0, [110, 110, 110, 255]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sheet_preview_size_issues_and_refusals() {
+    let mut ws = workspace();
+    let request = PreviewRequest::default();
+    let a4 = serde_json::from_value(json!(
+        {"type": "label_sheet", "width": 210, "height": 297, "columns": 3, "rows": 8}
+    ))
+    .unwrap();
+    let id = ws.new_document_on(a4, "labels");
+    ws.apply(
+        &id,
+        vec![
+            Command::AddField {
+                field: Field {
+                    when_missing: WhenMissing::Required,
+                    ..Field::new("name")
+                },
+                index: None,
+            },
+            text("{{ name }}", "DejaVu Sans"),
+        ],
+    )
+    .unwrap();
+    // The long side of the sheet, not of the label, gives the size. No
+    // rows show one label with field defaults.
+    let out = ws
+        .render_sheet_preview(&id, &[], 0, &FillFromStart, request)
+        .unwrap();
+    assert!((1999..=2001).contains(&out.height) && out.width < out.height);
+    assert_eq!((out.sheets, out.labels), (1, 1));
+    assert_eq!(out.mode, PreviewMode::Smooth);
+    assert_eq!(out.issues.len(), 1);
+    assert_eq!(out.issues[0].row, None);
+
+    // Issues name the rows of the sheet drawn only.
+    let mut rows = vec![Row::from_iter([("name".to_owned(), json!("a"))]); 26];
+    rows[3].clear();
+    rows[24].clear();
+    for (sheet, row) in [(0, 4), (1, 25)] {
+        let out = ws
+            .render_sheet_preview(&id, &rows, sheet, &FillFromStart, request)
+            .unwrap();
+        let named: Vec<_> = out.issues.iter().map(|i| i.row).collect();
+        assert_eq!(named, [Some(row)]);
+    }
+    let mut error = |id: &DocId, sheet, request| {
+        ws.render_sheet_preview(id, &rows, sheet, &FillFromStart, request)
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        error(&id, 2, request),
+        "[workspace error]: Invalid sheet number 3, expected 1 to 2"
+    );
+    let scaled = |scale| PreviewRequest { scale, ..request };
+    assert_eq!(
+        error(&id, 0, scaled(PreviewScale::PerDot(33.0))),
+        "[workspace error]: Invalid scale 33, expected above 0 and at most 32"
+    );
+    assert!(
+        error(&id, 0, scaled(PreviewScale::PerMm(1000.0)))
+            .starts_with("[workspace error]: Invalid pixels per mm 1000")
+    );
+    assert!(error(&id, 0, scaled(PreviewScale::PerDot(32.0))).starts_with("[render error]"));
+    let tape = ws.new_document(12.0, 180, "tape").unwrap();
+    assert_eq!(
+        ws.render_sheet_preview(&tape, &[], 0, &FillFromStart, request)
+            .unwrap_err()
+            .to_string(),
+        "[workspace error]: Unsupported tape media for sheet preview, expected label_sheet media"
+    );
 }
 
 fn update_media(properties: serde_json::Value) -> Command {
@@ -1120,10 +1334,7 @@ fn auto_mode_follows_media_and_scale() {
     }
     assert!(matches!(
         &media[&vector],
-        Media::Page(PageMedia {
-            output: PageOutput::Vector,
-            ..
-        })
+        Media::Page(page) if page.paper.output == PageOutput::Vector
     ));
     let mut request = |id: &DocId, scale| {
         let request = PreviewRequest {

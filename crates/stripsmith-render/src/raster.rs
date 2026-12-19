@@ -184,6 +184,27 @@ pub fn to_page_bitmap(canvas: &Coverage, page: &PageGeometry) -> Bitmap {
     bitmap
 }
 
+/// Copies the ink of `src` into `dst`, with line 0 and pin 0 of `src` at
+/// `line` and `pin`. Dots of `dst` that `src` leaves blank stay; parts
+/// outside clip.
+pub(crate) fn blit(dst: &mut Bitmap, src: &Bitmap, (line, pin): (isize, isize)) {
+    for (l, bytes) in src.lines().enumerate() {
+        let Some(to) = l.checked_add_signed(line) else {
+            continue;
+        };
+        for (i, &byte) in bytes.iter().enumerate() {
+            let mut rest = byte;
+            while rest != 0 {
+                let bit = rest.leading_zeros() as usize;
+                rest &= !(0x80 >> bit);
+                if let Some(p) = (i * 8 + bit).checked_add_signed(pin) {
+                    dst.set(to, p, true);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +243,30 @@ mod tests {
         assert!(b.get(1, 29));
         assert!(b.get(2, 98));
         assert_eq!(b.as_bytes().iter().map(|x| x.count_ones()).sum::<u32>(), 2);
+    }
+
+    #[test]
+    fn blit_shifts_and_clips() {
+        let mut src = Bitmap::new(10, 3);
+        for (line, pin) in [(0, 0), (1, 9), (2, 4)] {
+            src.set(line, pin, true);
+        }
+        let mut dst = Bitmap::new(12, 4);
+        dst.set(0, 0, true);
+        blit(&mut dst, &src, (1, 2));
+        let ink = |b: &Bitmap| -> Vec<(usize, usize)> {
+            (0..b.length())
+                .flat_map(|l| (0..b.width()).map(move |p| (l, p)))
+                .filter(|&(l, p)| b.get(l, p))
+                .collect()
+        };
+        assert_eq!(ink(&dst), [(0, 0), (1, 2), (2, 11), (3, 6)]);
+        let mut dst = Bitmap::new(12, 4);
+        blit(&mut dst, &src, (-1, -5));
+        assert_eq!(ink(&dst), [(0, 4)]);
+        let mut dst = Bitmap::new(12, 4);
+        blit(&mut dst, &src, (2, 5));
+        assert_eq!(ink(&dst), [(2, 5)]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use stripsmith_app::{DocId, ElementFacts, Issue, Row};
-use stripsmith_model::{Bounds, Media, Severity};
+use stripsmith_model::{Axis, Bounds, Media, Severity};
 use stripsmith_render::RenderIssueCode;
 
 use crate::auto_layout::{self, Preview};
@@ -180,14 +180,15 @@ pub(crate) enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Sheet {
     Tape,
-    /// Page width and height, mm.
+    /// Width and height of a page or of one label of a label sheet, mm.
     Page(f64, f64),
 }
 
 impl Sheet {
     fn of(media: &Media) -> Self {
         match media {
-            Media::Page(p) => Self::Page(p.width, p.height),
+            Media::Page(p) => Self::Page(p.paper.width, p.paper.height),
+            Media::LabelSheet(s) => Self::Page(s.label_size(Axis::X), s.label_size(Axis::Y)),
             Media::Tape(_) | Media::Label(_) => Self::Tape,
         }
     }
@@ -406,6 +407,23 @@ pub fn fit_zoom(layout: &LabelLayout, rect: Rect) -> f32 {
     z.clamp(MIN_ZOOM, MAX_ZOOM)
 }
 
+/// Returns why `media` has no [`LabelLayout`].
+fn unmapped_message(media: &Media) -> String {
+    let invalid_sheet = media
+        .as_label_sheet()
+        .and_then(|sheet| LabelLayout::sheet_label(sheet).err());
+    if let Some(e) = invalid_sheet {
+        return e.to_string();
+    }
+    match media.brother_tape() {
+        Err(e) => e.to_string(),
+        Ok(tape) => format!(
+            "[canvas error]: Unsupported tape {} mm {} at {} dpi",
+            tape.size, tape.common.material.r#type, tape.common.resolution
+        ),
+    }
+}
+
 /// Shows the canvas in the remaining space of `ui`.
 pub fn show(ui: &mut Ui, editor: &mut Editor) {
     // Before the preview refresh, so a commit shows in this frame.
@@ -434,13 +452,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let layout = LabelLayout::of(&template, editor.profile().as_ref(), length_mm);
     let Some(layout) = layout else {
         editor.canvas.mapping = None;
-        let message = match template.media.brother_tape() {
-            Err(e) => e.to_string(),
-            Ok(tape) => format!(
-                "[canvas error]: Unsupported tape {} mm {} at {} dpi",
-                tape.size, tape.common.material.r#type, tape.common.resolution
-            ),
-        };
+        let message = unmapped_message(&template.media);
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,

@@ -1016,3 +1016,35 @@ fn missing_required_value_refuses_print_and_auto() {
     assert!(!env.dump().exists(), "nothing sent");
     assert_eq!(env.state_json(), before);
 }
+
+/// Media on paper are refused before the printer is opened.
+#[test]
+fn paper_media_refuse_on_ptouch_printer() {
+    let e = Env::new();
+    e.add_printer();
+    for (name, keys) in [
+        ("page", serde_json::json!({})),
+        ("label_sheet", serde_json::json!({"columns": 3, "rows": 8})),
+    ] {
+        let mut media = serde_json::json!({"type": name, "width": 210, "height": 297});
+        media
+            .as_object_mut()
+            .unwrap()
+            .extend(keys.as_object().unwrap().clone());
+        let template = serde_json::json!({
+            "name": "t", "media": media, "fields": [], "elements": []
+        });
+        let path = e.path("paper.json");
+        std::fs::write(&path, template.to_string()).unwrap();
+        let o = e.run(&["auto", s(&path)]);
+        assert_ne!(code(&o), 0);
+        assert!(
+            stderr(&o).contains(&format!(
+                "[print error]: Unsupported {name} media on P-touch printer `p750w`: choose a page printer"
+            )),
+            "{}",
+            stderr(&o)
+        );
+        assert!(e.dump_bytes().is_empty());
+    }
+}

@@ -142,6 +142,7 @@ async fn print_toggle_notifies_open_session() {
         "printer_status",
         "print_labels",
         "print_auto",
+        "print_reference_sheet",
         "finish_session",
     ] {
         assert!(after.iter().any(|n| n == tool), "{tool}: {after:?}");

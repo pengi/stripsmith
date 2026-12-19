@@ -28,7 +28,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Renders PNG previews of a template.
+    /// Renders PNG previews of a template: one image per data row, or whole
+    /// sheets of a label sheet template.
     Preview(PreviewArgs),
     /// Validates a template, its assets and its data rows.
     Validate(ValidateArgs),
@@ -61,7 +62,8 @@ pub enum Cmd {
     Start,
     /// Prints labels in the active session; the last label stays in the
     /// printer until the next job or `finish`, unless `--finish` is given.
-    /// On a page printer, prints one page per row without a session.
+    /// On a page printer, prints one page per row, or label sheets with
+    /// one label per row, without a session.
     Print(SessionPrintArgs),
     /// Ends the session and cuts the last label; a blank page stays in the
     /// printer as lead-in of the next job (P-touch only).
@@ -71,8 +73,13 @@ pub enum Cmd {
         defer: bool,
     },
     /// Prints labels in one job outside a session, then feeds and cuts. On
-    /// a page printer, prints one page per row.
+    /// a page printer, prints one page per row, or label sheets with one
+    /// label per row.
     Auto(PrintArgs),
+    /// Prints one page on normal paper to hold against an unprinted label
+    /// sheet: label borders, numbers and positions, with the paper, output
+    /// and scaling of a label job (page printer, `label_sheet` template).
+    ReferenceSheet(ReferenceSheetArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -178,6 +185,17 @@ pub struct PrintArgs {
     pub allow_tape_mismatch: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct ReferenceSheetArgs {
+    /// `.strip` file, bundle directory or bare `.json` template with
+    /// `label_sheet` media.
+    pub template: PathBuf,
+    /// Prints although the printer reports no paper of the sheet's size
+    /// loaded.
+    #[arg(long)]
+    pub allow_media_mismatch: bool,
+}
+
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum SchemaKind {
     Template,
@@ -217,12 +235,18 @@ pub struct PreviewArgs {
     /// Renders only this 1-based data row.
     #[arg(long, value_name = "N")]
     pub row: Option<usize>,
-    /// Output PNG; `{n}` stands for the 1-based row number.
+    /// Writes one image per label; without it, a label sheet template
+    /// writes one image per sheet, with the labels where they print.
+    #[arg(long)]
+    pub labels: bool,
+    /// Output PNG; `{n}` stands for the 1-based row number, or the sheet
+    /// number when whole sheets are written.
     #[arg(short, long, value_name = "PATH")]
     pub output: Option<String>,
     /// Preview pixels per printer dot, above 0 and at most 32. Default: 4
-    /// for tape; for a page, the scale that renders its long side at
-    /// 2000 px (at most 1). Tape at the default scale shows printer dots.
+    /// for tape; for a page or label sheet, the scale that renders the
+    /// long side of the image at 2000 px (at most 1). Tape at the
+    /// default scale shows printer dots.
     #[arg(long, value_name = "N", conflicts_with = "pixels_per_mm")]
     pub scale: Option<f32>,
     /// Preview pixels per mm, an alternative to `--scale`. At most the
@@ -238,7 +262,8 @@ pub struct PreviewArgs {
     /// below that and for vector pages at every scale.
     #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
     pub mode: ModeArg,
-    /// Outlines the printable area and marks the margins.
+    /// Outlines the printable area and marks the margins; on whole label
+    /// sheets, outlines every label instead.
     #[arg(long)]
     pub overlays: bool,
 }

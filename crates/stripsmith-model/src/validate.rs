@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::binding::placeholders;
 use crate::element::{ElementKind, FontSize, Padding, QR_MAX_QUIET_ZONE};
 use crate::error::ModelError;
+use crate::label_sheet::LabelSheetMedia;
 use crate::media::{LabelLength, LabelMedia, Media, TapeMedia};
 use crate::placement::{Axis, Bounds, ElementRef, Point, SizeRule};
 use crate::profile::{DeviceProfile, ceil_mm, floor_mm, format_mm, resolutions};
@@ -191,13 +192,13 @@ impl Collector {
 /// checked against the profile's pin table, so content that fits at the
 /// template's resolution but not on the printer is an error. Media that
 /// the print path does not support give one error and the checks of their
-/// own dimensions. Pages skip the checks against the tape printer profile.
+/// own dimensions. Media on paper skip the checks against the tape printer
+/// profile.
 pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&Cassette>) -> Vec<Issue> {
     let mut c = Collector(Vec::new());
     let media = &t.media;
-    let page = matches!(media, Media::Page(_));
 
-    if !page && media.resolution() != profile.dpi() {
+    if media.paper().is_none() && media.resolution() != profile.dpi() {
         c.warning(
             IssueCode::ResolutionMismatch,
             None,
@@ -213,15 +214,16 @@ pub fn validate(t: &Template, profile: &DeviceProfile, loaded: Option<&Cassette>
     check_fields(&mut c, t);
 
     let mut canvas = [Axis::X, Axis::Y].map(|axis| media.canvas(axis));
-    if !page {
-        match media.brother_tape() {
+    match media {
+        Media::Page(_) | Media::LabelSheet(_) => {}
+        Media::Tape(_) | Media::Label(_) => match media.brother_tape() {
             Ok(tape) => {
                 if let Some(h) = check_brother_tape(&mut c, t, tape, profile, loaded) {
                     canvas[1] = Some(h);
                 }
             }
             Err(e) => c.error(IssueCode::UnsupportedMedia, None, headline(&e)),
-        }
+        },
     }
 
     let field_names: BTreeSet<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
@@ -295,7 +297,8 @@ fn check_media(c: &mut Collector, media: &Media) {
             check_sheet(c, [l.width, l.height], &l.margins);
             check_label(c, l);
         }
-        Media::Page(p) => check_sheet(c, [p.width, p.height], &p.margins),
+        Media::Page(p) => check_sheet(c, [p.paper.width, p.paper.height], &p.margins),
+        Media::LabelSheet(s) => check_label_sheet(c, s),
     }
 }
 
@@ -303,10 +306,9 @@ fn check_media(c: &mut Collector, media: &Media) {
 fn check_sheet(c: &mut Collector, size: [f64; 2], margins: &Padding) {
     let mut bad = |message: String| c.error(IssueCode::InvalidMedia, None, message);
     let positive = |v: f64| v.is_finite() && v > 0.0;
-    let non_negative = |v: f64| v.is_finite() && v >= 0.0;
-    let across = [margins.left + margins.right, margins.top + margins.bottom];
-    for ((axis, size), across) in [Axis::X, Axis::Y].into_iter().zip(size).zip(across) {
+    for (axis, size) in [Axis::X, Axis::Y].into_iter().zip(size) {
         let name = axis.size_name();
+        let across = margins.across(axis);
         if !positive(size) {
             bad(format!(
                 "Invalid media {name} {} mm, expected positive",
@@ -321,27 +323,64 @@ fn check_sheet(c: &mut Collector, size: [f64; 2], margins: &Padding) {
         }
     }
     for v in margins.values() {
-        if !non_negative(v) {
-            bad(format!(
-                "Invalid media margin {} mm, expected non-negative",
-                format_mm(v)
-            ));
-        }
+        check_non_negative(c, "margin", v);
     }
 }
 
-fn check_label(c: &mut Collector, l: &LabelMedia) {
-    let non_negative = |v: f64| v.is_finite() && v >= 0.0;
-    if !non_negative(l.corner_radius) {
+/// Reports a length of the media, named `what`, that is negative or not
+/// finite.
+fn check_non_negative(c: &mut Collector, what: &str, v: f64) {
+    if !(v.is_finite() && v >= 0.0) {
         c.error(
             IssueCode::InvalidMedia,
             None,
             format!(
-                "Invalid media corner radius {} mm, expected non-negative",
-                format_mm(l.corner_radius)
+                "Invalid media {what} {} mm, expected non-negative",
+                format_mm(v)
             ),
         );
     }
+}
+
+/// Checks the paper, gap and margins of a label sheet, and that they leave
+/// labels with a usable area.
+fn check_label_sheet(c: &mut Collector, s: &LabelSheetMedia) {
+    let mut bad = |message: String| c.error(IssueCode::InvalidMedia, None, message);
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    for axis in [Axis::X, Axis::Y] {
+        let name = axis.size_name();
+        let (paper, label) = (s.paper.outer(axis), s.label_size(axis));
+        if !positive(paper) {
+            bad(format!(
+                "Invalid media {name} {} mm, expected positive",
+                format_mm(paper)
+            ));
+        } else if !positive(label) {
+            bad(format!(
+                "Invalid media sheet margins and gaps across {name}: {} mm, expected less than {} mm",
+                format_mm(s.blank(axis)),
+                format_mm(paper)
+            ));
+        } else if !positive(s.usable_size(axis)) {
+            bad(format!(
+                "Invalid media label margins across {name}: {} mm, expected less than label {name} {} mm",
+                format_mm(s.label_margins.across(axis)),
+                format_mm(label)
+            ));
+        }
+    }
+    check_non_negative(c, "horizontal gap", s.gap.x);
+    check_non_negative(c, "vertical gap", s.gap.y);
+    for v in s.sheet_margins.values() {
+        check_non_negative(c, "sheet margin", v);
+    }
+    for v in s.label_margins.values() {
+        check_non_negative(c, "label margin", v);
+    }
+}
+
+fn check_label(c: &mut Collector, l: &LabelMedia) {
+    check_non_negative(c, "corner radius", l.corner_radius);
 }
 
 /// Checks horizontal `brother_ptouch` tape against the profile and the

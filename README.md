@@ -63,7 +63,7 @@ A printer that offers several configurations appears once per configuration. Con
 
 ### Page printers
 
-Templates with `page` media (A4, Letter, ...; see [docs/template_format.md](docs/template_format.md)) print on ordinary printers over IPP, one page per data row. The URI scheme sets the kind when adding:
+Templates with `page` media (A4, Letter, ...; see [docs/template_format.md](docs/template_format.md)) print on ordinary printers over IPP, one page per data row. Templates with `label_sheet` media print on them too: each data row fills one label, from the first label of a sheet on. The URI scheme sets the kind when adding:
 
 ```sh
 stripsmith printers add office ipp://localhost:631/printers/<queue>
@@ -71,13 +71,19 @@ stripsmith printers add office ipp://localhost:631/printers/<queue>
 
 `stripsmith status` shows the state, model and loaded paper. `print` and `auto` send one job of all rows; sessions (`start`, `finish`, `print --finish`) and tape commands refuse page printers. Before sending, the printer must offer paper of the template's size (either orientation, within 0.5 mm); paper the printer reports as not loaded refuses unless `--allow-media-mismatch` (alias of `--allow-tape-mismatch`) is given. Page media with `output` `vector` (the default) go as a vector PDF, sharp at any printer resolution; a printer without PDF gets a raster instead, with a warning. With `output` `raster`, pages render at the template's resolution when the printer takes it, else at the printer's preferred resolution, with a warning; template margins narrower than the printer's also warn. Jobs ask the printer not to scale; a printer without that control prints anyway, with a warning. Only `ipp://` is supported, not `ipps://`.
 
+Before printing on a label sheet, print a reference sheet on normal paper and hold it against the label sheet; it shows the label borders, numbers and positions where the labels will print. The Media panel of the editor has a button for it, "Print reference sheet":
+
+```sh
+stripsmith reference-sheet labels.strip
+```
+
 Print one label per data row, then feed and cut:
 
 ```sh
 stripsmith auto examples/pantry.strip --data examples/pantry.csv
 ```
 
-`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer. `--scale` sets the pixels per printer dot: 4 by default for tape, which shows printer dots; for a page, the default renders its long side at 2000 px (never above 1 pixel per dot). `--pixels-per-mm` sets the size per mm instead (not with `--scale`). `--mode dots|smooth|auto` chooses what the image shows: `dots` draws printer dots as printed, `smooth` draws antialiased coverage at the preview scale and is fast for large pages, and `auto` (default) draws dots for tape, labels and raster pages at 1 or more pixels per dot, and smooth below that and for vector pages at every scale.
+`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer. `--scale` sets the pixels per printer dot: 4 by default for tape, which shows printer dots; for a page, the default renders its long side at 2000 px (never above 1 pixel per dot). `--pixels-per-mm` sets the size per mm instead (not with `--scale`). `--mode dots|smooth|auto` chooses what the image shows: `dots` draws printer dots as printed, `smooth` draws antialiased coverage at the preview scale and is fast for large pages, and `auto` (default) draws dots for tape, labels and raster pages at 1 or more pixels per dot, and smooth below that and for vector pages at every scale. `--overlays` outlines the printable area and the margins. A `label_sheet` template writes one image per sheet, with the labels where they print: `{n}` is then the sheet number, the default size refers to the whole sheet, and `--overlays` outlines every label. `--labels` writes one image per label instead.
 
 To let an AI assistant work on the label open in the editor, turn on the MCP endpoint in the editor settings and register it:
 
@@ -85,7 +91,7 @@ To let an AI assistant work on the label open in the editor, turn on the MCP end
 claude mcp add --scope user --transport http stripsmith http://127.0.0.1:7413/mcp
 ```
 
-Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md). The assistant also reads and changes the rows of the editor's Data panel (`get_data_rows`, `set_data_rows`, `show_data_row`, `save_data_rows`); a change shows in the window at once. The tools cover page media and page printers as well: `new_template` with `page_size`, `list_page_sizes`, and `printer_status`, `print_labels` and `print_auto` on `ipp://` printers.
+Tools, stdio setup and print permissions are documented in [crates/stripsmith-mcp/README.md](crates/stripsmith-mcp/README.md). The assistant also reads and changes the rows of the editor's Data panel (`get_data_rows`, `set_data_rows`, `show_data_row`, `save_data_rows`); a change shows in the window at once. The tools cover page media and page printers as well: `new_template` with `page_size` or `label_sheet`, `list_page_sizes`, `render_preview` with `sheet` for a whole label sheet, and `printer_status`, `use_printer_paper` (paper size and margins of the printer), `print_labels`, `print_auto` and `print_reference_sheet` on `ipp://` printers.
 
 ## Dynamic layout
 

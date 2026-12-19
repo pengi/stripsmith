@@ -2,7 +2,11 @@
 //! screen points. Every conversion of the canvas goes through this module.
 
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
-use stripsmith_model::{Axis, Bounds, DeviceProfile, Media, PageMedia, Template, mm_to_dots};
+use stripsmith_model::{
+    Axis, Bounds, DeviceProfile, LabelSheetMedia, Media, Padding, PageMedia, PaperSpec, Template,
+    mm_to_dots,
+};
+use stripsmith_render::{RenderError, SheetLayout};
 
 /// Screen points per inch egui assumes at a zoom factor of 1.
 const POINTS_PER_INCH: f64 = 96.0;
@@ -17,7 +21,8 @@ const MM_PER_INCH: f64 = 25.4;
 /// proportions, so a pixel is `25.4 / dpi_y` mm in both directions.
 ///
 /// A page shows the whole sheet, one pixel per printer dot; its printable
-/// area lies inside the four margins. Preview textures cover parts of
+/// area lies inside the four margins. A label sheet shows one label the same
+/// way, inside the label margins. Preview textures cover parts of
 /// this image at their own scale ([`crate::preview`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LabelLayout {
@@ -31,11 +36,12 @@ pub struct LabelLayout {
     /// Preview pixels per millimetre, both axes.
     pub px_per_mm: f64,
     /// Margin before the content along x: the leading margin of tape, the
-    /// left margin of a page.
+    /// left margin of a page or sheet label.
     pub leading_mm: f64,
     /// Margin after the content along x.
     pub trailing_mm: f64,
-    /// Width of the image in mm: the label length, the page width.
+    /// Width of the label or page in mm, before rounding to pixels: the
+    /// length of tape.
     pub length_mm: f64,
 }
 
@@ -48,10 +54,11 @@ impl LabelLayout {
         Self::with_length(template, profile, template.label_length()?)
     }
 
-    /// Returns the layout of the preview of `template`: a page from its
-    /// media, tape with `profile` at `length_mm` (see
-    /// [`LabelLayout::with_length`]). `None` for tape without a profile
-    /// or pin table entry, and for label media.
+    /// Returns the layout of the preview of `template`: a page or one label
+    /// of a label sheet from its media, tape with `profile` at `length_mm`
+    /// (see [`LabelLayout::with_length`]). `None` for tape without a profile
+    /// or pin table entry, for label media, and for a label sheet whose
+    /// labels have no usable area.
     pub fn of(
         template: &Template,
         profile: Option<&DeviceProfile>,
@@ -59,27 +66,57 @@ impl LabelLayout {
     ) -> Option<Self> {
         match &template.media {
             Media::Page(page) => Some(Self::page(page)),
-            _ => Self::with_length(template, profile?, length_mm),
+            Media::LabelSheet(sheet) => Self::sheet_label(sheet).ok(),
+            Media::Tape(_) | Media::Label(_) => Self::with_length(template, profile?, length_mm),
         }
     }
 
     /// Returns the layout of a page preview, sized like
     /// `stripsmith_render::preview` sizes it at scale 1.
     pub fn page(page: &PageMedia) -> Self {
-        let dots = |mm: f64| mm_to_dots(mm, page.resolution).round().max(1.0);
-        let width = dots(page.width);
-        let height = dots(page.height);
-        let px_per_mm = mm_to_dots(1.0, page.resolution);
-        let m = &page.margins;
+        let paper = &page.paper;
+        let dots = |mm: f64| mm_to_dots(mm, paper.resolution).round().max(1.0);
+        let size_px = vec2(dots(paper.width) as f32, dots(paper.height) as f32);
+        Self::on_paper(paper, |axis| paper.outer(axis), &page.margins, size_px)
+    }
+
+    /// Returns the layout of the preview of one label of `sheet`, with the
+    /// size in dots the renderer gives it ([`SheetLayout::label`]). Fails for
+    /// labels without usable area, which the renderer refuses.
+    pub fn sheet_label(sheet: &LabelSheetMedia) -> Result<Self, RenderError> {
+        let paper = &sheet.paper;
+        let (width, height) = SheetLayout::new(sheet, paper.resolution)?
+            .label()
+            .size_dots();
+        Ok(Self::on_paper(
+            paper,
+            |axis| sheet.label_size(axis),
+            &sheet.label_margins,
+            vec2(width as f32, height as f32),
+        ))
+    }
+
+    /// Returns the layout of an area of `size_mm` on `paper` inside
+    /// `margins`, whose preview is `size_px` pixels large.
+    fn on_paper(
+        paper: &PaperSpec,
+        size_mm: impl Fn(Axis) -> f64,
+        margins: &Padding,
+        size_px: Vec2,
+    ) -> Self {
+        let px_per_mm = mm_to_dots(1.0, paper.resolution);
+        let inner = size_mm(Axis::Y) - margins.across(Axis::Y);
+        let top_px = (margins.top * px_per_mm) as f32;
         Self {
-            width_px: width as f32,
-            height_px: height as f32,
-            top_px: (m.top * px_per_mm) as f32,
-            printable_px: (page.inner(Axis::Y).max(0.0) * px_per_mm) as f32,
+            width_px: size_px.x,
+            height_px: size_px.y,
+            top_px,
+            // The size in pixels is rounded: the printable area ends with it.
+            printable_px: ((inner.max(0.0) * px_per_mm) as f32).min((size_px.y - top_px).max(0.0)),
             px_per_mm,
-            leading_mm: m.left,
-            trailing_mm: m.right,
-            length_mm: page.width,
+            leading_mm: margins.left,
+            trailing_mm: margins.right,
+            length_mm: size_mm(Axis::X),
         }
     }
 
@@ -205,8 +242,9 @@ impl Mapping {
     pub fn margin_xs(&self) -> (f32, f32) {
         let l = &self.layout;
         let lead = self.to_screen(0.0, 0.0).x;
-        let trail =
-            self.origin.x + ((l.length_mm - l.trailing_mm) * l.px_per_mm) as f32 * self.scale;
+        // The width in pixels is rounded: content ends with the image.
+        let trail_px = ((l.length_mm - l.trailing_mm) * l.px_per_mm) as f32;
+        let trail = self.origin.x + trail_px.min(l.width_px) * self.scale;
         (lead, trail)
     }
 }
@@ -288,7 +326,7 @@ mod tests {
                 let Media::Page(p) = &mut t.media else {
                     unreachable!()
                 };
-                std::mem::swap(&mut p.width, &mut p.height);
+                p.paper = p.paper.turned();
             }
             let label = renderer
                 .render(
@@ -313,6 +351,65 @@ mod tests {
             assert!((origin.x - 5.0 * 96.0 / 25.4).abs() < 0.01);
             assert!((origin.y - 5.0 * 96.0 / 25.4).abs() < 0.01);
         }
+    }
+
+    /// The mapping of a label has the renderer's size, also where the label
+    /// size falls between two dots, and its marks stay inside the image.
+    #[test]
+    fn sheet_label_layout_matches_preview_image() {
+        use std::num::NonZeroU32;
+        use stripsmith_model::LabelGap;
+
+        let mut renderer = stripsmith_render::Renderer::new(stripsmith_render::RendererOptions {
+            system_fonts: false,
+        });
+        let n = |v| NonZeroU32::new(v).unwrap();
+        for (columns, rows, gap, margin) in [(3, 8, 0.0, 5.0), (7, 13, 1.3, 0.0), (2, 5, 2.54, 1.1)]
+        {
+            let portrait = LabelSheetMedia {
+                gap: LabelGap { x: gap, y: 0.0 },
+                sheet_margins: Padding::uniform(3.7),
+                label_margins: Padding {
+                    left: margin,
+                    ..Padding::default()
+                },
+                ..LabelSheetMedia::new(PaperSpec::new(210.0, 297.0, 300), n(columns), n(rows))
+            };
+            for sheet in [portrait.turned(), portrait] {
+                let label = SheetLayout::new(&sheet, 300).unwrap().label();
+                let t = Template::new("t", Media::LabelSheet(sheet.clone()));
+                let rendered = renderer
+                    .render(
+                        &t,
+                        &Default::default(),
+                        stripsmith_render::RenderTarget::Page { dpi: 300 },
+                        &stripsmith_render::MemoryResources::default(),
+                    )
+                    .unwrap();
+                let img = rendered.preview(&stripsmith_render::PreviewOptions {
+                    scale: 1.0,
+                    ..Default::default()
+                });
+                let l = LabelLayout::of(&t, None, rendered.length_mm).unwrap();
+                let size = (l.width_px as u32, l.height_px as u32);
+                assert_eq!(size, (img.width(), img.height()));
+                assert_eq!((size.0 as usize, size.1 as usize), label.size_dots());
+
+                let m = Mapping::centered(l, pos2(0.0, 0.0), Vec2::ZERO, 1.0);
+                let image = m.image_rect();
+                let (lead, trail) = m.margin_xs();
+                assert!(image.left() <= lead && trail <= image.right());
+                assert!(m.printable_rect().bottom() <= image.bottom() + 1e-3);
+                let origin = m.to_screen(0.0, 0.0) - image.min;
+                let left = sheet.label_margins.left * 96.0 / 25.4;
+                assert!((f64::from(origin.x) - left).abs() < 0.01);
+            }
+        }
+
+        let mut none = LabelSheetMedia::new(PaperSpec::new(210.0, 297.0, 300), n(3), n(8));
+        none.label_margins = Padding::uniform(30.0);
+        let t = Template::new("t", Media::LabelSheet(none));
+        assert_eq!(LabelLayout::of(&t, None, 0.0), None);
     }
 
     #[test]

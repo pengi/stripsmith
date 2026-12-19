@@ -151,6 +151,52 @@ fn add_status_and_print_on_page_printer() {
 }
 
 #[test]
+fn prints_reference_sheet() {
+    let Some(eve) = EvePrinter::start("cli-reference") else {
+        return;
+    };
+    let e = Env::new();
+    let uri = eve.uri();
+    let sheet = e.path("sheet.json");
+    let template = serde_json::json!({
+        "name": "Stickers",
+        "media": {"type": "label_sheet", "width": 210, "height": 297, "columns": 3, "rows": 8},
+        "fields": [{"name": "name", "when_missing": "required"}],
+        "elements": []
+    });
+    std::fs::write(&sheet, template.to_string()).unwrap();
+    let sheet = sheet.to_str().unwrap();
+
+    // Letter is loaded: A4 refuses until the mismatch is allowed.
+    let o = e.run(&["--printer", &uri, "reference-sheet", sheet]);
+    assert_eq!(code(&o), 1, "{}", stdout(&o));
+    assert!(stderr(&o).starts_with("[media mismatch]"), "{}", stderr(&o));
+    let allow = "--allow-media-mismatch";
+    let o = e.run(&["--printer", &uri, "reference-sheet", sheet, allow]);
+    assert_eq!(code(&o), 0, "{}\n{}", stderr(&o), eve.log());
+    assert!(
+        stderr(&o).starts_with("[media warning]: Unloaded A4 paper"),
+        "{}",
+        stderr(&o)
+    );
+    let out = stdout(&o);
+    assert!(
+        out.starts_with("printed reference sheet, 1 page on A4 as vector application/pdf (job ")
+            && out.ends_with(", completed)\n"),
+        "{out}"
+    );
+    assert_eq!(eve.documents().len(), 1);
+
+    let page = e.template(210.0, 297.0);
+    let o = e.run(&["--printer", &uri, "reference-sheet", &page]);
+    assert_eq!(code(&o), 2);
+    assert_eq!(
+        stderr(&o),
+        "[print error]: Unsupported page media for reference sheet, expected label_sheet media\n"
+    );
+}
+
+#[test]
 fn unreachable_page_printer_adds_with_warning() {
     let e = Env::new();
     let o = e.run(&["printers", "add", "gone", "ipp://127.0.0.1:1/ipp/print"]);
@@ -257,4 +303,68 @@ fn page_preview_and_validate_need_no_tape_profile() {
         stderr(&o),
         "[usage error]: Unsupported device `brother-pt-p750w` for page media\n"
     );
+}
+
+/// A label sheet template writes one image per sheet, with `--labels` one
+/// per label.
+#[test]
+fn label_sheet_previews() {
+    let e = Env::new();
+    let mut t: serde_json::Value = serde_json::from_str(&a4_template(210.0, 297.0)).unwrap();
+    t["media"] = serde_json::json!({"type": "label_sheet", "width": 210, "height": 297,
+        "columns": 2, "rows": 2, "gap": {"x": 4}, "resolution": 150});
+    t["elements"][0]["size"]["width"] = 80.into();
+    let path = e.path("sheet.json");
+    std::fs::write(&path, t.to_string()).unwrap();
+    let csv = e.path("rows.csv");
+    std::fs::write(&csv, "name\na\nb\nc\nd\ne\n").unwrap();
+    let (path, csv) = (path.to_str().unwrap(), csv.to_str().unwrap());
+    let run = |out: &str, extra: &[&str]| {
+        let out = e.path(out);
+        let mut args = vec!["preview", path, "--scale", "0.5"];
+        args.extend(["-o", out.to_str().unwrap()]);
+        args.extend(extra);
+        e.run(&args)
+    };
+    let ok = |o: Output| assert_eq!((code(&o), stderr(&o)), (0, String::new()));
+    let written = |prefix: &str| {
+        let mut names: Vec<String> = std::fs::read_dir(e.dir.path())
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(prefix))
+            .collect();
+        names.sort();
+        names
+    };
+
+    ok(run("s-{n}.png", &["--data", csv]));
+    assert_eq!(written("s-"), ["s-1.png", "s-2.png"]);
+    // 1240 × 1754 dots.
+    assert_eq!(png_size(&e.path("s-1.png")), (620, 877));
+    assert_eq!(png_size(&e.path("s-2.png")), (620, 877));
+    // One row fills one sheet, which needs no number in the path.
+    ok(run("row.png", &["--data", csv, "--row", "5"]));
+    let read = |name: &str| std::fs::read(e.path(name)).unwrap();
+    assert_eq!(read("row.png"), read("s-2.png"));
+    assert_ne!(read("s-1.png"), read("s-2.png"));
+
+    ok(run("l-{n}.png", &["--data", csv, "--labels"]));
+    assert_eq!(
+        written("l-"),
+        ["l-1.png", "l-2.png", "l-3.png", "l-4.png", "l-5.png"]
+    );
+    // 103 × 148.5 mm: 608 × 876 dots.
+    assert_eq!(png_size(&e.path("l-1.png")), (304, 438));
+
+    for (extra, message) in [
+        (&["--data", csv][..], "2 sheets"),
+        (&["--data", csv, "--labels"], "5 rows"),
+    ] {
+        let o = run("one.png", extra);
+        assert_eq!(code(&o), 2);
+        assert_eq!(
+            stderr(&o),
+            format!("[usage error]: Missing `{{n}}` in output path for {message}\n")
+        );
+    }
 }

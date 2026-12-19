@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use stripsmith_bundle::{Bundle, load_template_json};
 
 use stripsmith_model::{
-    Cassette, Color, DeviceProfile, ElementKind, LabelLength, Media, TapeMedia, Template,
-    device_profile, mm_to_dots, resolutions, validate,
+    Axis, Cassette, Color, DeviceProfile, ElementKind, LabelLength, Media, PaperSpec, TapeMedia,
+    Template, device_profile, mm_to_dots, resolutions, validate,
 };
 use stripsmith_render::{MemoryResources, RenderTarget, Renderer, RendererOptions};
 
@@ -107,7 +107,7 @@ pub fn template_profile(template: &Template) -> Result<DeviceProfile, String> {
 
 /// Printer a template is checked and previewed against without contacting
 /// one: the tape profile of tape and label media, or a page printer at the
-/// page's own resolution.
+/// resolution of the page or label sheet itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DesignTarget {
     Tape(Box<DeviceProfile>),
@@ -136,49 +136,68 @@ impl DesignTarget {
     }
 }
 
-/// Returns the design target of `template`: page media render at their
-/// resolution (`device` refuses them), other media against
-/// [`profile_for`].
+/// Returns the design target of `template`: pages and label sheets are
+/// designed at their resolution (`device` refuses them), other media
+/// against [`profile_for`].
 pub fn design_target(template: &Template, device: Option<&str>) -> Result<DesignTarget, AppError> {
-    match (&template.media, device) {
-        (Media::Page(_), Some(id)) => Err(AppError::usage(format!(
-            "Unsupported device `{id}` for page media"
+    match (template.media.paper(), device) {
+        (Some(_), Some(id)) => Err(AppError::usage(format!(
+            "Unsupported device `{id}` for {} media",
+            template.media.type_name()
         ))),
-        (Media::Page(p), None) => Ok(DesignTarget::Page { dpi: p.resolution }),
-        _ => profile_for(template, device).map(|p| DesignTarget::Tape(Box::new(p))),
+        (Some(paper), None) => Ok(DesignTarget::Page {
+            dpi: paper.resolution,
+        }),
+        (None, _) => profile_for(template, device).map(|p| DesignTarget::Tape(Box::new(p))),
     }
 }
 
 /// Returns the design target of `template` without `--device`, or the
 /// headline of the error (see [`template_profile`]).
 pub fn template_target(template: &Template) -> Result<DesignTarget, String> {
-    match &template.media {
-        Media::Page(p) => Ok(DesignTarget::Page { dpi: p.resolution }),
-        _ => template_profile(template).map(|p| DesignTarget::Tape(Box::new(p))),
+    match template.media.paper() {
+        Some(paper) => Ok(DesignTarget::Page {
+            dpi: paper.resolution,
+        }),
+        None => template_profile(template).map(|p| DesignTarget::Tape(Box::new(p))),
     }
 }
 
-/// Long side, in pixels, of a page preview at the default scale.
+/// Long side, in pixels, of the preview of a page, of a whole label sheet, or
+/// of one label of a label sheet, at the default scale.
 pub const PAGE_PREVIEW_LONG_SIDE: f64 = 2000.0;
 
 /// Tape preview pixels per printer dot at the default scale.
 pub const TAPE_PREVIEW_SCALE: f32 = 4.0;
 
 /// Returns the preview scale (pixels per dot) front ends use when the user
-/// gives none: [`TAPE_PREVIEW_SCALE`] for tape and labels; for a page, the
-/// scale that renders its long side at [`PAGE_PREVIEW_LONG_SIDE`] pixels at
-/// its resolution, at most 1 (A4 at 300 dpi: about 0.57).
+/// gives none: [`TAPE_PREVIEW_SCALE`] for tape and labels; for a page or
+/// one label of a label sheet, the scale that renders its long side at
+/// [`PAGE_PREVIEW_LONG_SIDE`] pixels at its resolution, at most 1 (A4 at
+/// 300 dpi: about 0.57).
 pub fn default_preview_scale(media: &Media) -> f32 {
-    match media {
-        Media::Page(p) => {
-            let long_dots = mm_to_dots(p.width.max(p.height), p.resolution);
-            if long_dots > 0.0 {
-                (PAGE_PREVIEW_LONG_SIDE / long_dots).min(1.0) as f32
-            } else {
-                1.0
-            }
-        }
-        _ => TAPE_PREVIEW_SCALE,
+    let long_side = match media {
+        Media::Page(p) => p.paper.width.max(p.paper.height),
+        Media::LabelSheet(s) => s.label_size(Axis::X).max(s.label_size(Axis::Y)),
+        Media::Tape(_) | Media::Label(_) => return TAPE_PREVIEW_SCALE,
+    };
+    long_side_scale(long_side, media.resolution())
+}
+
+/// Returns the preview scale (pixels per dot) of a whole sheet of `paper`
+/// when the user gives none, as [`default_preview_scale`] for a page.
+pub fn default_sheet_preview_scale(paper: &PaperSpec) -> f32 {
+    long_side_scale(paper.width.max(paper.height), paper.resolution)
+}
+
+/// Returns the scale that renders `long_side` mm at `dpi` as
+/// [`PAGE_PREVIEW_LONG_SIDE`] pixels, at most 1.
+fn long_side_scale(long_side: f64, dpi: u32) -> f32 {
+    let long_dots = mm_to_dots(long_side, dpi);
+    if long_dots > 0.0 {
+        (PAGE_PREVIEW_LONG_SIDE / long_dots).min(1.0) as f32
+    } else {
+        1.0
     }
 }
 
@@ -226,6 +245,7 @@ pub fn missing_assets(template: &Template, assets: &BTreeMap<String, Vec<u8>>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use stripsmith_model::{Padding, PageMedia, PageSize};
 
     #[test]
@@ -238,6 +258,36 @@ mod tests {
         assert_eq!(default_preview_scale(&small), 1.0);
         let tape = new_template("t", 12.0, 180).unwrap().media;
         assert_eq!(default_preview_scale(&tape), TAPE_PREVIEW_SCALE);
+        // Two labels of 148.5 mm on the long side: 1754 dots fit, the whole
+        // sheet would not.
+        let sheet: Media = serde_json::from_value(json!(
+            {"type": "label_sheet", "width": 210, "height": 297, "columns": 2, "rows": 2}
+        ))
+        .unwrap();
+        assert_eq!(default_preview_scale(&sheet), 1.0);
+        assert_eq!(
+            default_sheet_preview_scale(sheet.paper().unwrap()),
+            default_preview_scale(&a4)
+        );
+    }
+
+    #[test]
+    fn label_sheet_is_designed_at_its_resolution() {
+        let mut t = new_template("t", 12.0, 180).unwrap();
+        t.media = serde_json::from_value(json!(
+            {"type": "label_sheet", "width": 210, "height": 297, "columns": 3, "rows": 8}
+        ))
+        .unwrap();
+        let target = design_target(&t, None).unwrap();
+        assert_eq!(target, DesignTarget::Page { dpi: 300 });
+        assert_eq!(template_target(&t).unwrap(), target);
+        assert_eq!(
+            design_target(&t, Some("brother-pt-p750w"))
+                .unwrap_err()
+                .to_string(),
+            "[usage error]: Unsupported device `brother-pt-p750w` for label_sheet media"
+        );
+        assert!(target.validate(&t, None).is_empty());
     }
 
     #[test]

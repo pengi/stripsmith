@@ -1,5 +1,6 @@
 //! Document, editing, asset, font and output tools.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -12,12 +13,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stripsmith_app::{
     AppError, ApplyOptions, DocId, DocumentInfo, ElementBounds, ElementFacts, Issue, LayoutFacts,
-    ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row, ValidateOutcome, Workspace,
-    default_dpi, import_rows, read_rows,
+    ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row, SHEET_ALLOCATOR, ValidateOutcome,
+    Workspace, default_dpi, import_rows, read_rows,
 };
 use stripsmith_model::{
-    Cassette, Command, Media, PageOutput, PageSize, TapeProduct, Template, WhenMissing,
-    command_schema, common_page_sizes, page_display_name, resolutions, template_schema,
+    Axis, Cassette, Command, DEFAULT_PAGE_MARGIN_MM, DEFAULT_PAGE_RESOLUTION, LabelGap,
+    LabelSheetMedia, Media, Padding, PageMedia, PageOutput, PageSize, PaperSpec, TapeProduct,
+    Template, WhenMissing, command_schema, common_page_sizes, format_mm, page_display_name,
+    resolutions, template_schema,
 };
 
 use crate::StripsmithServer;
@@ -48,28 +51,80 @@ pub struct OpenParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct NewParams {
     /// Tape size across the feed in mm: 3.5, 6, 9, 12, 18, 24 or 36 (36 at
-    /// resolution 360 only). Give `size` for tape or `page_size` for a
-    /// page, not both.
+    /// resolution 360 only). Give exactly one of `size` (tape), `page_size`
+    /// (page) and `label_sheet`.
     size: Option<f64>,
     /// Page size for a template on a page printer's paper: a common name
     /// from list_page_sizes (`A4`, `Letter`), a PWG media name
     /// (`iso_a4_210x297mm`, `custom_100x150mm_100x150mm`) or `<W>x<H>mm`.
     /// Pages start in portrait; see `landscape`.
     page_size: Option<String>,
+    /// Sheet of equal labels on a page printer's paper; the template designs
+    /// one label.
+    label_sheet: Option<LabelSheetParams>,
     /// Turns a `page_size` page to landscape (width above height). Default
-    /// false. Pages only.
+    /// false. Pages only: a label sheet has its own `landscape`.
     landscape: Option<bool>,
     /// Resolution the label is designed for, dots per inch. Tape: 180
     /// (PT-P750W, PT-H500 and PT-E families) or 360 (PT-P900 family),
-    /// default the default printer's resolution, else 180. Page: 72 to
-    /// 1200, default 300.
+    /// default the default printer's resolution, else 180. Page and label
+    /// sheet: 72 to 1200, default 300.
     resolution: Option<u32>,
-    /// How a `page_size` page goes to the printer: `vector` (default; a
+    /// How a page or label sheet goes to the printer: `vector` (default; a
     /// PDF of outlines, sharp at any printer resolution) or `raster` (a
-    /// bitmap at `resolution`). Pages only.
+    /// bitmap at `resolution`). Not for tape.
     output: Option<PageOutput>,
     /// Template name; defaults to `untitled`.
     name: Option<String>,
+}
+
+/// Sheet of `label_sheet`. Columns, rows, gaps and margins count in the
+/// design view, after `landscape`.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabelSheetParams {
+    /// Size of the whole sheet, as the `page_size` of a page: a common name
+    /// (`A4`, `Letter`), a PWG media name or `<W>x<H>mm`.
+    page_size: String,
+    /// Turns the sheet to landscape (width above height). Default false.
+    #[serde(default)]
+    landscape: bool,
+    /// Labels across the width, at least 1. Default 3, in landscape 8.
+    #[schemars(range(min = 1))]
+    columns: Option<u32>,
+    /// Labels down the height, at least 1. Default 8, in landscape 3.
+    #[schemars(range(min = 1))]
+    rows: Option<u32>,
+    /// Blank space in mm between neighbouring labels: `x` between columns,
+    /// `y` between rows. Default 0.
+    #[serde(default)]
+    gap: LabelGap,
+    /// Space in mm at the edges of the sheet outside the label area; a side
+    /// left out is 0. Default 0.
+    #[serde(default)]
+    sheet_margins: Padding,
+    /// Unused space in mm inside every label; a side left out is 0. Default
+    /// 5 on every side.
+    label_margins: Option<Padding>,
+}
+
+/// Whole sheet of `render_preview`.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetParams {
+    /// Data rows, one label each, `[{field: value}]`, e.g. those of
+    /// get_data_rows. They fill the sheets as print_labels prints them.
+    /// Without rows, one label with field defaults.
+    #[serde(default)]
+    rows: Vec<Row>,
+    /// 1-based number of the sheet to show. Default 1.
+    #[serde(default = "first_sheet")]
+    #[schemars(range(min = 1))]
+    number: usize,
+}
+
+fn first_sheet() -> usize {
+    1
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -176,11 +231,16 @@ pub struct PreviewParams {
     /// the editor window.
     doc: String,
     /// Values for the template's fields, `{field: value}`, e.g. a row of
-    /// get_data_rows. Fields without a value use their default.
+    /// get_data_rows. Fields without a value use their default. Not with
+    /// `sheet`.
     data: Option<Map<String, Value>>,
+    /// Shows a whole sheet of a document on `label_sheet` media, with the
+    /// labels of `rows` in place, instead of one label.
+    sheet: Option<SheetParams>,
     /// Preview pixels per printer dot, above 0 and at most 32. Default 4
-    /// for tape; for a page the scale that renders its long side at 2000
-    /// pixels (A4 at 300 dpi: 0.57), at most 1. Tape at the default scale
+    /// for tape; for a page, a whole label sheet or one label of it the
+    /// scale that renders its long side at 2000 pixels (A4 at 300 dpi:
+    /// 0.57), at most 1. Tape at the default scale
     /// shows printer dots. Not with `pixels_per_mm`.
     scale: Option<f32>,
     /// Preview pixels per mm, an alternative to `scale`: above 0 and at
@@ -196,7 +256,8 @@ pub struct PreviewParams {
     /// dot; `smooth` below that and for vector pages at every scale. The
     /// result's `mode` names the look drawn.
     mode: Option<ModeRequest>,
-    /// Outline the printable area and mark the margins; default false.
+    /// Outline the printable area and mark the margins; with `sheet`,
+    /// outline every label of the sheet instead. Default false.
     overlays: Option<bool>,
 }
 
@@ -497,14 +558,109 @@ fn page_size_info(pwg: &str) -> Option<PageSizeInfo> {
     })
 }
 
+/// Media `new_template` creates.
+enum NewMedia {
+    /// Tape of this size in mm.
+    Tape(f64),
+    Page(PageMedia),
+    LabelSheet(LabelSheetMedia),
+}
+
+impl NewMedia {
+    /// Reads the media of `p`. Fails unless `p` names exactly one, and for
+    /// values that do not apply to it.
+    fn of(p: &NewParams) -> Res<Self> {
+        let invalid = |m: &str| Err(ToolError::Mcp(format!("Invalid arguments: {m}")));
+        match (p.size, &p.page_size, &p.label_sheet) {
+            (Some(_), None, None) if p.output.is_some() => {
+                invalid("`output` needs `page_size` or `label_sheet`, tape always prints raster")
+            }
+            (Some(size), None, None) => Ok(Self::Tape(size)),
+            (None, Some(size), None) => {
+                page_media(size, p.landscape.unwrap_or(false), p.resolution, p.output)
+                    .map(Self::Page)
+            }
+            (None, None, Some(_)) if p.landscape.is_some() => {
+                invalid("`landscape` needs `page_size`, use `label_sheet.landscape`")
+            }
+            (None, None, Some(sheet)) => {
+                let page = page_media(&sheet.page_size, sheet.landscape, p.resolution, p.output)?;
+                sheet.media(&page).map(Self::LabelSheet)
+            }
+            _ => invalid("give exactly one of `size`, `page_size` and `label_sheet`"),
+        }
+    }
+}
+
+impl LabelSheetParams {
+    /// Returns the label sheet on the paper of `page`, whose margins are the
+    /// default label margins.
+    fn media(&self, page: &PageMedia) -> Res<LabelSheetMedia> {
+        let default = page.to_label_sheet();
+        let count = |name: &str, given: Option<u32>, default: NonZeroU32| match given {
+            Some(v) => NonZeroU32::new(v).ok_or_else(|| {
+                ToolError::Mcp(format!(
+                    "Invalid `label_sheet.{name}` 0, expected 1 or above"
+                ))
+            }),
+            None => Ok(default),
+        };
+        let media = LabelSheetMedia {
+            columns: count("columns", self.columns, default.columns)?,
+            rows: count("rows", self.rows, default.rows)?,
+            gap: self.gap,
+            sheet_margins: self.sheet_margins,
+            label_margins: self.label_margins.unwrap_or(default.label_margins),
+            paper: default.paper,
+        };
+        let sides = |m: &Padding| {
+            [
+                ("left", m.left),
+                ("right", m.right),
+                ("top", m.top),
+                ("bottom", m.bottom),
+            ]
+        };
+        let lengths = [("gap", "x", media.gap.x), ("gap", "y", media.gap.y)]
+            .into_iter()
+            .chain(sides(&media.sheet_margins).map(|(side, v)| ("sheet_margins", side, v)))
+            .chain(sides(&media.label_margins).map(|(side, v)| ("label_margins", side, v)));
+        for (name, key, v) in lengths {
+            if !(v.is_finite() && v >= 0.0) {
+                return Err(ToolError::Mcp(format!(
+                    "Invalid `label_sheet.{name}.{key}` {}, expected 0 or above",
+                    format_mm(v)
+                )));
+            }
+        }
+        for axis in [Axis::X, Axis::Y] {
+            let (name, label) = (axis.size_name(), media.label_size(axis));
+            if label <= 0.0 {
+                return Err(ToolError::Mcp(format!(
+                    "Missing space for labels across {name}: `label_sheet.sheet_margins` and `label_sheet.gap` cover sheet {name} {} mm",
+                    format_mm(media.paper.outer(axis))
+                )));
+            }
+            if media.usable_size(axis) <= 0.0 {
+                return Err(ToolError::Mcp(format!(
+                    "Missing usable area in label: `label_sheet.label_margins` across {name} {} mm, label {name} {} mm",
+                    format_mm(media.label_margins.across(axis)),
+                    format_mm(label)
+                )));
+            }
+        }
+        Ok(media)
+    }
+}
+
 /// Resolves `spec` (common name, PWG name or `<W>x<H>mm`) to page media at
 /// `resolution` with `output`, turned to landscape when `landscape`.
 fn page_media(
     spec: &str,
     landscape: bool,
     resolution: Option<u32>,
-    output: PageOutput,
-) -> Res<Media> {
+    output: Option<PageOutput>,
+) -> Res<PageMedia> {
     let spec = spec.trim();
     let named = common_page_sizes()
         .find(|pwg| page_display_name(pwg).is_some_and(|n| n.eq_ignore_ascii_case(spec)));
@@ -524,22 +680,21 @@ fn page_media(
             "Unknown page size `{spec}`: use a name from list_page_sizes, a PWG media name or <W>x<H>mm"
         ))
     })?;
-    let mut media = Media::page(size);
-    if let Media::Page(p) = &mut media {
-        if landscape && p.height > p.width {
-            std::mem::swap(&mut p.width, &mut p.height);
-        }
-        if let Some(dpi) = resolution {
-            if !(72..=1200).contains(&dpi) {
-                return Err(ToolError::Mcp(format!(
-                    "Unsupported resolution {dpi}, expected 72 to 1200 for a page"
-                )));
-            }
-            p.resolution = dpi;
-        }
-        p.output = output;
+    let resolution = resolution.unwrap_or(DEFAULT_PAGE_RESOLUTION);
+    if !(72..=1200).contains(&resolution) {
+        return Err(ToolError::Mcp(format!(
+            "Unsupported resolution {resolution}, expected 72 to 1200 on paper"
+        )));
     }
-    Ok(media)
+    let mut paper = PaperSpec::new(size.width_mm(), size.height_mm(), resolution);
+    paper.output = output.unwrap_or_default();
+    if landscape && !paper.is_landscape() {
+        paper = paper.turned();
+    }
+    Ok(PageMedia {
+        paper,
+        margins: Padding::uniform(DEFAULT_PAGE_MARGIN_MM),
+    })
 }
 
 /// Output of `list_documents`.
@@ -600,7 +755,8 @@ pub struct FontFace {
 /// image.
 #[derive(Serialize)]
 pub struct PreviewInfo {
-    /// Label length along the feed in mm; for a page, the sheet's long side.
+    /// Label length along the feed in mm; for a page, the sheet's long side;
+    /// for a label of a sheet, its size along the sheet's long side.
     length: f64,
     width_px: u32,
     height_px: u32,
@@ -609,13 +765,37 @@ pub struct PreviewInfo {
     issues: Vec<Issue>,
     /// Printable area of the document's tape; for a page, the area inside
     /// its margins (`printable_height` down the page, `content_length`
-    /// across it).
+    /// across it), and for a label sheet the same of one label.
     layout: LayoutFacts,
     /// Resolved sizes of text, barcode and QR elements.
     elements: Vec<ElementFacts>,
     /// Resolved box of every element in mm, in label coordinates (as in
     /// measure_labels).
     bounds: Vec<ElementBounds>,
+}
+
+/// Output of `render_preview` for a whole sheet besides the image; as text
+/// only, like [`PreviewInfo`].
+#[derive(Serialize)]
+pub struct SheetPreviewInfo {
+    /// 1-based number of the sheet shown.
+    sheet: usize,
+    /// Number of sheets the rows fill.
+    sheets: usize,
+    /// Number of labels on all sheets, one per row.
+    labels: usize,
+    /// 1-based numbers of the rows on this sheet.
+    rows: Vec<usize>,
+    /// Long side of the sheet in mm.
+    length: f64,
+    width_px: u32,
+    height_px: u32,
+    /// Look the image was drawn in: `dots` or `smooth`.
+    mode: PreviewMode,
+    /// Issues of the rows on this sheet.
+    issues: Vec<Issue>,
+    /// Printable area of one label.
+    layout: LayoutFacts,
 }
 
 #[tool_router(router = document_router, vis = "pub(crate)")]
@@ -650,7 +830,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Create label template",
-        description = "Creates an empty, unsaved template and returns its document id and the printable area (`layout`: printable_height, printable_dots, resolution). With `size`: laminated Brother P-touch tape of that width at a `resolution` (default: the default printer's). With `page_size` (see list_page_sizes), optionally `landscape`: a page for an ordinary page printer, 5 mm margins, 300 dpi and `output` `vector` by default (`raster` prints a bitmap at `resolution`); its `layout` is the area inside the margins. Add content with apply_commands; change the media with the `update_media` command.",
+        description = "Creates an empty, unsaved template and returns its document id and the printable area (`layout`: printable_height, printable_dots, resolution). With `size`: laminated Brother P-touch tape of that width at a `resolution` (default: the default printer's). With `page_size` (see list_page_sizes), optionally `landscape`: a page for an ordinary page printer, 5 mm margins, 300 dpi and `output` `vector` by default (`raster` prints a bitmap at `resolution`); its `layout` is the area inside the margins. With `label_sheet` {page_size, landscape?, columns?, rows?, gap? {x, y}, sheet_margins?, label_margins?}, e.g. {\"page_size\":\"A4\",\"columns\":2,\"rows\":7}: paper for a page printer with a grid of equal labels, 3 x 8 labels without gap and sheet margins and 5 mm label margins by default, `resolution` and `output` as for a page; the template designs one label, its `layout` is the area inside the margins of that label, and each data row prints one label. Give exactly one of `size`, `page_size` and `label_sheet`. Add content with apply_commands; change the media with the `update_media` command.",
         output_schema = schema_for_output::<Created>(),
         annotations(
             read_only_hint = false,
@@ -661,31 +841,16 @@ impl StripsmithServer {
     fn new_template(&self, Parameters(p): Parameters<NewParams>) -> CallToolResult {
         reply_structured((|| -> Res<_> {
             let name = p.name.as_deref().unwrap_or("untitled");
-            let size = match (p.size, &p.page_size) {
-                (Some(_), None) if p.output.is_some() => {
-                    return Err(ToolError::Mcp(
-                        "Invalid arguments: `output` needs `page_size`, tape always prints raster"
-                            .to_owned(),
-                    ));
-                }
-                (Some(size), None) => size,
-                (None, Some(page)) => {
-                    let media = page_media(
-                        page,
-                        p.landscape.unwrap_or(false),
-                        p.resolution,
-                        p.output.unwrap_or_default(),
-                    )?;
-                    let mut ws = self.lock();
-                    let id = ws.new_document_on(media, name);
-                    let layout = ws.layout(&id).ok();
-                    return Ok(Created { doc: id, layout });
-                }
-                _ => {
-                    return Err(ToolError::Mcp(
-                        "Invalid arguments: give either `size` or `page_size`".to_owned(),
-                    ));
-                }
+            let on_paper = |media: Media| {
+                let mut ws = self.lock();
+                let id = ws.new_document_on(media, name);
+                let layout = ws.layout(&id).ok();
+                Ok(Created { doc: id, layout })
+            };
+            let size = match NewMedia::of(&p)? {
+                NewMedia::Tape(size) => size,
+                NewMedia::Page(page) => return on_paper(Media::Page(page)),
+                NewMedia::LabelSheet(sheet) => return on_paper(Media::LabelSheet(sheet)),
             };
             if !(size > 0.0 && size.is_finite()) {
                 return Err(ToolError::Mcp(format!(
@@ -962,7 +1127,7 @@ sets the size rule per axis (a number is fixed mm; hug takes the content size, w
 {\"op\":\"update_element\",\"id\":\"text-1\",\"properties\":{\"content\":\"New\",\"align\":{\"horizontal\":\"center\"},\"rotation\":90}} \
 merges a JSON merge patch into the element's kind (null resets a key); \
 {\"op\":\"update_media\",\"properties\":{\"resolution\":360}} \
-merges a JSON merge patch into the media (size, resolution, length, margins, material; the printable size of Brother tape follows the size, material and resolution; a `page` takes width, height, margins, resolution and output (`vector` or `raster`), e.g. {\"type\":\"page\",\"width\":210,\"height\":297}); \
+merges a JSON merge patch into the media (size, resolution, length, margins, material; the printable size of Brother tape follows the size, material and resolution; a `page` takes width, height, margins, resolution and output (`vector` or `raster`), e.g. {\"type\":\"page\",\"width\":210,\"height\":297}; a `label_sheet` takes width, height, resolution and output of the sheet, columns, rows, gap {x, y}, sheet_margins and label_margins {left, right, top, bottom}, e.g. {\"type\":\"label_sheet\",\"width\":210,\"height\":297,\"columns\":3,\"rows\":8}, then {\"columns\":4} or {\"label_margins\":{\"top\":2}} alone; another `type` starts from its defaults and keeps nothing of the old media, so give width, height and, for a label sheet, columns and rows; to turn paper, swap width and height, and on a label sheet also columns and rows, gap x and y); \
 {\"op\":\"auto_layout\",\"ids\":[\"text-1\",\"text-2\"]} \
 wraps sibling elements in auto-layout frames inferred from their positions (horizontal rows, stacked in a vertical frame). \
 Layout-derived values are optional and computed from the label laid out for `row` (default: field defaults) when absent: `placements` of set_layout, ungroup and group_elements, `position` and `size` of move_to_parent, `bounds` of auto_layout. \
@@ -1078,7 +1243,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "List page sizes",
-        description = "Lists the common page sizes for new_template `page_size`: name (`A4`, `Letter`, `#10 envelope`), PWG media name and portrait size in mm. Other sizes work as `custom_<W>x<H>mm_<W>x<H>mm` or `<W>x<H>mm`. The paper a page printer holds and supports, with margins, is in printer_status (printing allowed only). Does not contact a printer.",
+        description = "Lists the common page sizes for new_template `page_size` and `label_sheet.page_size`: name (`A4`, `Letter`, `#10 envelope`), PWG media name and portrait size in mm. Other sizes work as `custom_<W>x<H>mm_<W>x<H>mm` or `<W>x<H>mm`. The paper a page printer holds and supports, with margins, is in printer_status, and use_printer_paper sets it on a document (printing allowed only). Does not contact a printer.",
         output_schema = schema_for_output::<PageSizeList>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
@@ -1119,14 +1284,12 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "Render label preview",
-        description = "Renders the label (for page media, the sheet) as a PNG image (image content) and returns its `length` in mm, pixel size (`width_px`, `height_px`), the look drawn (`mode`: `dots` shows printer dots as printed, `smooth` shows antialiased coverage at the preview scale and is the fast one for large pages; request one with `mode`, default `auto`), render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields; the document's own data rows take no part (see get_data_rows). A required field without a value does not stop the preview: text shows the placeholder (`{{ name }}`), codes and images stay blank, a red frame marks each affected element, and `issues` has a `missing_value` error for it; printing refuses such a row. Look at the image after edits.",
+        description = "Renders the label (for page media, the page; for label_sheet media, one label, or with `sheet` a whole sheet) as a PNG image (image content) and returns its `length` in mm, pixel size (`width_px`, `height_px`), the look drawn (`mode`: `dots` shows printer dots as printed, `smooth` shows antialiased coverage at the preview scale and is the fast one for large pages; request one with `mode`, default `auto`), render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields; the document's own data rows take no part (see get_data_rows). A required field without a value does not stop the preview: text shows the placeholder (`{{ name }}`), codes and images stay blank, a red frame marks each affected element, and `issues` has a `missing_value` error for it; printing refuses such a row. `sheet` {rows?, number?}, for label_sheet media only, shows sheet `number` (default 1) with one label per row in the places they print in, and returns `sheet`, `sheets` (how many the rows fill), `labels` (on all sheets), `rows` (row numbers on this sheet), `length`, `width_px`, `height_px`, `mode`, `issues` of those rows and `layout` of one label, without `elements` and `bounds`: measure_labels has the boxes per row. Look at the image after edits.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {
         reply_blocks((|| -> Res<_> {
             let defaults = PreviewRequest::default();
-            let data = p.data.unwrap_or_default();
-            let mut ws = self.lock();
             let id = Self::doc_id(&p.doc);
             let request = PreviewRequest {
                 scale: match (p.scale, p.pixels_per_mm) {
@@ -1143,9 +1306,40 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
                 mode: p.mode.unwrap_or(defaults.mode),
                 overlays: p.overlays.unwrap_or(defaults.overlays),
             };
-            let out = ws.render_preview(&id, &data, request)?;
-            drop(ws);
-            let image = ContentBlock::image(STANDARD.encode(&out.png), "image/png");
+            let image = |png: &[u8]| ContentBlock::image(STANDARD.encode(png), "image/png");
+            if let Some(sheet) = p.sheet {
+                if p.data.is_some() {
+                    return Err(ToolError::Mcp(
+                        "Invalid arguments: `data` and `sheet` exclude each other, use `sheet.rows`"
+                            .to_owned(),
+                    ));
+                }
+                let index = sheet.number.checked_sub(1).ok_or_else(|| {
+                    ToolError::Mcp("Invalid `sheet.number` 0, expected 1 or above".to_owned())
+                })?;
+                let out = self.lock().render_sheet_preview(
+                    &id,
+                    &sheet.rows,
+                    index,
+                    &SHEET_ALLOCATOR,
+                    request,
+                )?;
+                let info = SheetPreviewInfo {
+                    sheet: sheet.number,
+                    sheets: out.sheets,
+                    labels: out.labels,
+                    rows: out.rows,
+                    length: out.length_mm,
+                    width_px: out.width,
+                    height_px: out.height,
+                    mode: out.mode,
+                    issues: out.issues,
+                    layout: out.layout,
+                };
+                return Ok(vec![image(&out.png), json_content(&info)?]);
+            }
+            let data = p.data.unwrap_or_default();
+            let out = self.lock().render_preview(&id, &data, request)?;
             let info = PreviewInfo {
                 length: out.length_mm,
                 width_px: out.width,
@@ -1156,13 +1350,13 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
                 elements: out.facts,
                 bounds: out.bounds,
             };
-            Ok(vec![image, json_content(&info)?])
+            Ok(vec![image(&out.png), json_content(&info)?])
         })())
     }
 
     #[tool(
         title = "Measure label layout",
-        description = "Resolves the layout of each data row without drawing: hugged text and QR codes take their content size, fill and auto-layout frames place their children. Returns per row the label length (`length` in mm) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates: x along the feed from the end of the leading margin, y across from the top of the printable area), or `error` when the row cannot render. A row without a value for a required field names it in `missing`; its length and bounds hold for the placeholder text. Same values as render_preview and printing use. For page media `length` is the sheet's long side (the feed length), and x runs across the page, y down it as in the design view.",
+        description = "Resolves the layout of each data row without drawing: hugged text and QR codes take their content size, fill and auto-layout frames place their children. Returns per row the label length (`length` in mm) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates: x along the feed from the end of the leading margin, y across from the top of the printable area), or `error` when the row cannot render. A row without a value for a required field names it in `missing`; its length and bounds hold for the placeholder text. Same values as render_preview and printing use. For page media `length` is the sheet's long side (the feed length), and x runs across the page, y down it as in the design view. For label_sheet media each row is one label: `length` is its size along the sheet's long side, and x and y start inside the margins of the label.",
         output_schema = schema_for_output::<MeasureOutcome>(),
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]

@@ -5,8 +5,11 @@
 //!   ([`state`]), printer resolution ([`target`]: P-touch or page
 //!   printer), mDNS and CUPS discovery ([`discover`]), and status, tape,
 //!   session and print operations ([`printing`]; page jobs in
-//!   [`page_print`]). Operations return structured outcomes; warnings and
-//!   template issues are data ([`Warning`], [`Issue`]).
+//!   [`page_print`], the reference sheet of a label sheet in
+//!   [`reference_sheet`], paper taken from a page printer in [`paper`]).
+//!   Operations
+//!   return structured outcomes; warnings and template issues are data
+//!   ([`Warning`], [`Issue`]).
 //! - Documents: [`Workspace`] holds open templates with undo history,
 //!   resources, data rows ([`rows`]) and a shared renderer for interactive
 //!   front ends; commands
@@ -30,8 +33,10 @@ pub mod issue;
 pub mod load;
 pub mod model;
 pub mod page_print;
+pub mod paper;
 pub mod preview;
 pub mod printing;
+pub mod reference_sheet;
 pub mod rows;
 pub mod state;
 pub mod tapes;
@@ -50,17 +55,21 @@ pub use error::{AppError, Failure, Result};
 pub use issue::{Issue, Note, Warning, has_errors, row_tag};
 pub use load::{
     DesignTarget, Loaded, PAGE_PREVIEW_LONG_SIDE, TAPE_PREVIEW_SCALE, default_preview_scale,
-    design_target, load_template, missing_assets, new_template, profile_for, read_font_dirs,
-    renderer, template_profile, template_target,
+    default_sheet_preview_scale, design_target, load_template, missing_assets, new_template,
+    profile_for, read_font_dirs, renderer, template_profile, template_target,
 };
 pub use model::{
     DetectedModel, ModelSource, UnsupportedModel, detect_model, effective_profile,
     mismatch_warning, percent_encode,
 };
-pub use page_print::{PageJob, PagePlan, PlannedOutput, describe_page_size, plan_page_job};
+pub use page_print::{
+    PageContent, PageJob, PagePlan, PaperMedia, PlannedOutput, PrintedPages, SHEET_ALLOCATOR,
+    describe_page_size, plan_page_job,
+};
+pub use paper::{PaperFromPrinter, PrinterPaper, paper_from_printer};
 pub use preview::{
-    DrawnPreview, MAX_PREVIEW_SCALE, ModeRequest, PreviewRequest, PreviewScale, auto_mode,
-    draw_preview,
+    DrawnPreview, MAX_PREVIEW_SCALE, ModeRequest, PreviewRequest, PreviewScale, PreviewSheets,
+    auto_mode, draw_preview,
 };
 pub use printing::{
     CheckState, Completion, DetectedTape, FinishAction, FinishOutcome, LoadedTape, PageStatus,
@@ -70,15 +79,18 @@ pub use printing::{
     job_warnings, loaded_tape, print, printer_tape, start, state_name, status, tape_check,
     tape_set, tape_show,
 };
+pub use reference_sheet::{ReferenceSheet, ReferenceSheetOutcome, print_reference_sheet};
 pub use rows::{DataRows, ImportedRows, field_renames, import_rows};
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
+pub use stripsmith_printer::JobMedia;
 pub use stripsmith_render::{
-    BarcodeFacts, ElementBounds, ElementFacts, FactsKind, LabelScene, MeasuredLabel, PreviewMode,
-    QrFacts, TextFacts,
+    BarcodeFacts, ElementBounds, ElementFacts, FactsKind, FillFromStart, LabelScene, MeasuredLabel,
+    PreviewMode, QrFacts, SheetAllocator, TextFacts,
 };
 pub use tapes::{list_tapes, parse_tapes, tape_products, tapes_path};
-pub use target::{PageTarget, PtouchTarget, Target};
+pub use target::{PageTarget, PtouchTarget, Target, resolve};
 pub use workspace::{
     ApplyOptions, ApplyOutcome, DocId, DocumentInfo, EDITOR_ALIAS, EmbedOutcome, LayoutFacts,
-    OpenDocument, PreviewOutcome, PrintSnapshot, Workspace, WorkspaceOptions, layout_of,
+    OpenDocument, PreviewOutcome, PrintSnapshot, PrinterPaperOutcome, SheetPreviewOutcome,
+    Workspace, WorkspaceOptions, layout_of,
 };

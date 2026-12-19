@@ -469,7 +469,8 @@ impl eframe::App for StripsmithApp {
             self.printers
                 .evaluate_status(self.editor.template(), &catalogue);
         }
-        self.editor.inspector.printer = PrinterView::of(&self.printers, self.print.busy());
+        self.editor.inspector.printer =
+            PrinterView::of(&self.printers, self.print.busy(), self.editor.template());
         self.handle_close(&ctx);
         self.shortcuts(&ctx);
         let p = theme::current(ui);
@@ -561,6 +562,11 @@ impl eframe::App for StripsmithApp {
             &mut self.editor.toasts,
         );
         self.tape_from_printer();
+        // After `finish_pass`: the edit a click on the button ended counts.
+        if std::mem::take(&mut self.editor.inspector.print_reference_sheet) {
+            self.print
+                .print_reference_sheet(&ctx, &self.editor, &self.printers);
+        }
         self.editor.publish_selection(&ctx);
         self.track_recent();
         self.editor.zoom_mode = self.editor.view.mode();

@@ -1,7 +1,8 @@
 //! Background preview rendering.
 //!
 //! One worker thread builds label scenes and rasterizes them for the
-//! canvas, drag previews, data panel thumbnails and the print dialog, and
+//! canvas, drag previews, data panel thumbnails and the print dialog, which
+//! shows label sheets with the scenes of their labels in place, and
 //! measures label lengths for the data panel. Building and measuring take
 //! the workspace lock on the worker; rasterizing, colouring and creating
 //! the texture run without it. Frames only queue jobs and take replies, so
@@ -19,11 +20,13 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, ColorImage, Pos2, Rect, pos2, vec2};
+use eframe::egui::{self, ColorImage, Pos2, Rect, TextureHandle, Vec2, pos2, vec2};
 use stripsmith_app::{DocId, ElementFacts, Issue, LabelScene, MeasuredLabel, Row, template_target};
 use stripsmith_mcp::SharedWorkspace;
-use stripsmith_model::{Media, Template};
-use stripsmith_render::{PixelRect, RasterScale, Rasterizer, RenderError, Scene};
+use stripsmith_model::{LabelSheetMedia, Media, Template};
+use stripsmith_render::{
+    ComposedSheet, PixelRect, RasterScale, Rasterizer, RenderError, Scene, SheetLayout,
+};
 
 use crate::data_panel::row_hash;
 use crate::preview::{Look, PreviewImage, Region};
@@ -32,6 +35,10 @@ use crate::state::lock_ws;
 
 /// Document scenes the worker keeps for later rasters.
 pub const CACHED_SCENES: usize = 16;
+
+/// Labels of a sheet built per hold of the workspace lock, so a dense sheet
+/// keeps no other client of the workspace waiting for long.
+const SHEET_BATCH: usize = 16;
 
 /// Longest time [`PreviewWait::Await`] waits for the worker.
 pub const AWAIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -58,7 +65,7 @@ pub enum Slot {
     Canvas,
     /// Label lengths of the data panel's rows.
     Lengths,
-    /// Page or label `n` of the print dialog's preview strip.
+    /// Label, page or sheet `n` of the print dialog's preview strip.
     Print(usize),
     /// Data panel thumbnail of row `n`.
     Thumb(usize),
@@ -81,6 +88,36 @@ impl SceneKey {
             Self::Document { doc, .. } | Self::Draft { doc, .. } => doc,
         }
     }
+}
+
+/// Identity of the labels of a print job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelsKey {
+    pub doc: DocId,
+    pub revision: u64,
+    /// Hash of the rows of the job ([`crate::data_panel::rows_hash`]).
+    pub rows: u64,
+}
+
+/// Identity of a sheet preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetKey {
+    pub labels: LabelsKey,
+    /// Number of the sheet ([`ComposedSheet::sheet`]).
+    pub sheet: usize,
+}
+
+/// Sheet of a print job to preview.
+#[derive(Debug, Clone)]
+pub struct SheetJob {
+    pub key: SheetKey,
+    /// Media of the document at the revision of `key`.
+    pub media: Box<LabelSheetMedia>,
+    pub sheet: ComposedSheet,
+    /// Rows of the whole job; the labels of `sheet` index them.
+    pub rows: Arc<[Row]>,
+    /// Size the sheet fits into, physical pixels.
+    pub size: Vec2,
 }
 
 /// Work for the worker.
@@ -109,6 +146,8 @@ pub enum Job {
         revision: u64,
         rows: Vec<(u64, Row)>,
     },
+    /// Raster of a whole label sheet.
+    Sheet(SheetJob),
 }
 
 /// Scene with what building it found out.
@@ -155,6 +194,14 @@ pub enum Reply {
         doc: DocId,
         revision: u64,
         lengths: Vec<(u64, Result<f64, String>)>,
+    },
+    /// Raster of a sheet job, or the unchanged library message why a label
+    /// or the sheet cannot render. A sheet of another revision than the
+    /// document's current one gets no reply: the UI asks again when it
+    /// shows the new revision.
+    Sheet {
+        key: SheetKey,
+        image: Result<PreviewImage, String>,
     },
 }
 
@@ -294,7 +341,7 @@ impl Worker {
             let reply = std::panic::catch_unwind(AssertUnwindSafe(|| self.job(slot, job)));
             {
                 let mut state = shared.lock();
-                if let Ok(reply) = reply {
+                if let Ok(Some(reply)) = reply {
                     state.replies.insert(slot, reply);
                 }
                 state.busy = false;
@@ -304,9 +351,9 @@ impl Worker {
         }
     }
 
-    fn job(&mut self, slot: Slot, job: Job) -> Reply {
+    fn job(&mut self, slot: Slot, job: Job) -> Option<Reply> {
         let name = format!("preview-{slot:?}");
-        match job {
+        Some(match job {
             Job::Document {
                 doc,
                 revision,
@@ -333,7 +380,14 @@ impl Worker {
                 revision,
                 rows,
             } => self.measure(doc, revision, rows),
-        }
+            Job::Sheet(job) => {
+                let image = self.sheet(&job, &name)?;
+                Reply::Sheet {
+                    key: job.key,
+                    image,
+                }
+            }
+        })
     }
 
     fn cached(&mut self, key: &SceneKey) -> Option<Arc<SceneInfo>> {
@@ -459,13 +513,8 @@ impl Worker {
         let (look, window) = match region {
             Region::Window { look, window } => (look, window),
             Region::Fit { size } => {
-                let (w, h) = scene.preview_size(RasterScale::DESIGN);
-                let (w, h) = (w as f32, h as f32);
-                let px_per_dot = (size.x / w).min(size.y / h);
-                (
-                    Look::for_screen(&info.media, f64::from(px_per_dot)),
-                    Rect::from_min_size(Pos2::ZERO, vec2(w, h)),
-                )
+                let image = scene.preview_size(RasterScale::DESIGN);
+                fit(&info.media, image, size)
             }
         };
         let s = look.scale();
@@ -498,8 +547,7 @@ impl Worker {
             Ok(img) => img,
             Err(e) => return Some(Err(e.to_string())),
         };
-        let image = ColorImage::from_rgba_unmultiplied([rect.width, rect.height], img.as_raw());
-        let texture = self.ctx.load_texture(name, image, look.filter());
+        let texture = self.texture(name, [rect.width, rect.height], img.as_raw(), look);
         let layout = |v: i64| (v as f64 / s) as f32;
         Some(Ok(PreviewImage {
             texture,
@@ -507,6 +555,63 @@ impl Worker {
             look,
             ms: ms_since(started),
         }))
+    }
+
+    /// Creates a texture of `size` pixels `rgba`.
+    fn texture(&self, name: &str, size: [usize; 2], rgba: &[u8], look: Look) -> TextureHandle {
+        let image = ColorImage::from_rgba_unmultiplied(size, rgba);
+        self.ctx.load_texture(name, image, look.filter())
+    }
+
+    /// Rasterizes a whole label sheet into a texture named `name`; `None`
+    /// when the document is not at the job's revision.
+    fn sheet(&mut self, job: &SheetJob, name: &str) -> Option<Result<PreviewImage, String>> {
+        let started = Instant::now();
+        let mut scenes: HashMap<usize, Scene> = HashMap::with_capacity(job.sheet.labels.len());
+        for batch in job.sheet.labels.chunks(SHEET_BATCH) {
+            let rows: Vec<Row> = batch.iter().map(|l| job.rows[l.label].clone()).collect();
+            let LabelsKey { doc, revision, .. } = &job.key.labels;
+            let mut ws = lock_ws(&self.workspace);
+            if ws.revision(doc).ok() != Some(*revision) {
+                return None;
+            }
+            let built = ws.label_scenes(doc, &rows);
+            drop(ws);
+            match built {
+                Ok(built) => {
+                    scenes.extend(batch.iter().zip(built).map(|(l, b)| (l.label, b.scene)))
+                }
+                Err(e) => return Some(Err(e.to_string())),
+            }
+        }
+        let image = self.sheet_image(job, &scenes, name);
+        Some(match image {
+            Ok((texture, window, look)) => Ok(PreviewImage {
+                texture,
+                window,
+                look,
+                ms: ms_since(started),
+            }),
+            Err(e) => Err(e.to_string()),
+        })
+    }
+
+    /// Draws the sheet of `job` with `scenes` by label index. Returns the
+    /// texture, the sheet in layout pixels and the look.
+    fn sheet_image(
+        &mut self,
+        job: &SheetJob,
+        scenes: &HashMap<usize, Scene>,
+        name: &str,
+    ) -> Result<(TextureHandle, Rect, Look), RenderError> {
+        let layout = SheetLayout::new(&job.media, job.media.paper.resolution)?;
+        let page = layout.page(&job.sheet, |label| &scenes[&label])?;
+        let media = Media::LabelSheet((*job.media).clone());
+        let (look, window) = fit(&media, page.preview_size(RasterScale::DESIGN), job.size);
+        let scale = RasterScale::new(look.scale())?;
+        let img = page.preview(&mut self.rasterizer, scale, look.mode())?;
+        let size = [img.width() as usize, img.height() as usize];
+        Ok((self.texture(name, size, img.as_raw(), look), window, look))
     }
 
     fn measure(&mut self, doc: DocId, revision: u64, rows: Vec<(u64, Row)>) -> Reply {
@@ -528,6 +633,18 @@ impl Worker {
             lengths: rows.into_iter().map(|(h, _)| h).zip(results).collect(),
         }
     }
+}
+
+/// Returns the look of a whole preview of `media`, `image` layout pixels
+/// large, fitted into `size` physical pixels, and its rectangle in layout
+/// pixels.
+fn fit(media: &Media, image: (u32, u32), size: Vec2) -> (Look, Rect) {
+    let image = vec2(image.0 as f32, image.1 as f32);
+    let px_per_dot = (size / image).min_elem();
+    (
+        Look::for_screen(media, f64::from(px_per_dot)),
+        Rect::from_min_size(Pos2::ZERO, image),
+    )
 }
 
 /// Returns the length of a measured label, or the message that names its

@@ -1,6 +1,7 @@
 //! Print dialog: rows to print, preview strip, cut mode, chain printing,
 //! tape check and the print job on a background thread. For a page
-//! printer: rows, page previews, the paper check and its override.
+//! printer: rows, previews of the pages or whole label sheets, the paper
+//! check and its override.
 //!
 //! Nothing is sent before the user presses Print. The job prints a
 //! snapshot of the document (`Workspace::print_snapshot`), so the shared
@@ -11,25 +12,31 @@
 //! dialog stays open with its tape check. The job's warnings and issues
 //! show as one warning toast either way.
 
-use eframe::egui::{self, Color32, Id, Modal, RichText, Stroke, StrokeKind, Ui, pos2, vec2};
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, Id, Modal, RichText, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as icon;
 use stripsmith_app::{
-    AppError, Completion, DocId, PageJob, PagePlan, PrintOptions, PrintOutcome, PrintSnapshot,
-    PrintedJob, PrinterKind, PrinterStore, Row, TapeCheck, job_warnings, plan_page_job, tape_check,
+    Completion, DocId, PageJob, PagePlan, PaperMedia, PrintOptions, PrintOutcome, PrintSnapshot,
+    PrintedJob, PrinterKind, PrinterStore, Row, SHEET_ALLOCATOR, TapeCheck, job_warnings,
+    plan_page_job, tape_check,
 };
-use stripsmith_model::{PageOutput, Severity, Template, missing_fields, page_display_name};
+use stripsmith_model::{
+    LabelSheetMedia, Media, PageOutput, Severity, Template, missing_fields, page_display_name,
+};
 use stripsmith_printer::error::Mm;
+use stripsmith_render::{ComposedSheet, SheetLayout};
 
-use crate::data_panel::row_hash;
+use crate::data_panel::{row_hash, rows_hash};
 use crate::files::{dialog_frame, primary_button, secondary_button};
 use crate::preview::{PreviewImage, Region};
-use crate::preview_worker::{Job, Reply, SceneKey, Slot};
+use crate::preview_worker::{Job, LabelsKey, Reply, SceneKey, SheetJob, SheetKey, Slot};
 use crate::printer_dialogs::error_with_link;
-use crate::printer_panel::{PrinterPanel, page_text};
+use crate::printer_panel::{PrinterPanel, paper_text};
 use crate::state::Editor;
 use crate::task::Task;
 use crate::toasts::{Level, Link, Message, Toasts};
-use crate::{tape_legend, theme};
+use crate::{reference_sheet, sheets, tape_legend, theme};
 
 /// Labels drawn in the preview strip; longer batches show the first ones.
 const PREVIEW_LIMIT: usize = 24;
@@ -41,6 +48,11 @@ const PAGE_PREVIEW_LIMIT: usize = 8;
 /// Height of a page in the preview strip, points: tall enough to show
 /// where the content sits on the sheet.
 const PAGE_PREVIEW_HEIGHT: f32 = 2.0 * PREVIEW_HEIGHT;
+/// Height of a label sheet in the preview strip, points: the labels on it
+/// stay large enough to tell apart.
+const SHEET_PREVIEW_HEIGHT: f32 = 2.0 * PAGE_PREVIEW_HEIGHT;
+/// Label sheets drawn in the preview strip.
+const SHEET_PREVIEW_LIMIT: usize = 8;
 
 /// Error toast of a job the checks refused; the dialog's tape check
 /// shows the reasons.
@@ -81,6 +93,8 @@ pub enum JobResult {
     /// Printed; summary in the CLI's words, with the session the job
     /// started or ended.
     Printed(String),
+    /// Printed the reference sheet; summary.
+    ReferencePrinted(String),
     /// Issues refused the job; nothing was sent.
     Refused,
     /// Library message.
@@ -97,61 +111,141 @@ pub struct JobReport {
     pub issue_url: Option<String>,
 }
 
-/// Preview of one label or page of the strip, rendered by the preview
-/// worker.
-enum PreviewLabel {
+/// State of one picture of the strip, rendered by the preview worker.
+enum Drawn<T> {
     Pending,
-    Ready {
-        image: PreviewImage,
-        length_mm: f64,
-    },
-    /// The row cannot render: unchanged library message.
+    Ready(T),
+    /// The label, page or sheet cannot render: unchanged library message.
     Failed(String),
+}
+
+/// Preview of one label or page.
+struct LabelImage {
+    image: PreviewImage,
+    length_mm: f64,
+}
+
+/// Label or page of one data row.
+struct RowPreview {
+    /// Hash of the row shown.
+    row: u64,
+    drawn: Drawn<LabelImage>,
+}
+
+/// Label sheets of the job.
+struct PlacedSheets {
+    /// Every sheet that gets a label.
+    sheets: Vec<ComposedSheet>,
+    /// Pictures of the first sheets, at most [`SHEET_PREVIEW_LIMIT`].
+    drawn: Vec<Drawn<PreviewImage>>,
+}
+
+/// Pictures of the preview strip.
+enum Strip {
+    /// The first rows, one label or page each.
+    Rows(Vec<RowPreview>),
+    /// Whole label sheets.
+    Sheets {
+        /// Hash of all rows of the job.
+        rows: u64,
+        /// Library message when the labels have no place on a sheet.
+        placed: Result<PlacedSheets, String>,
+    },
 }
 
 /// Preview strip of the rows to print.
 struct Preview {
-    /// Document, revision and the hash of each row shown.
-    key: (DocId, u64, Vec<u64>),
-    labels: Vec<PreviewLabel>,
+    doc: DocId,
+    revision: u64,
+    strip: Strip,
 }
 
 impl Preview {
+    /// Returns the number of worker slots the strip uses.
+    fn slots(&self) -> usize {
+        match &self.strip {
+            Strip::Rows(rows) => rows.len(),
+            Strip::Sheets { placed, .. } => placed.as_ref().map_or(0, |p| p.drawn.len()),
+        }
+    }
+
     /// Returns the length of the labels rendered so far, mm.
     fn length_mm(&self) -> f64 {
-        self.labels
-            .iter()
-            .map(|l| match l {
-                PreviewLabel::Ready { length_mm, .. } => *length_mm,
-                PreviewLabel::Pending | PreviewLabel::Failed(_) => 0.0,
+        let Strip::Rows(rows) = &self.strip else {
+            return 0.0;
+        };
+        rows.iter()
+            .map(|r| match &r.drawn {
+                Drawn::Ready(l) => l.length_mm,
+                Drawn::Pending | Drawn::Failed(_) => 0.0,
             })
             .sum()
     }
 
-    /// Takes the worker's replies for the labels still pending.
-    fn receive(&mut self, editor: &Editor) {
-        for (n, label) in self.labels.iter_mut().enumerate() {
-            let Some(Reply::Scene { scene, image }) = editor.previews.take(Slot::Print(n)) else {
-                continue;
-            };
-            let SceneKey::Document { doc, row, .. } = &scene.key else {
-                continue;
-            };
-            if *doc != self.key.0 || Some(row) != self.key.2.get(n) {
-                continue;
-            }
-            *label = match (&scene.built, image) {
-                (Err(e), _) => PreviewLabel::Failed(e.clone()),
-                (Ok(_), Some(Err(e))) => PreviewLabel::Failed(e),
-                (Ok(built), Some(Ok(image))) => PreviewLabel::Ready {
-                    image,
-                    length_mm: built.resolved.length_mm,
-                },
-                (Ok(_), None) => {
-                    PreviewLabel::Failed("[canvas error]: Nothing rendered".to_owned())
-                }
-            };
+    /// Returns the number of label sheets of the job; `None` for other
+    /// media and labels without a place.
+    fn sheet_count(&self) -> Option<usize> {
+        match &self.strip {
+            Strip::Rows(_) => None,
+            Strip::Sheets { placed, .. } => placed.as_ref().ok().map(|p| p.sheets.len()),
         }
+    }
+
+    /// Takes the worker's replies for the pictures still pending.
+    fn receive(&mut self, editor: &Editor) {
+        match &mut self.strip {
+            Strip::Rows(rows) => {
+                for (n, shown) in rows.iter_mut().enumerate() {
+                    if let Some(reply) = editor.previews.take(Slot::Print(n)) {
+                        shown.receive(&self.doc, reply);
+                    }
+                }
+            }
+            Strip::Sheets { rows, placed } => {
+                let Ok(PlacedSheets { sheets, drawn }) = placed else {
+                    return;
+                };
+                let labels = LabelsKey {
+                    doc: self.doc.clone(),
+                    revision: self.revision,
+                    rows: *rows,
+                };
+                for (n, (sheet, drawn)) in sheets.iter().zip(drawn).enumerate() {
+                    let Some(Reply::Sheet { key, image }) = editor.previews.take(Slot::Print(n))
+                    else {
+                        continue;
+                    };
+                    if key.labels == labels && key.sheet == sheet.sheet {
+                        *drawn = match image {
+                            Ok(image) => Drawn::Ready(image),
+                            Err(e) => Drawn::Failed(e),
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl RowPreview {
+    /// Applies `reply` when it shows this row of `doc`.
+    fn receive(&mut self, doc: &DocId, reply: Reply) {
+        let Reply::Scene { scene, image } = reply else {
+            return;
+        };
+        match &scene.key {
+            SceneKey::Document { doc: d, row, .. } if d == doc && *row == self.row => {}
+            _ => return,
+        }
+        self.drawn = match (&scene.built, image) {
+            (Err(e), _) => Drawn::Failed(e.clone()),
+            (Ok(_), Some(Err(e))) => Drawn::Failed(e),
+            (Ok(built), Some(Ok(image))) => Drawn::Ready(LabelImage {
+                image,
+                length_mm: built.resolved.length_mm,
+            }),
+            (Ok(_), None) => Drawn::Failed("[canvas error]: Nothing rendered".to_owned()),
+        };
     }
 }
 
@@ -209,8 +303,27 @@ impl PrintDialog {
         self.job.is_some()
     }
 
-    /// Collects a finished job and shows its result as toasts; a printed
-    /// job closes the dialog. Returns whether one finished.
+    /// Starts printing the reference sheet of the open document on the
+    /// selected printer, unless a job is running. The job locks the
+    /// workspace on its own thread.
+    pub fn print_reference_sheet(
+        &mut self,
+        ctx: &egui::Context,
+        editor: &Editor,
+        panel: &PrinterPanel,
+    ) {
+        let Some(printer) = panel.selected.clone().filter(|_| !self.busy()) else {
+            return;
+        };
+        let workspace = Arc::clone(&editor.workspace);
+        let (doc, template) = (editor.doc.clone(), editor.template().clone());
+        self.job = Some(Task::spawn(ctx, "Printing reference sheet", move || {
+            reference_sheet::run_job(&printer, &workspace, &doc, template)
+        }));
+    }
+
+    /// Collects a finished job and shows its result as toasts; printed
+    /// rows close the dialog. Returns whether a job finished.
     pub fn poll(&mut self, toasts: &mut Toasts) -> bool {
         let Some(result) = self.job.as_ref().and_then(Task::poll) else {
             return false;
@@ -227,6 +340,11 @@ impl PrintDialog {
                 toasts.push(Level::Ok, text);
                 toasts.extend(notes);
                 self.open = false;
+            }
+            // The dialog may have opened for another job meanwhile.
+            JobResult::ReferencePrinted(text) => {
+                toasts.push(Level::Ok, text);
+                toasts.extend(notes);
             }
             JobResult::Refused => {
                 toasts.extend(notes);
@@ -305,18 +423,17 @@ fn printed_text(out: &PrintOutcome, keep: bool) -> String {
     s
 }
 
-/// Returns `Printed 3 pages on A4 at 300 dpi (job 12, completed)`; vector
-/// output reads `as vector PDF` instead of the resolution.
+/// Returns `Printed 3 pages on A4 at 300 dpi (job 12, completed)`, for a
+/// label sheet `Printed 23 labels on 2 sheets of A4 ...`. Vector output
+/// reads `as vector PDF` instead of the resolution.
 pub fn page_job_text(j: &PageJob) -> String {
-    let paper = page_display_name(&j.media).unwrap_or_else(|| j.media.clone());
     let how = match j.output {
         PageOutput::Vector => "as vector PDF".to_owned(),
         PageOutput::Raster => format!("at {} dpi", j.dpi),
     };
     format!(
-        "Printed {} page{} on {paper} {how} (job {}, {})",
-        j.pages,
-        if j.pages == 1 { "" } else { "s" },
+        "Printed {} {how} (job {}, {})",
+        j.describe(),
         j.job_id,
         j.state.keyword()
     )
@@ -330,8 +447,18 @@ pub enum JobMode {
         half_cut: bool,
         chain: ChainPrinting,
     },
-    /// Page printer: one page per row, as one job outside any session.
+    /// Page printer: one page or sheet label per row, as one job outside
+    /// any session.
     Page,
+}
+
+/// Returns what one data row prints: a page, or a label on tape or a label
+/// sheet.
+fn row_noun(media: &Media) -> &'static str {
+    match media {
+        Media::Page(_) => "page",
+        Media::Tape(_) | Media::Label(_) | Media::LabelSheet(_) => "label",
+    }
 }
 
 /// Runs the job. On tape, chain printing enabled opens a session if
@@ -457,10 +584,7 @@ fn start_job(
     };
     let n = snapshot.rows.len();
     let allow = d.allow_mismatch;
-    let what = match mode {
-        JobMode::Tape { .. } => "label",
-        JobMode::Page => "page",
-    };
+    let what = row_noun(&snapshot.template.media);
     d.job = Some(Task::spawn(
         ctx,
         format!("Printing {n} {what}{}", if n == 1 { "" } else { "s" }),
@@ -469,133 +593,278 @@ fn start_job(
 }
 
 /// Queues the preview strip on the preview worker when the rows or the
-/// document changed, and takes the labels rendered since the last frame.
+/// document changed, and takes the pictures rendered since the last frame.
 fn refresh_preview(ctx: &egui::Context, editor: &Editor, d: &mut PrintDialog, indices: &[usize]) {
-    let (limit, height) = if editor.template().media.as_page().is_some() {
+    let info = editor.info();
+    let media = &editor.template().media;
+    let data = editor.rows().rows();
+    let rows = || indices.iter().map(|i| &data[*i]);
+    // Pages and sheets on paper show larger than labels on tape.
+    let (limit, height) = if media.paper().is_some() {
         (PAGE_PREVIEW_LIMIT, PAGE_PREVIEW_HEIGHT)
     } else {
         (PREVIEW_LIMIT, PREVIEW_HEIGHT)
     };
-    let rows: Vec<Row> = indices
-        .iter()
-        .take(limit)
-        .map(|i| editor.rows().rows()[*i].clone())
-        .collect();
-    let info = editor.info();
-    let key = (info.id, info.revision, rows.iter().map(row_hash).collect());
-    if let Some(p) = d.preview.as_mut().filter(|p| p.key == key) {
-        p.receive(editor);
-        return;
+    if let Some(p) = d
+        .preview
+        .as_mut()
+        .filter(|p| p.doc == info.id && p.revision == info.revision)
+    {
+        // The revision fixes the media, and with it the kind of strip.
+        let current = match &p.strip {
+            Strip::Rows(shown) => rows()
+                .take(limit)
+                .map(row_hash)
+                .eq(shown.iter().map(|r| r.row)),
+            Strip::Sheets { rows: hash, .. } => rows_hash(rows()) == *hash,
+        };
+        if current {
+            p.receive(editor);
+            return;
+        }
     }
-    let before = d.preview.as_ref().map_or(0, |p| p.labels.len());
-    for n in rows.len()..before {
+    // A picture fits the strip's height; its width follows.
+    let size = |height: f32| vec2(f32::INFINITY, height * ctx.pixels_per_point());
+    let (strip, jobs) = match media {
+        Media::LabelSheet(sheet) => {
+            let rows: Arc<[Row]> = rows().cloned().collect();
+            let key = LabelsKey {
+                doc: info.id.clone(),
+                revision: info.revision,
+                rows: rows_hash(rows.iter()),
+            };
+            sheet_strip(sheet, &key, &rows, size(SHEET_PREVIEW_HEIGHT))
+        }
+        Media::Tape(_) | Media::Label(_) | Media::Page(_) => {
+            let (shown, jobs) = rows()
+                .take(limit)
+                .map(|row| {
+                    let shown = RowPreview {
+                        row: row_hash(row),
+                        drawn: Drawn::Pending,
+                    };
+                    let job = Job::Document {
+                        doc: info.id.clone(),
+                        revision: info.revision,
+                        data: row.clone(),
+                        region: Some(Region::Fit { size: size(height) }),
+                    };
+                    (shown, job)
+                })
+                .unzip();
+            (Strip::Rows(shown), jobs)
+        }
+    };
+    let mut preview = Preview {
+        doc: info.id,
+        revision: info.revision,
+        strip,
+    };
+    let before = d.preview.as_ref().map_or(0, Preview::slots);
+    for n in jobs.len()..before {
         editor.previews.cancel(Slot::Print(n));
     }
-    // Pages fit the strip's height; their width follows.
-    let size = vec2(f32::INFINITY, height * ctx.pixels_per_point());
-    let mut preview = Preview {
-        labels: rows.iter().map(|_| PreviewLabel::Pending).collect(),
-        key,
-    };
-    for (n, row) in rows.into_iter().enumerate() {
-        editor.previews.submit(
-            Slot::Print(n),
-            Job::Document {
-                doc: preview.key.0.clone(),
-                revision: preview.key.1,
-                data: row,
-                region: Some(Region::Fit { size }),
-            },
-        );
+    for (n, job) in jobs.into_iter().enumerate() {
+        editor.previews.submit(Slot::Print(n), job);
     }
     preview.receive(editor);
     d.preview = Some(preview);
 }
 
-/// Draws the preview strip: labels side by side, cut marks between them
-/// and after the last one; pages side by side without marks.
-fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, mode: JobMode) {
-    let p = theme::current(ui);
+/// Places the job's `rows`, identified by `key`, on sheets of `media` as the
+/// print does. Returns the strip and the worker jobs of its pictures.
+fn sheet_strip(
+    media: &LabelSheetMedia,
+    key: &LabelsKey,
+    rows: &Arc<[Row]>,
+    size: Vec2,
+) -> (Strip, Vec<Job>) {
+    let composed = SheetLayout::new(media, media.paper.resolution)
+        .and_then(|layout| layout.compose(rows.len(), &SHEET_ALLOCATOR));
+    let (placed, jobs) = match composed {
+        Ok(sheets) => {
+            let jobs: Vec<Job> = sheets
+                .iter()
+                .take(SHEET_PREVIEW_LIMIT)
+                .map(|sheet| {
+                    Job::Sheet(SheetJob {
+                        key: SheetKey {
+                            labels: key.clone(),
+                            sheet: sheet.sheet,
+                        },
+                        media: Box::new(media.clone()),
+                        sheet: sheet.clone(),
+                        rows: Arc::clone(rows),
+                        size,
+                    })
+                })
+                .collect();
+            let drawn = jobs.iter().map(|_| Drawn::Pending).collect();
+            (Ok(PlacedSheets { sheets, drawn }), jobs)
+        }
+        Err(e) => (Err(e.to_string()), Vec::new()),
+    };
+    let strip = Strip::Sheets {
+        rows: key.rows,
+        placed,
+    };
+    (strip, jobs)
+}
+
+/// Draws the preview strip of `total` rows: labels side by side, cut marks
+/// between them and after the last one; pages and sheets side by side
+/// without marks.
+fn preview_strip(ui: &mut Ui, d: &PrintDialog, total: usize, mode: JobMode, media: &Media) {
     let Some(preview) = &d.preview else {
         return;
     };
-    let height = match mode {
-        JobMode::Tape { .. } => PREVIEW_HEIGHT,
-        JobMode::Page => PAGE_PREVIEW_HEIGHT,
-    };
+    match &preview.strip {
+        Strip::Rows(rows) => row_strip(ui, rows, total, mode, media),
+        Strip::Sheets {
+            placed: Ok(placed), ..
+        } => strip_area(ui, SHEET_PREVIEW_HEIGHT, |ui| {
+            // Room for the outline of the first sheet.
+            ui.add_space(1.0);
+            for (sheet, drawn) in placed.sheets.iter().zip(&placed.drawn) {
+                let name = format!(
+                    "Sheet {}, {}",
+                    sheet.sheet + 1,
+                    sheets::counted(sheet.labels.len(), "label")
+                );
+                picture(ui, drawn, |i| i, SHEET_PREVIEW_HEIGHT, true, &name);
+                ui.add_space(8.0);
+            }
+            more(ui, placed.sheets.len() - placed.drawn.len());
+        }),
+        Strip::Sheets { placed: Err(e), .. } => {
+            let p = theme::current(ui);
+            ui.add(egui::Label::new(RichText::new(e).color(p.error_text)).wrap());
+        }
+    }
+}
+
+/// Shows `contents` side by side in a horizontal scroll area for pictures
+/// of `height` points.
+fn strip_area(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::horizontal()
         .id_salt("print-preview")
         .max_height(height + 22.0)
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                for (i, label) in preview.labels.iter().enumerate() {
-                    match label {
-                        PreviewLabel::Ready { image, .. } => {
-                            let size = image.window.size();
-                            let w = size.x * height / size.y;
-                            let r = ui.add(
-                                egui::Image::new((image.texture.id(), vec2(w, height)))
-                                    .bg_fill(Color32::WHITE),
-                            );
-                            let hover = match mode {
-                                JobMode::Tape { .. } => format!("Label {}", i + 1),
-                                JobMode::Page => {
-                                    // White sheets need an edge on a light dialog.
-                                    ui.painter().rect_stroke(
-                                        r.rect,
-                                        0.0,
-                                        Stroke::new(1.0, p.border),
-                                        StrokeKind::Outside,
-                                    );
-                                    format!("Page {}", i + 1)
-                                }
-                            };
-                            r.on_hover_text(hover);
-                        }
-                        PreviewLabel::Failed(e) => {
-                            ui.add_sized(
-                                [60.0, height],
-                                egui::Label::new(RichText::new(icon::WARNING).color(p.error_text)),
-                            )
-                            .on_hover_text(e);
-                        }
-                        PreviewLabel::Pending => {
-                            ui.add_sized(
-                                [60.0, height],
-                                egui::Label::new(RichText::new(icon::HOURGLASS).color(p.text_weak)),
-                            );
-                        }
-                    }
-                    let last = i + 1 == preview.labels.len();
-                    match mode {
-                        JobMode::Tape { half_cut, chain } => cut_mark(
-                            ui,
-                            &p,
-                            if last { false } else { half_cut },
-                            !last || chain == ChainPrinting::Disabled,
-                        ),
-                        JobMode::Page => ui.add_space(8.0),
-                    }
-                }
-                if total > preview.labels.len() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!("+{} more", total - preview.labels.len()))
-                            .color(p.text_weak),
-                    );
-                }
-                if let JobMode::Tape {
-                    chain: ChainPrinting::Enabled,
-                    ..
-                } = mode
-                {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(icon::ARROW_LINE_RIGHT).color(p.text_weak))
-                        .on_hover_text("Last label stays in the printer");
-                }
+                contents(ui);
             });
         });
+}
+
+/// Shows how many pictures the strip leaves out.
+fn more(ui: &mut Ui, hidden: usize) {
+    if hidden > 0 {
+        let p = theme::current(ui);
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("+{hidden} more")).color(p.text_weak));
+    }
+}
+
+/// Draws one picture of the strip `height` points high, or an icon while
+/// it is pending or failed. `edge` outlines it: white paper needs an edge on
+/// a light dialog.
+fn picture<T>(
+    ui: &mut Ui,
+    drawn: &Drawn<T>,
+    image: impl FnOnce(&T) -> &PreviewImage,
+    height: f32,
+    edge: bool,
+    name: &str,
+) {
+    let p = theme::current(ui);
+    match drawn {
+        Drawn::Ready(shown) => {
+            let image = image(shown);
+            let size = image.window.size();
+            let w = size.x * height / size.y;
+            let r = ui.add(
+                egui::Image::new((image.texture.id(), vec2(w, height)))
+                    .bg_fill(Color32::WHITE)
+                    .alt_text(name),
+            );
+            if edge {
+                ui.painter().rect_stroke(
+                    r.rect,
+                    0.0,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Outside,
+                );
+            }
+            r.on_hover_text(name);
+        }
+        Drawn::Failed(e) => {
+            ui.add_sized(
+                [60.0, height],
+                egui::Label::new(RichText::new(icon::WARNING).color(p.error_text)),
+            )
+            .on_hover_text(e);
+        }
+        Drawn::Pending => {
+            ui.add_sized(
+                [60.0, height],
+                egui::Label::new(RichText::new(icon::HOURGLASS).color(p.text_weak)),
+            );
+        }
+    }
+}
+
+/// Draws the labels or pages of the first rows.
+fn row_strip(ui: &mut Ui, rows: &[RowPreview], total: usize, mode: JobMode, media: &Media) {
+    let p = theme::current(ui);
+    let (height, edge) = match mode {
+        JobMode::Tape { .. } => (PREVIEW_HEIGHT, false),
+        JobMode::Page => (PAGE_PREVIEW_HEIGHT, true),
+    };
+    let what = match media {
+        Media::Page(_) => "Page",
+        Media::Tape(_) | Media::Label(_) | Media::LabelSheet(_) => "Label",
+    };
+    strip_area(ui, height, |ui| {
+        for (i, row) in rows.iter().enumerate() {
+            let name = format!("{what} {}", i + 1);
+            picture(ui, &row.drawn, |l| &l.image, height, edge, &name);
+            let last = i + 1 == rows.len();
+            match mode {
+                JobMode::Tape { half_cut, chain } => cut_mark(
+                    ui,
+                    &p,
+                    if last { false } else { half_cut },
+                    !last || chain == ChainPrinting::Disabled,
+                ),
+                JobMode::Page => ui.add_space(8.0),
+            }
+        }
+        more(ui, total - rows.len());
+        if let JobMode::Tape {
+            chain: ChainPrinting::Enabled,
+            ..
+        } = mode
+        {
+            ui.add_space(6.0);
+            ui.label(RichText::new(icon::ARROW_LINE_RIGHT).color(p.text_weak))
+                .on_hover_text("Last label stays in the printer");
+        }
+    });
+}
+
+/// Returns what a job of `n` rows prints on paper, e.g. `3 pages, A4
+/// portrait` or `23 labels on 2 sheets, A4 portrait`.
+fn paper_job_text(template: &Template, preview: Option<&Preview>, n: usize) -> String {
+    let media = &template.media;
+    let count = match preview.and_then(Preview::sheet_count) {
+        Some(sheets) => sheets::labels_on_sheets(n, sheets),
+        None => sheets::counted(n, row_noun(media)),
+    };
+    match media.paper() {
+        Some(paper) => format!("{count}, {}", paper_text(paper)),
+        None => count,
+    }
 }
 
 /// Paints a cut mark: dashed for a half cut, solid with scissors for a
@@ -766,7 +1035,7 @@ enum PaperCheck {
     },
 }
 
-/// Checks the template's page against the selected page printer's last
+/// Checks the template's paper against the selected page printer's last
 /// status, as the job will (`plan_page_job`).
 fn paper_check(panel: &PrinterPanel, template: &Template, allow: bool) -> PaperCheck {
     let Some(report) = panel.page_report() else {
@@ -777,22 +1046,21 @@ fn paper_check(panel: &PrinterPanel, template: &Template, allow: bool) -> PaperC
         Err(e) => return PaperCheck::Unreachable(e.to_string()),
     };
     let name = &report.target.name;
-    let Some(page) = template.media.as_page() else {
-        return PaperCheck::Refused {
-            message: AppError::Print(format!(
-                "Unsupported {} media on page printer `{name}`, expected page media",
-                template.media.type_name()
-            ))
-            .to_string(),
-            needs_override: false,
-        };
+    let media = match PaperMedia::new(&template.media, name) {
+        Ok(media) => media,
+        Err(e) => {
+            return PaperCheck::Refused {
+                message: e.to_string(),
+                needs_override: false,
+            };
+        }
     };
     let needs_override = matches!(
-        plan_page_job(name, page, caps, false, &mut Vec::new()),
+        plan_page_job(name, media, caps, false, &mut Vec::new()),
         Err(e) if e.is_overridable()
     );
     let mut warnings = Vec::new();
-    match plan_page_job(name, page, caps, allow, &mut warnings) {
+    match plan_page_job(name, media, caps, allow, &mut warnings) {
         Ok(plan) => PaperCheck::Planned {
             plan,
             warnings: warnings.iter().map(ToString::to_string).collect(),
@@ -805,8 +1073,9 @@ fn paper_check(panel: &PrinterPanel, template: &Template, allow: bool) -> PaperC
     }
 }
 
-/// Shows the dialog for a page printer: rows, page count and previews,
-/// the paper the job takes, the unloaded paper override, Print.
+/// Shows the dialog for a page printer, or for paper without a printer:
+/// rows, page or label count and previews, the paper the job takes, the
+/// unloaded paper override, Print.
 fn show_page(
     ctx: &egui::Context,
     editor: &mut Editor,
@@ -849,16 +1118,10 @@ fn show_page(
 
             ui.add_space(8.0);
             let n = indices.len();
-            let size = template
-                .media
-                .as_page()
-                .map(|page| format!(", {}", page_text(page)))
-                .unwrap_or_default();
             ui.label(
-                RichText::new(format!("{n} page{}{size}", if n == 1 { "" } else { "s" }))
-                    .color(p.text_weak),
+                RichText::new(paper_job_text(&template, d.preview.as_ref(), n)).color(p.text_weak),
             );
-            preview_strip(ui, d, n, JobMode::Page);
+            preview_strip(ui, d, n, JobMode::Page, &template.media);
 
             ui.add_space(6.0);
             theme::section_heading(ui, "Paper check");
@@ -952,7 +1215,12 @@ pub fn show(
     }
     let indices = d.row_indices(editor);
     refresh_preview(ctx, editor, d, &indices);
-    if panel.selected_kind() == Some(PrinterKind::Page) {
+    // Without a printer, the media decides which settings apply.
+    let on_paper = match panel.selected_kind() {
+        Some(kind) => kind == PrinterKind::Page,
+        None => editor.template().media.paper().is_some(),
+    };
+    if on_paper {
         show_page(ctx, editor, panel, d, &indices);
         return;
     }
@@ -1051,20 +1319,22 @@ pub fn show(
 
         ui.add_space(8.0);
         let n = indices.len();
-        let length = d.preview.as_ref().map_or(0.0, Preview::length_mm);
-        ui.label(
-            RichText::new(format!(
-                "{n} label{}, {} mm of labels",
-                if n == 1 { "" } else { "s" },
-                Mm(length)
-            ))
-            .color(p.text_weak),
-        );
+        let preview = d.preview.as_ref();
+        let text = match &template.media {
+            // The tape check says that the printer does not take them.
+            Media::LabelSheet(_) => paper_job_text(&template, preview, n),
+            Media::Tape(_) | Media::Label(_) | Media::Page(_) => format!(
+                "{}, {} mm of labels",
+                sheets::counted(n, "label"),
+                Mm(preview.map_or(0.0, Preview::length_mm))
+            ),
+        };
+        ui.label(RichText::new(text).color(p.text_weak));
         let mode = JobMode::Tape {
             half_cut: d.cut == CutChoice::HalfCut,
             chain: d.chain,
         };
-        preview_strip(ui, d, n, mode);
+        preview_strip(ui, d, n, mode, &template.media);
 
         ui.add_space(6.0);
         theme::section_heading(ui, "Tape check");

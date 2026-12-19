@@ -3,22 +3,27 @@
 //! responder. No job reaches a real printer or CUPS queue: the printer is
 //! addressed by its own URI.
 
-#[path = "../../stripsmith-printer/tests/support/responder.rs"]
-mod responder;
+#[path = "support/fake.rs"]
+mod fake;
 mod support;
 
 use std::path::Path;
 
-use responder::{Responder, reply};
+use fake::responder::reply;
+use fake::{Fake, keywords};
 use serde_json::json;
 use stripsmith_app::{
-    Note, PrintOptions, PrintedJob, StatusReport, Workspace, WorkspaceOptions, finish, start,
-    status, tape_show,
+    Note, PrintOptions, PrintSnapshot, PrintedJob, PrintedPages, StatusReport, Workspace,
+    WorkspaceOptions, finish, start, status, tape_show,
 };
-use stripsmith_model::PageOutput;
-use stripsmith_printer::ipp::{IppValue, Message, group, op};
-use stripsmith_printer::page::DocumentFormat;
-use stripsmith_printer::page::JobState;
+use stripsmith_model::{Bitmap, Command, Media, PageOutput, Severity, Template};
+use stripsmith_printer::ipp::{Message, group, op};
+use stripsmith_printer::page::{DocumentFormat, JobMedia, JobState, Margins, RasterType, pwg};
+use stripsmith_render::pdf::{self, Paper};
+use stripsmith_render::{
+    FillFromStart, Rasterizer, RenderTarget, Renderer, RendererOptions, Scene, ScenePage,
+    SheetLayout,
+};
 use support::ippeve::{EvePrinter, a4_template, page_template};
 
 fn workspace() -> Workspace {
@@ -99,7 +104,7 @@ fn page_template_prints_without_tape_notes() {
     let Some(PrintedJob::Page(job)) = &out.job else {
         panic!("{:?}", out.job);
     };
-    assert_eq!(job.pages, 2);
+    assert_eq!(job.content, PrintedPages::Pages { pages: 2 });
     assert_eq!(job.media, "iso_a4_210x297mm");
     assert_eq!(job.state, JobState::Completed, "{job:?}\n{}", eve.log());
     assert_eq!(eve.documents().len(), 1);
@@ -108,7 +113,8 @@ fn page_template_prints_without_tape_notes() {
     let out = ws
         .print(&id, Some(&uri), &rows(&["Ada"]), &opts_plain())
         .unwrap();
-    assert_eq!(out.job.unwrap().as_page().unwrap().pages, 1);
+    let content = out.job.unwrap().as_page().unwrap().content;
+    assert_eq!(content, PrintedPages::Pages { pages: 1 });
 
     // Sessions, `finish` and tape refuse with one print error.
     for e in [
@@ -167,6 +173,22 @@ fn unsupported_size_and_tape_media_refuse() {
     assert!(
         e.to_string()
             .starts_with("[print error]: Unsupported tape media on page printer"),
+        "{e}"
+    );
+
+    let label: Media = serde_json::from_value(json!(
+        {"type": "label", "width": 60, "height": 40}
+    ))
+    .unwrap();
+    ws.apply(&tape, vec![Command::SetMedia { media: label }])
+        .unwrap();
+    let e = ws
+        .print(&tape, Some(&uri), &[], &PrintOptions::default())
+        .unwrap_err();
+    let e_text = e.to_string();
+    assert!(
+        e_text.starts_with("[print error]: Unsupported label media on page printer")
+            && e_text.ends_with(", expected page or label_sheet media"),
         "{e}"
     );
     assert!(e.notes.is_empty(), "{:?}", e.notes);
@@ -305,54 +327,6 @@ fn missing_required_value_refuses_pages() {
     }
 }
 
-fn keywords(values: &[&str]) -> Vec<IppValue> {
-    values
-        .iter()
-        .map(|v| IppValue::Keyword((*v).into()))
-        .collect()
-}
-
-/// Starts a printer with A4 paper and 5 mm margins that takes `format` and
-/// lists `scaling` in `print-scaling-supported`. Validate-Job answers with
-/// `validate`; jobs complete at once.
-fn fake_printer(
-    format: &'static str,
-    scaling: &'static [&'static str],
-    validate: fn() -> Message,
-) -> Responder {
-    Responder::start(move |m, _| match m.code {
-        op::GET_PRINTER_ATTRIBUTES => {
-            let mut m = reply(0);
-            let g = m.group_mut(group::PRINTER);
-            g.push("printer-state", vec![IppValue::Enum(3)]);
-            g.push(
-                "document-format-supported",
-                vec![IppValue::MimeMediaType(format.into())],
-            );
-            g.push("media-supported", keywords(&["iso_a4_210x297mm"]));
-            g.push("media-ready", keywords(&["iso_a4_210x297mm"]));
-            g.push("media-col-supported", keywords(&["media-size"]));
-            for side in ["top", "bottom", "left", "right"] {
-                g.push(
-                    &format!("media-{side}-margin-supported"),
-                    vec![IppValue::Integer(500)],
-                );
-            }
-            g.push("print-scaling-supported", keywords(scaling));
-            m
-        }
-        op::VALIDATE_JOB => validate(),
-        op::PRINT_JOB => {
-            let mut m = reply(0);
-            let g = m.group_mut(group::JOB);
-            g.push("job-id", vec![IppValue::Integer(1)]);
-            g.push("job-state", vec![IppValue::Enum(9)]);
-            m
-        }
-        _ => reply(0x0501),
-    })
-}
-
 /// Pages print whatever the printer answers about scaling, with one warning
 /// when it may scale.
 #[test]
@@ -375,7 +349,12 @@ fn scaling_warns_once() {
         (&["auto"], accept, true),
         (&["auto"], ignore_scaling, true),
     ] {
-        let printer = fake_printer("application/pdf", scaling, validate);
+        let printer = Fake {
+            scaling,
+            validate,
+            ..Fake::default()
+        }
+        .start();
         let uri = printer.uri().to_string();
         let mut ws = workspace();
         let id = ws.open(&path).unwrap();
@@ -396,4 +375,298 @@ fn scaling_warns_once() {
         }
         assert_eq!(notes, expected, "{scaling:?}");
     }
+}
+
+/// Returns a label sheet of 2 × 3 labels on A4, or 3 × 2 turned, whose
+/// size differs from the paper by `off` mm, with the first `names` as rows.
+/// The text is bound to the required field `name`.
+fn sheet_snapshot(output: &str, turned: bool, off: f64, names: &[&str]) -> PrintSnapshot {
+    let mut template: Template = serde_json::from_value(json!({
+        "name": "Labels",
+        "media": {
+            "type": "label_sheet", "width": 210.0 + off, "height": 297.0 + off,
+            "columns": 2, "rows": 3,
+            "gap": {"x": 2, "y": 3},
+            "sheet_margins": {"left": 4, "right": 5, "top": 6, "bottom": 7},
+            "label_margins": {"left": 1, "right": 2, "top": 3, "bottom": 1.5},
+            "resolution": 300, "output": output
+        },
+        "fields": [{"name": "name", "when_missing": "required"}],
+        "elements": [
+            {
+                "id": "text", "position": {"x": 2, "y": 2},
+                "size": {"width": 60, "height": 20},
+                "kind": {"type": "text", "content": "{{ name }}", "size": 30}
+            },
+            {
+                "id": "corner", "position": {"x": 0, "y": 0},
+                "size": {"width": 2, "height": 1}, "kind": {"type": "frame", "fill": true}
+            }
+        ]
+    }))
+    .unwrap();
+    if turned {
+        let sheet = template.media.as_label_sheet().unwrap().turned();
+        template.media = Media::LabelSheet(sheet);
+    }
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("sheet.json");
+    std::fs::write(&path, serde_json::to_string(&template).unwrap()).unwrap();
+    let mut ws = workspace();
+    let id = ws.open(&path).unwrap();
+    let rows = rows(names).into_iter().enumerate();
+    ws.print_snapshot(&id, rows.map(|(i, r)| (i + 1, r)).collect())
+        .unwrap()
+}
+
+fn a4_media() -> JobMedia {
+    JobMedia {
+        name: "iso_a4_210x297mm".into(),
+        width: 21000,
+        height: 29700,
+        margins: Margins {
+            top: 500,
+            bottom: 500,
+            left: 500,
+            right: 500,
+        },
+    }
+}
+
+/// Returns `src` on A4 at 300 dpi, centred in whole dots.
+fn centred(src: &Bitmap) -> Bitmap {
+    let (w, h) = a4_media().size_dots(300);
+    let shift = |to: usize, from: usize| (to as isize - from as isize) / 2;
+    let (dp, dl) = (shift(w, src.width()), shift(h, src.length()));
+    let mut out = Bitmap::new(w, h);
+    for line in 0..h {
+        for pin in 0..w {
+            let l = line.checked_add_signed(-dl).filter(|l| *l < src.length());
+            let p = pin.checked_add_signed(-dp).filter(|p| *p < src.width());
+            if let (Some(l), Some(p)) = (l, p) {
+                out.set(line, pin, src.get(l, p));
+            }
+        }
+    }
+    out
+}
+
+/// Returns the scene of every row of `snapshot` at 300 dpi.
+fn scenes(snapshot: &PrintSnapshot) -> Vec<Scene> {
+    let mut renderer = Renderer::new(RendererOptions {
+        system_fonts: false,
+    });
+    snapshot
+        .rows
+        .iter()
+        .map(|(_, row)| {
+            let target = RenderTarget::Page { dpi: 300 };
+            renderer
+                .scene(&snapshot.template, row, target, &snapshot.resources)
+                .unwrap()
+                .scene
+        })
+        .collect()
+}
+
+/// Returns the document a job of `snapshot` sends to A4 in `format`,
+/// written from the [`ScenePage`]s of its sheets.
+fn sheet_document(snapshot: &PrintSnapshot, format: DocumentFormat) -> Vec<u8> {
+    let scenes = scenes(snapshot);
+    let layout = SheetLayout::new(snapshot.template.media.as_label_sheet().unwrap(), 300).unwrap();
+    let pages: Vec<ScenePage<'_>> = layout
+        .compose(scenes.len(), &FillFromStart)
+        .unwrap()
+        .iter()
+        .map(|s| layout.page(s, |i| &scenes[i]).unwrap())
+        .collect();
+    match format {
+        DocumentFormat::Pdf => {
+            let paper = Paper {
+                width_mm: 210.0,
+                height_mm: 297.0,
+            };
+            pdf::write_pages(&pages, paper).unwrap()
+        }
+        DocumentFormat::PwgRaster(kind) => {
+            let mut rasterizer = Rasterizer::new();
+            let bitmaps: Vec<Bitmap> = pages
+                .iter()
+                .map(|p| centred(&p.bitmap(&mut rasterizer).unwrap()))
+                .collect();
+            pwg::write(&bitmaps, 300, kind, &a4_media())
+        }
+    }
+}
+
+const PWG_BLACK: DocumentFormat = DocumentFormat::PwgRaster(RasterType::Black1);
+const EIGHT: [&str; 8] = ["Ada", "Bo", "Cleo", "Dag", "Eva", "Finn", "Gro", "Hal"];
+
+/// Eight labels on sheets of six print as one job of two A4 pages, with the
+/// labels on the dots of [`ScenePage`]: vector and raster, portrait and
+/// landscape, on paper of the same size and 0.4 mm off.
+#[test]
+fn label_sheets_print() {
+    for (output, format) in [("vector", DocumentFormat::Pdf), ("raster", PWG_BLACK)] {
+        for (turned, off) in [(false, 0.0), (true, 0.0), (false, 0.4), (true, -0.4)] {
+            let case = format!("{output}, turned {turned}, {off} mm");
+            let printer = Fake {
+                format: format.mime_type(),
+                ..Fake::default()
+            }
+            .start();
+            let snapshot = sheet_snapshot(output, turned, off, &EIGHT);
+            let uri = printer.uri().to_string();
+            let out = snapshot
+                .clone()
+                .print(Some(&uri), &PrintOptions::default())
+                .unwrap();
+            assert!(out.notes.is_empty(), "{case}: {:?}", out.notes);
+            let job = out.job.as_ref().unwrap().as_page().unwrap();
+            assert_eq!(
+                job.content,
+                PrintedPages::LabelSheets {
+                    labels: 8,
+                    pages: 2
+                }
+            );
+            assert_eq!((job.format, job.dpi), (format, 300), "{case}");
+            assert_eq!(job.media, "iso_a4_210x297mm");
+            let json = serde_json::to_value(out.job.as_ref().unwrap()).unwrap();
+            assert_eq!(
+                (&json["kind"], &json["labels"], &json["pages"]),
+                (&json!("page"), &json!(8), &json!(2))
+            );
+
+            let seen = printer.seen();
+            let print = seen.iter().find(|s| s.msg.code == op::PRINT_JOB).unwrap();
+            let attributes = print.msg.group(group::JOB).unwrap();
+            assert_eq!(
+                attributes.first("media-col").unwrap().to_string(),
+                "{media-size={x-dimension=21000 y-dimension=29700} media-top-margin=500 \
+                 media-bottom-margin=500 media-left-margin=500 media-right-margin=500}"
+            );
+            assert_eq!(attributes.text("print-scaling"), Some("none"));
+            // `assert!`: the documents are too large to print.
+            assert!(print.doc == sheet_document(&snapshot, format), "{case}");
+            if format == DocumentFormat::Pdf {
+                let text = String::from_utf8_lossy(&print.doc);
+                assert!(text.contains("/Count 2 >>"), "{case}");
+            }
+        }
+    }
+}
+
+/// `ippeveprinter` takes the same documents.
+#[test]
+fn label_sheets_print_on_ippeveprinter() {
+    for (output, format) in [("vector", DocumentFormat::Pdf), ("raster", PWG_BLACK)] {
+        let Some(eve) = EvePrinter::start(&format!("sheet-{output}")) else {
+            return;
+        };
+        let snapshot = sheet_snapshot(output, output == "raster", 0.0, &EIGHT);
+        let out = snapshot
+            .clone()
+            .print(Some(&eve.uri()), &opts_plain())
+            .unwrap_or_else(|e| panic!("{e}: {:?}\n{}", e.notes, eve.log()));
+        let job = out.job.as_ref().unwrap().as_page().unwrap();
+        assert!(job.is_completed(), "{job:?}\n{}", eve.log());
+        assert_eq!((job.content.pages(), job.format), (2, format));
+        let docs = eve.documents();
+        assert_eq!(docs.len(), 1, "{docs:?}");
+        let data = std::fs::read(&docs[0]).unwrap();
+        assert!(data == sheet_document(&snapshot, format), "{output}");
+    }
+}
+
+/// The margin warning compares the printer's margins with sheet plus label
+/// margins.
+#[test]
+fn label_sheet_margins_warn() {
+    let printer = Fake::default().start();
+    let mut snapshot = sheet_snapshot("vector", false, 0.0, &["Ada"]);
+    let Media::LabelSheet(sheet) = &mut snapshot.template.media else {
+        panic!("label sheet expected");
+    };
+    // 4 + 0.5 mm left is too narrow, 5 + 2 mm right is not.
+    sheet.label_margins.left = 0.5;
+    let uri = printer.uri().to_string();
+    let out = snapshot
+        .print(Some(&uri), &PrintOptions::default())
+        .unwrap();
+    assert!(out.job.is_some());
+    let notes: Vec<String> = out.notes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        notes,
+        [
+            "[printer warning]: Narrower template margins than printer on A4: left 4.5 mm < 5 mm: ink there may not print"
+        ]
+    );
+}
+
+/// Missing required values refuse all sheets before anything is sent, and a
+/// canceled job is an error.
+#[test]
+fn label_sheets_refuse_and_fail_like_pages() {
+    let printer = Fake::default().start();
+    let uri = printer.uri().to_string();
+    let names = ["Ada", "", "Cleo", "Dag", "Eva", "Finn", "Gro", " "];
+    let out = sheet_snapshot("vector", false, 0.0, &names)
+        .print(Some(&uri), &PrintOptions::default())
+        .unwrap();
+    assert!(out.job.is_none());
+    let errors: Vec<String> = out
+        .issues()
+        .filter(|i| i.severity == Severity::Error)
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "[render error]: Missing value for required field `name` (row 2)",
+            "[render error]: Missing value for required field `name` (row 8)",
+        ]
+    );
+    assert_eq!(printer.ops(), [op::GET_PRINTER_ATTRIBUTES]);
+
+    let printer = Fake {
+        state: 7,
+        ..Fake::default()
+    }
+    .start();
+    let uri = printer.uri().to_string();
+    let e = sheet_snapshot("vector", false, 0.0, &["Ada"])
+        .print(Some(&uri), &PrintOptions::default())
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .starts_with("[print error]: Canceled job 1 on page printer `"),
+        "{e}"
+    );
+}
+
+/// A plain page sends the document of [`pdf::write`].
+#[test]
+fn plain_pages_keep_their_pdf() {
+    let printer = Fake::default().start();
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("a4.json");
+    std::fs::write(&path, a4_template(210.0, 297.0)).unwrap();
+    let mut ws = workspace();
+    let id = ws.open(&path).unwrap();
+    let rows = rows(&["Ada", "Grace"]).into_iter().enumerate();
+    let snapshot = ws
+        .print_snapshot(&id, rows.map(|(i, r)| (i + 1, r)).collect())
+        .unwrap();
+    let scenes = scenes(&snapshot);
+    let paper = Paper {
+        width_mm: 210.0,
+        height_mm: 297.0,
+    };
+    let expected = pdf::write(&scenes, paper).unwrap();
+    let uri = printer.uri().to_string();
+    snapshot
+        .print(Some(&uri), &PrintOptions::default())
+        .unwrap();
+    assert!(printer.seen().last().unwrap().doc == expected);
 }

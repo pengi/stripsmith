@@ -96,6 +96,14 @@ page printers; \
 new_template `page_size` creates one (list_page_sizes names the common \
 sizes), x runs across the page and y down it, the printable area is inside \
 the margins, and a page printer prints one page per data row. \
+Label sheet media (`media.type` `label_sheet`: `width`, `height`, \
+`resolution` and `output` of the paper, `columns`, `rows`, `gap`, \
+`sheet_margins`, `label_margins`) is paper with a grid of equal labels: \
+the template designs one label, the printable area is inside the margins of \
+that label, and each data row prints one label, left to right, then down, \
+then on the next sheet. new_template `label_sheet` creates one; \
+render_preview shows one label, or a whole sheet with `sheet` {`rows`, \
+`number`}. \
 Editor window: the document listed with `pinned: true` is open in the \
 stripsmith editor, and the id `editor` names it in every tool. The user \
 sees each change live and undoes it there; it cannot be closed. Its \
@@ -123,7 +131,9 @@ the user can toggle at any time: the server then sends \
 `notifications/tools/list_changed`); they consume tape or paper, so confirm \
 with the user before printing. Page printers (ipp:// URIs) take print_labels \
 or print_auto without sessions; printer_status lists their loaded and \
-supported paper.";
+supported paper, use_printer_paper sets a page printer's paper size and \
+margins on a page or label sheet document, and print_reference_sheet prints \
+a page on normal paper to compare with a label sheet before labels print.";
 
 /// Server handler exposing the stripsmith tools.
 #[derive(Clone)]
