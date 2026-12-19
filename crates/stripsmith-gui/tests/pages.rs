@@ -24,7 +24,9 @@ use stripsmith_gui::preview::{Look, VIEW_MARGIN};
 use stripsmith_gui::printer_dialogs::AddPrinterDialog;
 use stripsmith_gui::printer_panel::MediaSummary;
 use stripsmith_gui::toasts::Level;
-use stripsmith_model::{Command, ElementKind, Field, FontRef, Media, PageSize, TextProps};
+use stripsmith_model::{
+    Command, ElementKind, Field, FontRef, Media, PageOutput, PageSize, TextProps,
+};
 
 fn page_of(h: &Harness<'_, StripsmithApp>) -> stripsmith_model::PageMedia {
     h.state()
@@ -100,6 +102,52 @@ fn media_panel_switches_to_paper_and_back() {
     let media = &h.state().editor.template().media;
     assert_eq!(media.as_tape().map(|t| t.size), Some(12.0));
     assert_eq!(undo_len(&h), before + 2);
+}
+
+/// The Output choice is one undo step, stays when the page turns, and
+/// decides whether a zoomed-in page shows printer dots.
+#[test]
+fn output_choice_sets_look() {
+    let mut h = harness_with(None, ThemePreference::Light);
+    show_panel(&mut h, PanelKind::Media);
+    click_label(&mut h, "Paper");
+    assert!(h.state_mut().editor.apply(vec![add_element(
+        ElementKind::Text(TextProps {
+            content: "Zoom".into(),
+            font: FontRef {
+                family: "DejaVu Sans".into(),
+                ..FontRef::default()
+            },
+            ..TextProps::default()
+        }),
+        [20.0, 20.0, 150.0, 30.0],
+    )]));
+    h.run();
+    assert_eq!(page_of(&h).output, PageOutput::Vector);
+    reveal(&mut h, "Raster");
+    snapshot(&mut h, "page_media_panel_light");
+    let view = &mut h.state_mut().editor.view;
+    (view.zoom, view.fitted) = (6.0, false);
+    h.run();
+    wait_previews(&mut h);
+    let look = |h: &Harness<'_, StripsmithApp>| h.state().editor.preview.image().unwrap().look;
+    assert!(look(&h).scale() > 1.5, "{:?}", look(&h));
+    assert!(matches!(look(&h), Look::Smooth { .. }));
+
+    let before = undo_len(&h);
+    click_label(&mut h, "Raster");
+    wait_previews(&mut h);
+    assert_eq!(page_of(&h).output, PageOutput::Raster);
+    assert_eq!(undo_len(&h), before + 1);
+    assert_eq!(look(&h), Look::Dots);
+    reveal(&mut h, "Landscape");
+    click_label(&mut h, "Landscape");
+    assert_eq!(page_of(&h).output, PageOutput::Raster);
+    for _ in 0..2 {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+    }
+    assert_eq!(page_of(&h).output, PageOutput::Vector);
 }
 
 /// An A4 page renders as a scaled-down sheet: the canvas places the
@@ -414,7 +462,7 @@ fn page_printer_status_and_print_dialog() {
         r#override.click();
         h.run();
     }
-    h.get_by_label_contains("Ready: A4 at 300 dpi");
+    h.get_by_label_contains("Ready: A4 as vector PDF");
     h.get_by_role_and_label(Role::Button, "Print").click();
     h.step();
     wait_for(&mut h, "page job", |a| !a.print.busy());
@@ -432,7 +480,7 @@ fn page_printer_status_and_print_dialog() {
     assert!(
         printed
             .1
-            .starts_with("Printed 2 pages on A4 at 300 dpi (job ")
+            .starts_with("Printed 2 pages on A4 as vector PDF (job ")
             && printed.1.ends_with(", completed)"),
         "{toasts:?}"
     );

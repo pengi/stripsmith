@@ -38,6 +38,10 @@ pub enum RenderError {
     },
     #[error("[render error]: Cannot encode PNG: {0}")]
     Png(String),
+    #[error("[render error]: Missing pages for PDF output")]
+    MissingPages,
+    #[error("[render error]: Unsupported tape scene in PDF output, expected page scene")]
+    TapeSceneInPdf,
 }
 
 /// Stable identifier of a render issue; serialized in snake_case.

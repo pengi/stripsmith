@@ -110,7 +110,7 @@ fn add_status_and_print_on_page_printer() {
     assert!(!stderr(&o).contains("[tape"), "{}", stderr(&o));
     let out = stdout(&o);
     assert!(
-        out.starts_with("printed 2 pages on A4 at 300 dpi as image/pwg-raster (job "),
+        out.starts_with("printed 2 pages on A4 as vector application/pdf (job "),
         "{out}"
     );
     assert!(out.ends_with(", completed)\n"), "{out}");
@@ -173,6 +173,58 @@ fn unreachable_page_printer_adds_with_warning() {
     assert_eq!(
         stderr(&o),
         "[config error]: Unsupported device `brother-pt-p750w` for page printer `x`\n"
+    );
+}
+
+#[test]
+fn page_preview_modes_and_pixels_per_mm() {
+    let e = Env::new();
+    let a4 = e.template(210.0, 297.0);
+    let png = e.path("a4.png");
+    let out = png.to_str().unwrap();
+    let o = e.run(&["preview", &a4, "-o", out, "--pixels-per-mm", "4"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(png_size(&png), (840, 1188));
+    let smooth = {
+        let o = e.run(&[
+            "preview", &a4, "-o", out, "--scale", "0.5", "--mode", "smooth",
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        std::fs::read(&png).unwrap()
+    };
+    let dots = {
+        let o = e.run(&[
+            "preview", &a4, "-o", out, "--scale", "0.5", "--mode", "dots",
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        std::fs::read(&png).unwrap()
+    };
+    assert_ne!(smooth, dots);
+    // A vector page is smooth by default.
+    let o = e.run(&["preview", &a4, "-o", out, "--scale", "0.5"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(std::fs::read(&png).unwrap(), smooth);
+
+    let o = e.run(&[
+        "preview",
+        &a4,
+        "-o",
+        out,
+        "--scale",
+        "1",
+        "--pixels-per-mm",
+        "4",
+    ]);
+    assert_ne!(code(&o), 0);
+    assert!(stderr(&o).contains("cannot be used with"), "{}", stderr(&o));
+    let o = e.run(&["preview", &a4, "-o", out, "--mode", "pixels"]);
+    assert_ne!(code(&o), 0);
+    let o = e.run(&["preview", &a4, "-o", out, "--pixels-per-mm", "1000"]);
+    assert_ne!(code(&o), 0);
+    assert!(
+        stderr(&o).contains("Invalid pixels per mm"),
+        "{}",
+        stderr(&o)
     );
 }
 

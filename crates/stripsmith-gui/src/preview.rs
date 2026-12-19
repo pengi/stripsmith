@@ -9,6 +9,7 @@
 //! is painted there, at its own view, until a newer one replaces it.
 
 use eframe::egui::{Color32, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2, pos2};
+use stripsmith_app::auto_mode;
 use stripsmith_model::Media;
 use stripsmith_render::PreviewMode;
 
@@ -23,21 +24,19 @@ pub enum Look {
     /// grid and scaled up without filtering.
     Dots,
     /// Grey coverage at `scale` preview pixels per printer dot (below
-    /// one), filtered linearly.
+    /// one, or any for vector pages), filtered linearly.
     Smooth { scale: f64 },
 }
 
 impl Look {
     /// Returns the look of a preview of `media` shown at `px_per_dot`
     /// physical screen pixels per printer dot: printer dots once a dot
-    /// covers a screen pixel, the smooth view below that.
-    ///
-    /// Page media count as raster media until they get an output setting;
-    /// vector page media will then show the smooth view at every zoom.
+    /// covers a screen pixel, the smooth view below that. Vector page
+    /// media print no dots and show the smooth view at every zoom.
     pub fn for_screen(media: &Media, px_per_dot: f64) -> Self {
-        match media {
-            Media::Tape(_) | Media::Label(_) | Media::Page(_) if px_per_dot >= 1.0 => Self::Dots,
-            Media::Tape(_) | Media::Label(_) | Media::Page(_) => Self::Smooth { scale: px_per_dot },
+        match auto_mode(media, px_per_dot) {
+            PreviewMode::Dots => Self::Dots,
+            PreviewMode::Smooth => Self::Smooth { scale: px_per_dot },
         }
     }
 
@@ -164,12 +163,26 @@ pub fn media_fill(media: &Media) -> Option<Color32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stripsmith_model::{Padding, PageMedia, PageOutput};
 
     #[test]
     fn dots_once_a_dot_covers_a_pixel() {
         let media = Media::default();
         assert_eq!(Look::for_screen(&media, 1.0), Look::Dots);
         assert_eq!(Look::for_screen(&media, 7.5).scale(), 1.0);
+        assert_eq!(Look::for_screen(&media, 0.4), Look::Smooth { scale: 0.4 });
+    }
+
+    #[test]
+    fn vector_pages_stay_smooth() {
+        let mut page = PageMedia::new(210.0, 297.0, Padding::uniform(5.0), 300);
+        for scale in [0.4, 1.0, 48.0] {
+            let media = Media::Page(page.clone());
+            assert_eq!(Look::for_screen(&media, scale), Look::Smooth { scale });
+        }
+        page.output = PageOutput::Raster;
+        let media = Media::Page(page);
+        assert_eq!(Look::for_screen(&media, 1.0), Look::Dots);
         assert_eq!(Look::for_screen(&media, 0.4), Look::Smooth { scale: 0.4 });
     }
 

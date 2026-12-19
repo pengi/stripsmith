@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use cosmic_text::{CacheKeyFlags, SubpixelBin};
 use swash::scale::image::{Content, Image};
-use swash::scale::{Render, ScaleContext, Source, StrikeWith};
-use swash::zeno::{Angle, Format, Transform as ZenoTransform, Vector};
+use swash::scale::outline::Outline;
+use swash::scale::{Render, ScaleContext, Scaler, Source, StrikeWith};
+use swash::zeno::{Angle, Command, Format, PathData, Transform as ZenoTransform, Vector};
 use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
 
 use super::{
@@ -21,6 +22,12 @@ use crate::{MAX_CONTENT_DOTS, picture};
 /// Glyph images kept before the cache starts over; a few zoom levels of a
 /// page of text.
 const MAX_CACHED_GLYPHS: usize = 8192;
+
+/// Largest font size, in pixels, drawn from cached glyph images on a
+/// raster finer than the design grid. Larger text, as in a zoomed-in
+/// vector page, draws its outlines inside the window: a glyph image there
+/// takes megabytes.
+const MAX_GLYPH_IMAGE_PX: f32 = 512.0;
 
 /// Raster backend. Holds the glyph scaler and a glyph image cache; keep
 /// one per thread and reuse it.
@@ -41,13 +48,13 @@ impl std::fmt::Debug for Rasterizer {
 /// Identity of a glyph image. The font is compared by address; holding
 /// the `Arc` keeps the address from being reused while cached.
 #[derive(Clone)]
-struct GlyphKey {
-    font: Arc<cosmic_text::Font>,
-    glyph: u16,
-    size_bits: u32,
-    x_bin: SubpixelBin,
-    weight: u16,
-    flags: CacheKeyFlags,
+pub(super) struct GlyphKey {
+    pub(super) font: Arc<cosmic_text::Font>,
+    pub(super) glyph: u16,
+    pub(super) size_bits: u32,
+    pub(super) x_bin: SubpixelBin,
+    pub(super) weight: u16,
+    pub(super) flags: CacheKeyFlags,
 }
 
 impl PartialEq for GlyphKey {
@@ -269,6 +276,10 @@ impl Rasterizer {
             place.edge(run.clip.x1),
             place.edge(run.clip.y1),
         );
+        if place.scale > 1.0 && size > MAX_GLYPH_IMAGE_PX {
+            self.draw_large_glyphs(run, size, clip, place, buffer);
+            return;
+        }
         let (ox, oy) = place.offset;
         for glyph in &run.glyphs {
             // Same binning as cosmic-text's `LayoutGlyph::physical`: quarter
@@ -311,6 +322,68 @@ impl Rasterizer {
         }
     }
 
+    /// Draws the outlines of a run of `size` pixels clipped to the buffer,
+    /// without glyph images. Colour fonts draw their plain outlines.
+    fn draw_large_glyphs(
+        &mut self,
+        run: &GlyphRun,
+        size: f32,
+        clip: Edges,
+        place: Place,
+        buffer: &mut Coverage,
+    ) {
+        let (ox, oy) = place.offset;
+        let (w, h) = (buffer.width(), buffer.height());
+        let shown = (ox, oy, ox + w as i64, oy + h as i64);
+        let Some(shown) = intersect(shown, clip) else {
+            return;
+        };
+        let (sw, sh) = ((shown.2 - shown.0) as u32, (shown.3 - shown.1) as u32);
+        let face = &run.face;
+        let mut scaler = glyph_scaler(
+            &mut self.context,
+            &face.font,
+            size,
+            face.weight.0,
+            face.flags,
+        );
+        for glyph in &run.glyphs {
+            let Some(mut outline) = scaler.scale_outline(glyph.id) else {
+                continue;
+            };
+            if let Some(t) = fake_italic(face.flags) {
+                outline.transform(&t);
+            }
+            // Pen position in the pixmap, as the glyph images round it.
+            let (x, x_bin) = SubpixelBin::new((f64::from(glyph.x) * place.scale) as f32);
+            let y = (f64::from(glyph.y) * place.scale).trunc() as i64;
+            let dx = (i64::from(x) - shown.0) as f32 + glyph_offset(x_bin, face.flags);
+            let dy = (y - shown.1) as f32;
+            let b = outline.bounds();
+            if b.max.x + dx < 0.0
+                || b.min.x + dx > sw as f32
+                || dy - b.min.y < 0.0
+                || dy - b.max.y > sh as f32
+            {
+                continue;
+            }
+            let Some(path) = outline_path(&outline, dx, dy) else {
+                continue;
+            };
+            let Some(mut pm) = Pixmap::new(sw, sh) else {
+                return;
+            };
+            pm.fill_path(
+                &path,
+                &ink(),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            buffer.blend_pixmap(&pm, (shown.0 - ox, shown.1 - oy));
+        }
+    }
+
     fn glyph_image(&mut self, key: GlyphKey) -> Option<&Image> {
         if self.glyphs.len() >= MAX_CACHED_GLYPHS && !self.glyphs.contains_key(&key) {
             self.glyphs.clear();
@@ -323,37 +396,90 @@ impl Rasterizer {
     }
 }
 
-/// Renders a glyph image as cosmic-text's `SwashCache` does, so glyphs
-/// match those measured while shaping.
-fn render_glyph(context: &mut ScaleContext, key: &GlyphKey) -> Option<Image> {
-    let font = key.font.as_swash();
+/// Returns the outline (y up) with its origin at (`dx`, `dy`), y down;
+/// `None` when it is empty.
+fn outline_path(outline: &Outline, dx: f32, dy: f32) -> Option<tiny_skia::Path> {
+    let mut path = tiny_skia::PathBuilder::new();
+    for command in outline.path().commands() {
+        match command {
+            Command::MoveTo(p) => path.move_to(p.x + dx, dy - p.y),
+            Command::LineTo(p) => path.line_to(p.x + dx, dy - p.y),
+            Command::QuadTo(c, p) => path.quad_to(c.x + dx, dy - c.y, p.x + dx, dy - p.y),
+            Command::CurveTo(a, b, p) => {
+                path.cubic_to(a.x + dx, dy - a.y, b.x + dx, dy - b.y, p.x + dx, dy - p.y)
+            }
+            Command::Close => path.close(),
+        }
+    }
+    path.finish()
+}
+
+/// Returns the antialiased black paint of paths and outlines.
+fn ink() -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(0, 0, 0, 255);
+    paint.anti_alias = true;
+    paint
+}
+
+/// Returns the glyph scaler of a face at `size` content pixels, set up as
+/// cosmic-text's `SwashCache` sets it up: hinting unless disabled, and
+/// the `wght` axis of variable fonts at the face's weight.
+pub(super) fn glyph_scaler<'a>(
+    context: &'a mut ScaleContext,
+    font: &'a cosmic_text::Font,
+    size: f32,
+    weight: u16,
+    flags: CacheKeyFlags,
+) -> Scaler<'a> {
+    let font = font.as_swash();
     let wght = swash::Tag::from_be_bytes(*b"wght");
     let mut builder = context
         .builder(font)
-        .size(f32::from_bits(key.size_bits))
-        .hint(!key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
+        .size(size)
+        .hint(!flags.contains(CacheKeyFlags::DISABLE_HINTING));
     if let Some(axis) = font.variations().find_by_tag(wght) {
-        let weight = f32::from(key.weight).clamp(axis.min_value(), axis.max_value());
+        let weight = f32::from(weight).clamp(axis.min_value(), axis.max_value());
         builder = builder.normalized_coords(font.variations().normalized_coords([(wght, weight)]));
     }
-    let mut scaler = builder.build();
-    let offset = if key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
-        Vector::new(key.x_bin.as_float().round(), 0.0)
+    builder.build()
+}
+
+/// Returns the horizontal offset a glyph image renders at: its subpixel
+/// bin, whole pixels for pixel fonts.
+pub(super) fn glyph_offset(x_bin: SubpixelBin, flags: CacheKeyFlags) -> f32 {
+    if flags.contains(CacheKeyFlags::PIXEL_FONT) {
+        x_bin.as_float().round()
     } else {
-        Vector::new(key.x_bin.as_float(), 0.0)
-    };
+        x_bin.as_float()
+    }
+}
+
+/// Returns the slant of synthesized italics, as cosmic-text draws them.
+pub(super) fn fake_italic(flags: CacheKeyFlags) -> Option<ZenoTransform> {
+    flags
+        .contains(CacheKeyFlags::FAKE_ITALIC)
+        .then(|| ZenoTransform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0)))
+}
+
+/// Renders a glyph image as cosmic-text's `SwashCache` does, so glyphs
+/// match those measured while shaping.
+pub(super) fn render_glyph(context: &mut ScaleContext, key: &GlyphKey) -> Option<Image> {
+    let mut scaler = glyph_scaler(
+        context,
+        &key.font,
+        f32::from_bits(key.size_bits),
+        key.weight,
+        key.flags,
+    );
     Render::new(&[
         Source::ColorOutline(0),
         Source::ColorBitmap(StrikeWith::BestFit),
         Source::Outline,
     ])
     .format(Format::Alpha)
-    .offset(offset)
-    .transform(
-        key.flags
-            .contains(CacheKeyFlags::FAKE_ITALIC)
-            .then(|| ZenoTransform::skew(Angle::from_degrees(14.0), Angle::from_degrees(0.0))),
-    )
+    .offset(Vector::new(glyph_offset(key.x_bin, key.flags), 0.0))
+    .transform(fake_italic(key.flags))
     .render(&mut scaler, key.glyph)
 }
 
@@ -399,9 +525,7 @@ fn draw_path(item: &PathItem, place: Place, buffer: &mut Coverage) {
             None => return,
         }
     };
-    let mut paint = Paint::default();
-    paint.set_color_rgba8(0, 0, 0, 255);
-    paint.anti_alias = true;
+    let paint = ink();
     match item.paint {
         PathPaint::Fill => {
             pm.fill_path(
@@ -440,30 +564,39 @@ fn draw_modules(modules: &Modules, place: Place, buffer: &mut Coverage) {
     }
 }
 
+/// Largest content box, in pixels, a smooth image draws whole when only
+/// part of it shows.
+const IMAGE_WHOLE_PIXELS: usize = 1 << 22;
+
 /// Draws an image at its full size at the place's scale, then copies the
 /// part inside the buffer: resampling and error diffusion need the whole
-/// picture. Dithered for print, grey levels for a smooth preview.
+/// picture. Dithered for print, grey levels for a smooth preview. Smooth
+/// images in boxes over [`IMAGE_WHOLE_PIXELS`] sample only the buffer.
 fn draw_image(item: &ImageItem, place: Place, buffer: &mut Coverage) {
     let s = place.scale;
     let p = item.place;
     let placed = (p.0 * s, p.1 * s, p.2 * s, p.3 * s);
     let (cw, ch) = place.content;
+    let (ox, oy) = place.offset;
+    if place.mode == RasterMode::Smooth && cw.saturating_mul(ch) > IMAGE_WHOLE_PIXELS {
+        let placed = (
+            placed.0 - ox as f64,
+            placed.1 - oy as f64,
+            placed.2,
+            placed.3,
+        );
+        if let Some(shade) = picture::shade_part(item, placed, buffer.width(), buffer.height()) {
+            set_shade(&shade, (0, 0), buffer);
+        }
+        return;
+    }
     // Holds at the design grid, where element bounds are limited.
     if cw.saturating_mul(ch) > MAX_CONTENT_DOTS {
         return;
     }
-    let (ox, oy) = place.offset;
     if place.mode == RasterMode::Smooth {
-        let Some(shade) = picture::shade(item, placed, cw, ch) else {
-            return;
-        };
-        for y in 0..shade.h {
-            for x in 0..shade.w {
-                let (bx, by) = ((shade.x0 + x) as i64 - ox, (shade.y0 + y) as i64 - oy);
-                if bx >= 0 && by >= 0 {
-                    buffer.set(bx as usize, by as usize, shade.coverage[y * shade.w + x]);
-                }
-            }
+        if let Some(shade) = picture::shade(item, placed, cw, ch) {
+            set_shade(&shade, (ox, oy), buffer);
         }
         return;
     }
@@ -476,6 +609,18 @@ fn draw_image(item: &ImageItem, place: Place, buffer: &mut Coverage) {
             let (bx, by) = ((ink.x0 + x) as i64 - ox, (ink.y0 + y) as i64 - oy);
             if bx >= 0 && by >= 0 {
                 buffer.set(bx as usize, by as usize, if on { 255 } else { 0 });
+            }
+        }
+    }
+}
+
+/// Copies `shade` into `buffer`, whose corner lies at `offset`.
+fn set_shade(shade: &picture::Shade, (ox, oy): (i64, i64), buffer: &mut Coverage) {
+    for y in 0..shade.h {
+        for x in 0..shade.w {
+            let (bx, by) = ((shade.x0 + x) as i64 - ox, (shade.y0 + y) as i64 - oy);
+            if bx >= 0 && by >= 0 {
+                buffer.set(bx as usize, by as usize, shade.coverage[y * shade.w + x]);
             }
         }
     }

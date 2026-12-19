@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use stripsmith_app::{
     AppError, ApplyOptions, DocId, DocumentInfo, ElementBounds, ElementFacts, Issue, LayoutFacts,
-    PreviewRequest, Row, ValidateOutcome, default_dpi, default_preview_scale,
+    ModeRequest, PreviewMode, PreviewRequest, PreviewScale, Row, ValidateOutcome, default_dpi,
 };
 use stripsmith_model::{
-    Cassette, Command, Media, PageSize, TapeProduct, Template, WhenMissing, command_schema,
-    common_page_sizes, page_display_name, resolutions, template_schema,
+    Cassette, Command, Media, PageOutput, PageSize, TapeProduct, Template, WhenMissing,
+    command_schema, common_page_sizes, page_display_name, resolutions, template_schema,
 };
 
 use crate::StripsmithServer;
@@ -63,6 +63,10 @@ pub struct NewParams {
     /// default the default printer's resolution, else 180. Page: 72 to
     /// 1200, default 300.
     resolution: Option<u32>,
+    /// How a `page_size` page goes to the printer: `vector` (default; a
+    /// PDF of outlines, sharp at any printer resolution) or `raster` (a
+    /// bitmap at `resolution`). Pages only.
+    output: Option<PageOutput>,
     /// Template name; defaults to `untitled`.
     name: Option<String>,
 }
@@ -165,8 +169,22 @@ pub struct PreviewParams {
     data: Option<Map<String, Value>>,
     /// Preview pixels per printer dot, above 0 and at most 32. Default 4
     /// for tape; for a page the scale that renders its long side at 2000
-    /// pixels (A4 at 300 dpi: 0.57), at most 1.
+    /// pixels (A4 at 300 dpi: 0.57), at most 1. Tape at the default scale
+    /// shows printer dots. Not with `pixels_per_mm`.
     scale: Option<f32>,
+    /// Preview pixels per mm, an alternative to `scale`: above 0 and at
+    /// most the pixels per mm of scale 32 on the media's grid (A4 at
+    /// 4 pixels per mm is about 840 × 1188). Not with `scale`.
+    pixels_per_mm: Option<f32>,
+    /// What the image shows. `dots`: printer dots as printed, one block
+    /// per dot (images dithered); a page is rasterized at its full print
+    /// resolution first. `smooth`: antialiased coverage at the preview
+    /// scale, images in grey levels; rasterized at the preview scale
+    /// directly, so large pages are fast. `auto` (default): `dots` for
+    /// tape, labels and raster pages at 1 or more preview pixels per
+    /// dot; `smooth` below that and for vector pages at every scale. The
+    /// result's `mode` names the look drawn.
+    mode: Option<ModeRequest>,
     /// Outline the printable area and mark the margins; default false.
     overlays: Option<bool>,
 }
@@ -360,8 +378,13 @@ fn page_size_info(pwg: &str) -> Option<PageSizeInfo> {
 }
 
 /// Resolves `spec` (common name, PWG name or `<W>x<H>mm`) to page media at
-/// `resolution`, turned to landscape when `landscape`.
-fn page_media(spec: &str, landscape: bool, resolution: Option<u32>) -> Res<Media> {
+/// `resolution` with `output`, turned to landscape when `landscape`.
+fn page_media(
+    spec: &str,
+    landscape: bool,
+    resolution: Option<u32>,
+    output: PageOutput,
+) -> Res<Media> {
     let spec = spec.trim();
     let named = common_page_sizes()
         .find(|pwg| page_display_name(pwg).is_some_and(|n| n.eq_ignore_ascii_case(spec)));
@@ -394,6 +417,7 @@ fn page_media(spec: &str, landscape: bool, resolution: Option<u32>) -> Res<Media
             }
             p.resolution = dpi;
         }
+        p.output = output;
     }
     Ok(media)
 }
@@ -460,6 +484,8 @@ pub struct PreviewInfo {
     length: f64,
     width_px: u32,
     height_px: u32,
+    /// Look the image was drawn in: `dots` or `smooth`.
+    mode: PreviewMode,
     issues: Vec<Issue>,
     /// Printable area of the document's tape; for a page, the area inside
     /// its margins (`printable_height` down the page, `content_length`
@@ -504,7 +530,7 @@ impl StripsmithServer {
 
     #[tool(
         title = "Create label template",
-        description = "Creates an empty, unsaved template and returns its document id and the printable area (`layout`: printable_height, printable_dots, resolution). With `size`: laminated Brother P-touch tape of that width at a `resolution` (default: the default printer's). With `page_size` (see list_page_sizes), optionally `landscape`: a page for an ordinary page printer, 5 mm margins and 300 dpi by default; its `layout` is the area inside the margins. Add content with apply_commands; change the media with the `update_media` command.",
+        description = "Creates an empty, unsaved template and returns its document id and the printable area (`layout`: printable_height, printable_dots, resolution). With `size`: laminated Brother P-touch tape of that width at a `resolution` (default: the default printer's). With `page_size` (see list_page_sizes), optionally `landscape`: a page for an ordinary page printer, 5 mm margins, 300 dpi and `output` `vector` by default (`raster` prints a bitmap at `resolution`); its `layout` is the area inside the margins. Add content with apply_commands; change the media with the `update_media` command.",
         output_schema = schema_for_output::<Created>(),
         annotations(
             read_only_hint = false,
@@ -516,9 +542,20 @@ impl StripsmithServer {
         reply_structured((|| -> Res<_> {
             let name = p.name.as_deref().unwrap_or("untitled");
             let size = match (p.size, &p.page_size) {
+                (Some(_), None) if p.output.is_some() => {
+                    return Err(ToolError::Mcp(
+                        "Invalid arguments: `output` needs `page_size`, tape always prints raster"
+                            .to_owned(),
+                    ));
+                }
                 (Some(size), None) => size,
                 (None, Some(page)) => {
-                    let media = page_media(page, p.landscape.unwrap_or(false), p.resolution)?;
+                    let media = page_media(
+                        page,
+                        p.landscape.unwrap_or(false),
+                        p.resolution,
+                        p.output.unwrap_or_default(),
+                    )?;
                     let mut ws = self.lock();
                     let id = ws.new_document_on(media, name);
                     let layout = ws.layout(&id).ok();
@@ -671,7 +708,7 @@ sets the size rule per axis (a number is fixed mm; hug takes the content size, w
 {\"op\":\"update_element\",\"id\":\"text-1\",\"properties\":{\"content\":\"New\",\"align\":{\"horizontal\":\"center\"},\"rotation\":90}} \
 merges a JSON merge patch into the element's kind (null resets a key); \
 {\"op\":\"update_media\",\"properties\":{\"resolution\":360}} \
-merges a JSON merge patch into the media (size, resolution, length, margins, material; the printable size of Brother tape follows the size, material and resolution; a `page` takes width, height, margins and resolution, e.g. {\"type\":\"page\",\"width\":210,\"height\":297}); \
+merges a JSON merge patch into the media (size, resolution, length, margins, material; the printable size of Brother tape follows the size, material and resolution; a `page` takes width, height, margins, resolution and output (`vector` or `raster`), e.g. {\"type\":\"page\",\"width\":210,\"height\":297}); \
 {\"op\":\"auto_layout\",\"ids\":[\"text-1\",\"text-2\"]} \
 wraps sibling elements in auto-layout frames inferred from their positions (horizontal rows, stacked in a vertical frame). \
 Layout-derived values are optional and computed from the label laid out for `row` (default: field defaults) when absent: `placements` of set_layout, ungroup and group_elements, `position` and `size` of move_to_parent, `bounds` of auto_layout. \
@@ -828,7 +865,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
 
     #[tool(
         title = "Render label preview",
-        description = "Renders the label (for page media, the sheet) as a PNG image (image content) and returns its `length` in mm, pixel size, render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields. Look at the image after edits.",
+        description = "Renders the label (for page media, the sheet) as a PNG image (image content) and returns its `length` in mm, pixel size (`width_px`, `height_px`), the look drawn (`mode`: `dots` shows printer dots as printed, `smooth` shows antialiased coverage at the preview scale and is the fast one for large pages; request one with `mode`, default `auto`), render issues (e.g. text that does not fit), the printable area (`layout`), the resolved size of each text, barcode and QR element (`elements`: text size_pt; QR modules, quiet_zone, module_dots, size_mm, inverted; barcode bar_dots, width_mm, min_width_mm, inverted; `inverted` is true on tape darker than its ink) and the resolved box of every element (`bounds`: element_id, bounds {x, y, width, height} in mm, label coordinates). `data` binds template fields. Look at the image after edits.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     fn render_preview(&self, Parameters(p): Parameters<PreviewParams>) -> CallToolResult {
@@ -838,10 +875,18 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
             let mut ws = self.lock();
             let id = Self::doc_id(&p.doc);
             let request = PreviewRequest {
-                scale: match p.scale {
-                    Some(s) => s,
-                    None => default_preview_scale(&ws.template(&id)?.media),
+                scale: match (p.scale, p.pixels_per_mm) {
+                    (Some(_), Some(_)) => {
+                        return Err(ToolError::Mcp(
+                            "Invalid arguments: `scale` and `pixels_per_mm` exclude each other"
+                                .to_owned(),
+                        ));
+                    }
+                    (Some(s), None) => PreviewScale::PerDot(s),
+                    (None, Some(v)) => PreviewScale::PerMm(v),
+                    (None, None) => defaults.scale,
                 },
+                mode: p.mode.unwrap_or(defaults.mode),
                 overlays: p.overlays.unwrap_or(defaults.overlays),
             };
             let out = ws.render_preview(&id, &data, request)?;
@@ -851,6 +896,7 @@ Other ops: remove_element, move_element, duplicate_element, group_elements (wrap
                 length: out.length_mm,
                 width_px: out.width,
                 height_px: out.height,
+                mode: out.mode,
                 issues: out.issues,
                 layout: out.layout,
                 elements: out.facts,

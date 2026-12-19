@@ -17,7 +17,7 @@ use stripsmith_app::{
     AppError, Completion, DocId, PageJob, PagePlan, PrintOptions, PrintOutcome, PrintSnapshot,
     PrintedJob, PrinterKind, PrinterStore, Row, TapeCheck, job_warnings, plan_page_job, tape_check,
 };
-use stripsmith_model::{Severity, Template, page_display_name};
+use stripsmith_model::{PageOutput, Severity, Template, page_display_name};
 use stripsmith_printer::error::Mm;
 
 use crate::data_panel::{bound_data, missing_fields, row_hash};
@@ -305,14 +305,18 @@ fn printed_text(out: &PrintOutcome, keep: bool) -> String {
     s
 }
 
-/// Returns `Printed 3 pages on A4 at 300 dpi (job 12, completed)`.
+/// Returns `Printed 3 pages on A4 at 300 dpi (job 12, completed)`; vector
+/// output reads `as vector PDF` instead of the resolution.
 pub fn page_job_text(j: &PageJob) -> String {
     let paper = page_display_name(&j.media).unwrap_or_else(|| j.media.clone());
+    let how = match j.output {
+        PageOutput::Vector => "as vector PDF".to_owned(),
+        PageOutput::Raster => format!("at {} dpi", j.dpi),
+    };
     format!(
-        "Printed {} page{} on {paper} at {} dpi (job {}, {})",
+        "Printed {} page{} on {paper} {how} (job {}, {})",
         j.pages,
         if j.pages == 1 { "" } else { "s" },
-        j.dpi,
         j.job_id,
         j.state.keyword()
     )
@@ -860,10 +864,9 @@ fn show_page(
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "{}  Ready: {paper} at {} dpi as {}",
+                                "{}  Ready: {paper} {}",
                                 icon::CHECK_CIRCLE,
-                                plan.dpi,
-                                plan.format.mime_type()
+                                plan.output.describe()
                             ))
                             .color(p.ok),
                         )

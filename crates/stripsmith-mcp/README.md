@@ -63,11 +63,12 @@ label). `size` is the tape size across the feed in mm; `resolution` is 180
 or 360 and defaults to the default printer's, else 180. The template's
 `media` object holds the tape (see
 [docs/template_format.md](../../docs/template_format.md#media)). Instead of
-`size`, `new_template {page_size, landscape?, resolution?}` creates a page
+`size`, `new_template {page_size, landscape?, resolution?, output?}` creates a page
 template for an ordinary page printer: `page_size` is a common name
 (`A4`, `Letter`), a PWG media name or `<W>x<H>mm`; the default is 5 mm
-margins at 300 dpi (`resolution` 72 to 1200), and `layout` is the area
-inside the margins. `update_media` with `type` `page` converts a template.
+margins at 300 dpi (`resolution` 72 to 1200) with `output` `vector` (a PDF
+of outlines) instead of `raster`, and `layout` is the area inside the
+margins; `update_media` with `output` changes it later. `update_media` with `type` `page` converts a template.
 
 Editing: `apply_commands {doc, commands, label?, expected_revision?, row?}`
 (one undo step, all or nothing). `get_schema command` lists the commands
@@ -101,12 +102,22 @@ directory); read-only, no printer contact. Pages: `list_page_sizes` lists
 the common page sizes (name, PWG media name, size in mm) for
 `new_template`; read-only, no printer contact.
 
-Output: `render_preview {doc, data?, scale?, overlays?}` returns a PNG image
-(`scale` defaults to 4 pixels per dot for tape, and for a page to the
-scale that renders its long side at 2000 pixels)
-(`overlays` outlines the printable area, the margins and the resolved
-box of every element, also of elements that draw nothing)
-and a JSON block with `length` (mm), issues, `bounds` (`element_id` and
+Output: `render_preview {doc, data?, scale?, pixels_per_mm?, mode?, overlays?}`
+returns a PNG image. `scale` is the preview pixels per printer dot, above 0
+and at most 32; it defaults to 4 for tape, which shows printer dots, and for
+a page to the scale that renders its long side at 2000 pixels.
+`pixels_per_mm` sets the size per mm instead (A4 at 4 gives about
+840 × 1188 pixels), with the limit of scale 32 on the media's grid; giving
+both is an error. `mode` chooses what the image shows: `dots` draws printer
+dots as printed (a page is rasterized at its full print resolution first),
+`smooth` draws antialiased coverage at the preview scale with images in grey
+levels and is fast for large pages, and `auto` (default) draws `dots` for
+tape, labels and raster pages at 1 or more pixels per dot, and `smooth`
+below that and for vector pages at every scale. The result's `mode` names
+the look drawn. `overlays` outlines the printable area, the margins and the
+resolved box of every element, also of elements that draw nothing, in both
+modes
+and a JSON block with `length` (mm), `width_px`, `height_px`, `mode`, issues, `bounds` (`element_id` and
 `bounds {x, y, width, height}` in mm per element), `layout`, the resolved size of
 each text, barcode and QR element (`elements`); `validate {doc, data?,
 tape?}` returns `issues` and the element sizes per data row (`rows`);
@@ -149,7 +160,7 @@ client sets only after asking the user.
 Page printers (`ipp://` URIs; see the main README) print through
 `print_labels` or `print_auto` without a session: one page per data row,
 one job, and the result's `job` reports `pages`, `media` (PWG paper name),
-`dpi`, `format`, `state` and `reasons`. A template whose paper size the
+`output` (`vector` or `raster`), `dpi` (the design grid for `vector`), `format`, `state` and `reasons`. A template whose paper size the
 printer does not report as loaded refuses (`[media mismatch]`) unless
 `allow_media_mismatch` is true, which the client sets only after asking the
 user. `start_session`, `finish_session`, `use_loaded_tape` and `finish` of

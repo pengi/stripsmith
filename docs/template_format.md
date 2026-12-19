@@ -178,7 +178,8 @@ black.
   "width": 210,
   "height": 297,
   "margins": {"left": 5, "right": 5, "top": 5, "bottom": 5},
-  "resolution": 300
+  "resolution": 300,
+  "output": "vector"
 }
 ```
 
@@ -188,7 +189,8 @@ black.
 | `width` | required | Horizontal size in the design view; larger than `height` for a landscape page. |
 | `height` | required | Vertical size in the design view. |
 | `margins` | all `5` | Unprintable edges of the printer: `left`, `right`, `top`, `bottom`. Ink outside them is clipped. |
-| `resolution` | `300` | Dots per inch the design is tuned for. |
+| `resolution` | `300` | Dots per inch of the design grid: QR modules and barcode bars snap to it, dot-based checks count in it, and raster output prints at it. |
+| `output` | `"vector"` | How pages go to the printer. `vector`: a PDF with text as glyph outlines, shapes as paths and images in grey; a printer without PDF gets a raster at `resolution` (or its own resolution) with a warning. `raster`: a bitmap at `resolution`, as PWG raster when the printer takes it, else as an image PDF. |
 
 Page printers take the short edge first, so the orientation follows from
 the shape: a portrait or square page feeds its top edge first

@@ -39,7 +39,7 @@ fn fixture(name: &str) -> Value {
 
 /// Returns the tape fixture with every element kind, codes inverted on
 /// black tape, and rotated text, images and codes.
-fn mixed_tape() -> Template {
+pub(super) fn mixed_tape() -> Template {
     let mut t = fixture("elements_24mm");
     t["media"]["material"]["color"] = json!("black");
     t["media"]["material"]["text_color"] = json!("white");
@@ -57,7 +57,7 @@ fn mixed_tape() -> Template {
     serde_json::from_value(t).unwrap()
 }
 
-fn tape_scene(t: &Template) -> LabelScene {
+pub(super) fn tape_scene(t: &Template) -> LabelScene {
     let profile = t.reference_profile().unwrap();
     renderer()
         .scene(t, &Map::new(), &profile, &resources())
@@ -352,4 +352,83 @@ fn invalid_scale_is_error() {
     let label = tape_scene(&mixed_tape());
     let scale = label.scene.scale_for_px_per_mm(180.0 / 25.4).unwrap();
     assert!((scale.px_per_dot() - 1.0).abs() < 1e-12);
+}
+
+/// Returns an A4 page at 600 dpi with a text, an image, an SVG and a frame
+/// that all reach past a window of a zoomed-in view.
+fn zoom_scene() -> Scene {
+    let t: Template = serde_json::from_value(json!({
+        "name": "zoom",
+        "media": {"type": "page", "width": 210, "height": 297},
+        "elements": [
+            {"id": "text", "position": {"x": 0, "y": 0}, "size": {"width": 100, "height": 20},
+             "kind": {"type": "text", "content": "Zoomed Ag", "size": 48,
+                      "font": {"family": "sans-serif", "weight": 400, "italic": true}}},
+            {"id": "png", "position": {"x": 0, "y": 25}, "size": {"width": 60, "height": 60},
+             "kind": {"type": "image", "asset": "assets/gradient.png"}},
+            {"id": "svg", "position": {"x": 70, "y": 25}, "size": {"width": 60, "height": 60},
+             "kind": {"type": "image", "asset": "assets/logo.svg", "rotation": 90}}
+        ]
+    }))
+    .unwrap();
+    renderer()
+        .scene(
+            &t,
+            &Map::new(),
+            RenderTarget::Page { dpi: 600 },
+            &resources(),
+        )
+        .unwrap()
+        .scene
+}
+
+/// A zoomed-in smooth view draws large text, images and SVG from the
+/// window alone; averaged over design dots it shows what the design grid
+/// holds there.
+#[test]
+fn zoomed_smooth_window_matches_design_grid() {
+    let scene = zoom_scene();
+    let mut r = Rasterizer::new();
+    let mut smooth = |scale: f64, win: PixelRect| {
+        let s = RasterScale::new(scale).unwrap();
+        r.rasterize_as(&scene, s, Some(win), RasterMode::Smooth)
+            .unwrap()
+    };
+    let (n, zoom) = (30usize, 24usize);
+    // Design dots of the text, of the image and of the rotated SVG.
+    for (x0, y0, x1, y1) in [
+        (118, 118, 1400, 590),
+        (118, 709, 1535, 2126),
+        (1772, 709, 3189, 2126),
+    ] {
+        // The window with the most contrast: an edge, not a flat area.
+        let part = smooth(1.0, window(x0, y0, (x1 - x0) as usize, (y1 - y0) as usize));
+        let contrast = |x: usize, y: usize| {
+            let dots = (0..n * n).map(|i| part.get(x + i % n, y + i / n));
+            dots.clone().max().unwrap() - dots.min().unwrap()
+        };
+        let (u, v) = (0..part.height() - n)
+            .step_by(n)
+            .flat_map(|v| (0..part.width() - n).step_by(n).map(move |u| (u, v)))
+            .max_by_key(|&(u, v)| contrast(u, v))
+            .unwrap();
+        assert!(contrast(u, v) > 100, "{x0}, {y0}: no edge");
+        let (x, y) = (x0 + u as i64, y0 + v as i64);
+        let design = smooth(1.0, window(x, y, n, n));
+        let z = zoom as i64;
+        let big = smooth(zoom as f64, window(x * z, y * z, n * zoom, n * zoom));
+        let mut off = 0;
+        for v in 0..n {
+            for u in 0..n {
+                let sum: u32 = (0..zoom * zoom)
+                    .map(|i| u32::from(big.get(u * zoom + i % zoom, v * zoom + i / zoom)))
+                    .sum();
+                let mean = sum / (zoom * zoom) as u32;
+                off += usize::from(mean.abs_diff(u32::from(design.get(u, v))) > 100);
+            }
+        }
+        // The design grid rounds baselines to whole dots, so text edges
+        // move by up to one dot.
+        assert!(off <= n * n / 20, "window at {x}, {y}: {off} dots differ");
+    }
 }

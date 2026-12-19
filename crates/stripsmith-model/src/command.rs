@@ -261,7 +261,8 @@ pub enum Command {
     /// `printable`, `printable.size` follows the pin table. A
     /// `brother_ptouch` resolution in the patch must be 180 or 360. The
     /// layout stays; `convert_media` scales it. A `page` takes `width`,
-    /// `height`, `margins` and `resolution` in mm and dots per inch.
+    /// `height`, `margins` and `resolution` in mm and dots per inch, and
+    /// `output` (`vector` or `raster`).
     UpdateMedia { properties: Map<String, Value> },
     /// Replaces the media object. The layout stays.
     SetMedia { media: Media },

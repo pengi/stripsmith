@@ -265,9 +265,44 @@ impl PagePrinter {
             DocumentFormat::PwgRaster(kind) => pwg::write(pages, dpi, kind, media),
             DocumentFormat::Pdf => pdf::write(pages, media),
         };
+        self.submit(&ticket, document, format)
+    }
+
+    /// Prints a ready PDF document on `media` as one job and waits for it
+    /// to end. Its pages must have the size of `media`. Fails before
+    /// sending when the printer does not take PDF.
+    pub fn print_pdf(
+        &self,
+        document: Vec<u8>,
+        media: &JobMedia,
+        job_name: &str,
+    ) -> Result<JobOutcome> {
+        if !document.starts_with(b"%PDF-") {
+            return Err(Error::InvalidJob(
+                "Invalid PDF document: missing header".to_owned(),
+            ));
+        }
+        let caps = self.capabilities()?;
+        if !caps.accepts_pdf() {
+            return Err(Error::UnsupportedFormat {
+                supported: caps.document_formats.clone(),
+            });
+        }
+        let format = DocumentFormat::Pdf;
+        let ticket = self.accepted_ticket(&caps, media, format, job_name)?;
+        self.submit(&ticket, document, format)
+    }
+
+    /// Sends `document` with `ticket` (Print-Job) and waits for the job.
+    fn submit(
+        &self,
+        ticket: &JobTicket,
+        document: Vec<u8>,
+        format: DocumentFormat,
+    ) -> Result<JobOutcome> {
         let resp =
             self.endpoint
-                .print_job(&ticket, &document, self.timeouts.print_for(document.len()))?;
+                .print_job(ticket, &document, self.timeouts.print_for(document.len()))?;
         drop(document);
         let job_id = resp
             .group(group::JOB)
@@ -379,6 +414,17 @@ fn check_pages(pages: &[Bitmap], dpi: u32, media: &JobMedia) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Prints a ready PDF document on the page printer at `uri` with default
+/// timeouts; see [`PagePrinter::print_pdf`].
+pub fn print_pdf(
+    uri: &PrinterUri,
+    document: Vec<u8>,
+    media: &JobMedia,
+    job_name: &str,
+) -> Result<JobOutcome> {
+    PagePrinter::new(uri)?.print_pdf(document, media, job_name)
 }
 
 /// Reads the capabilities of the page printer at `uri`.

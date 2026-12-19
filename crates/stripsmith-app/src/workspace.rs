@@ -21,8 +21,8 @@ use stripsmith_model::{
 };
 use stripsmith_render::{
     ElementBounds, ElementFacts, FontFamilyInfo, FontSample, LabelScene, MeasuredLabel,
-    MemoryResources, PreviewOptions, RenderedLabel, Renderer, RendererOptions, Resources,
-    encode_png,
+    MemoryResources, PreviewMode, PreviewOptions, Rasterizer, RenderedLabel, Renderer,
+    RendererOptions, Resources, encode_png,
 };
 
 use crate::check::{ValidateOutcome, check_template_rows};
@@ -31,14 +31,11 @@ use crate::data::Row;
 use crate::error::{AppError, Failure, Result};
 use crate::issue::Issue;
 use crate::load::{
-    DesignTarget, TAPE_PREVIEW_SCALE, missing_assets, new_template, read_font_dirs,
-    template_profile, template_target,
+    DesignTarget, missing_assets, new_template, read_font_dirs, template_profile, template_target,
 };
+use crate::preview::{PreviewRequest, draw_preview};
 use crate::printing::{self, PrintInput, PrintOptions, PrintOutcome};
 use crate::state::write_atomic;
-
-/// Largest preview scale; bounds the PNG size a client can request.
-pub const MAX_PREVIEW_SCALE: f32 = 32.0;
 
 /// Document id that names the editor document; see [`Workspace::editor`].
 pub const EDITOR_ALIAS: &str = "editor";
@@ -204,32 +201,14 @@ pub struct EmbedOutcome {
     pub unresolved: Vec<String>,
 }
 
-/// Preview settings of [`Workspace::render_preview`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PreviewRequest {
-    /// Preview pixels per printer dot, above 0 and at most
-    /// [`MAX_PREVIEW_SCALE`]. Pages need a small scale (A4 at 300 dpi is
-    /// 2480 × 3508 dots); see [`crate::load::default_preview_scale`].
-    pub scale: f32,
-    /// Outlines the printable area and marks the margins.
-    pub overlays: bool,
-}
-
-impl Default for PreviewRequest {
-    fn default() -> Self {
-        Self {
-            scale: TAPE_PREVIEW_SCALE,
-            overlays: false,
-        }
-    }
-}
-
 /// Result of [`Workspace::render_preview`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewOutcome {
     pub png: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    /// Look the image was drawn in.
+    pub mode: PreviewMode,
     pub length_mm: f64,
     pub issues: Vec<Issue>,
     /// Resolved sizes of text, barcode and QR elements.
@@ -268,6 +247,8 @@ pub struct Workspace {
     docs: Vec<(DocId, OpenDocument)>,
     next_id: u64,
     renderer: Renderer,
+    /// Rasterizes previews; keeps its glyph cache between calls.
+    rasterizer: Rasterizer,
     /// Fonts of `font_dirs`, keyed by file name.
     extra_fonts: BTreeMap<String, Vec<u8>>,
     /// The renderer loads installed fonts.
@@ -380,32 +361,20 @@ fn numbered(rows: &[Row]) -> Vec<(usize, Row)> {
         .collect()
 }
 
-fn check_scale(scale: f32) -> Result<()> {
-    if scale > 0.0 && scale <= MAX_PREVIEW_SCALE {
-        Ok(())
-    } else {
-        Err(AppError::workspace(format!(
-            "Invalid scale {scale}, expected above 0 and at most {MAX_PREVIEW_SCALE}"
-        )))
-    }
-}
-
 fn preview_outcome(
-    label: RenderedLabel,
+    label: LabelScene,
+    media: &Media,
     layout: LayoutFacts,
     request: PreviewRequest,
+    rasterizer: &mut Rasterizer,
 ) -> Result<PreviewOutcome> {
-    let image = label.preview(&PreviewOptions {
-        scale: request.scale,
-        show_printable_area: request.overlays,
-        show_margins: request.overlays,
-        show_bounds: request.overlays,
-    });
+    let drawn = draw_preview(&label, media, request, rasterizer)?;
     Ok(PreviewOutcome {
-        png: encode_png(&image)?,
-        width: image.width(),
-        height: image.height(),
-        length_mm: label.length_mm,
+        png: encode_png(&drawn.image)?,
+        width: drawn.image.width(),
+        height: drawn.image.height(),
+        mode: drawn.mode,
+        length_mm: label.scene.length_mm(),
         issues: label
             .issues
             .into_iter()
@@ -444,6 +413,7 @@ impl Workspace {
             renderer: Renderer::new(RendererOptions {
                 system_fonts: options.system_fonts,
             }),
+            rasterizer: Rasterizer::new(),
             extra_fonts: read_font_dirs(&options.font_dirs)?,
             system_fonts: options.system_fonts,
             editor: None,
@@ -1001,9 +971,14 @@ impl Workspace {
         request: PreviewRequest,
     ) -> Result<PreviewOutcome> {
         let idx = self.index(id)?;
-        check_scale(request.scale)?;
-        let label = self.render_with(idx, Some(template), data)?;
-        preview_outcome(label, layout_of(template)?, request)
+        let label = self.scene_with(idx, Some(template), data)?;
+        preview_outcome(
+            label,
+            &template.media,
+            layout_of(template)?,
+            request,
+            &mut self.rasterizer,
+        )
     }
 
     /// Draws `text` on one line in the face `font` resolves to, for font
@@ -1037,10 +1012,15 @@ impl Workspace {
         request: PreviewRequest,
     ) -> Result<PreviewOutcome> {
         let idx = self.index(id)?;
-        check_scale(request.scale)?;
-        let label = self.render_at(idx, data)?;
-        let layout = layout_of(&self.docs[idx].1.document.template)?;
-        preview_outcome(label, layout, request)
+        let label = self.scene_with(idx, None, data)?;
+        let template = &self.docs[idx].1.document.template;
+        preview_outcome(
+            label,
+            &template.media,
+            layout_of(template)?,
+            request,
+            &mut self.rasterizer,
+        )
     }
 
     /// Returns the printable area of the document's tape.

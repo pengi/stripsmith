@@ -40,11 +40,12 @@ async fn new_template_creates_pages() {
     let t = h.ok("get_template", json!({"doc": doc})).await;
     assert_eq!(t["template"]["media"]["type"], "page");
     assert_eq!(t["template"]["media"]["width"], 210.0);
+    assert_eq!(t["template"]["media"]["output"], "vector");
 
     let wide = h
         .ok(
             "new_template",
-            json!({"page_size": "letter", "landscape": true, "resolution": 150}),
+            json!({"page_size": "letter", "landscape": true, "resolution": 150, "output": "raster"}),
         )
         .await;
     let t = h
@@ -56,6 +57,7 @@ async fn new_template_creates_pages() {
     let m = &t["template"]["media"];
     assert!(m["width"].as_f64().unwrap() > m["height"].as_f64().unwrap());
     assert_eq!(m["resolution"], 150);
+    assert_eq!(m["output"], "raster");
 
     let custom = h
         .ok("new_template", json!({"page_size": "100x150mm"}))
@@ -67,6 +69,7 @@ async fn new_template_creates_pages() {
         json!({"size": 12, "page_size": "A4"}),
         json!({"page_size": "A44"}),
         json!({"page_size": "A4", "resolution": 5000}),
+        json!({"size": 12, "output": "raster"}),
     ] {
         let e = h.err("new_template", bad.clone()).await;
         assert!(e.starts_with("[mcp error]"), "{bad}: {e}");
@@ -90,6 +93,15 @@ async fn update_media_and_schema_cover_pages() {
     let t = h.ok("get_template", json!({"doc": doc})).await;
     assert_eq!(t["template"]["media"]["type"], "page");
     assert_eq!(t["template"]["media"]["height"], 210.0);
+    h.ok(
+        "apply_commands",
+        json!({"doc": doc, "commands": [
+            {"op": "update_media", "properties": {"output": "raster"}}
+        ]}),
+    )
+    .await;
+    let t = h.ok("get_template", json!({"doc": doc})).await;
+    assert_eq!(t["template"]["media"]["output"], "raster");
     let schema = h.ok("get_schema", json!({"which": "template"})).await;
     assert!(schema.to_string().contains("page"));
 }
@@ -128,6 +140,65 @@ async fn page_preview_defaults_to_a_small_image() {
 
     let m = h.ok("measure_labels", json!({"doc": doc})).await;
     assert_eq!(m["labels"][0]["length"], 297.0);
+}
+
+async fn preview_info(h: &common::Harness, args: Value) -> Value {
+    let r = h.call("render_preview", args).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    serde_json::from_str(&text(&r)).unwrap()
+}
+
+#[tokio::test]
+async fn preview_mode_and_pixels_per_mm() {
+    let h = start(ServerOptions::default()).await;
+    let doc = page_doc(&h, "A4").await;
+    // A vector page is smooth at every scale and by default.
+    let info = preview_info(&h, json!({"doc": doc})).await;
+    assert_eq!(info["mode"], "smooth");
+    let info = preview_info(&h, json!({"doc": doc, "scale": 1})).await;
+    assert_eq!(info["mode"], "smooth");
+    let dots = preview_info(&h, json!({"doc": doc, "scale": 0.5, "mode": "dots"})).await;
+    assert_eq!(dots["mode"], "dots");
+    let smooth = preview_info(&h, json!({"doc": doc, "scale": 0.5, "mode": "smooth"})).await;
+    assert_eq!(smooth["mode"], "smooth");
+    // The mode changes nothing else.
+    for key in [
+        "width_px",
+        "height_px",
+        "length",
+        "layout",
+        "elements",
+        "bounds",
+    ] {
+        assert_eq!(dots[key], smooth[key], "{key}");
+    }
+    let info = preview_info(&h, json!({"doc": doc, "pixels_per_mm": 4})).await;
+    assert_eq!(
+        (&info["width_px"], &info["height_px"]),
+        (&json!(840), &json!(1188))
+    );
+
+    let msg = h
+        .err(
+            "render_preview",
+            json!({"doc": doc, "scale": 1, "pixels_per_mm": 4}),
+        )
+        .await;
+    assert!(msg.starts_with("[mcp error]: Invalid arguments:"), "{msg}");
+    let msg = h
+        .err("render_preview", json!({"doc": doc, "pixels_per_mm": 0}))
+        .await;
+    assert!(
+        msg.starts_with("[workspace error]: Invalid pixels per mm"),
+        "{msg}"
+    );
+    let msg = h
+        .err("render_preview", json!({"doc": doc, "pixels_per_mm": 1000}))
+        .await;
+    assert!(
+        msg.starts_with("[workspace error]: Invalid pixels per mm"),
+        "{msg}"
+    );
 }
 
 #[tokio::test]
@@ -208,6 +279,8 @@ async fn page_printer_status_and_print() {
     assert_eq!(job["pages"], 2);
     assert_eq!(job["media"], "iso_a4_210x297mm");
     assert_eq!(job["state"], "completed");
+    assert_eq!(job["output"], "vector");
+    assert_eq!(job["format"], "application/pdf");
     assert_eq!(eve.documents().len(), 1);
 
     // No session needed, `finish` refused.

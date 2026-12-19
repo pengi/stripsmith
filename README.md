@@ -69,7 +69,7 @@ Templates with `page` media (A4, Letter, ...; see [docs/template_format.md](docs
 stripsmith printers add office ipp://localhost:631/printers/<queue>
 ```
 
-`stripsmith status` shows the state, model and loaded paper. `print` and `auto` send one job of all rows; sessions (`start`, `finish`, `print --finish`) and tape commands refuse page printers. Before sending, the printer must offer paper of the template's size (either orientation, within 0.5 mm); paper the printer reports as not loaded refuses unless `--allow-media-mismatch` (alias of `--allow-tape-mismatch`) is given. Pages render at the template's resolution when the printer takes it, else at the printer's preferred resolution, with a warning; template margins narrower than the printer's also warn. Only `ipp://` is supported, not `ipps://`.
+`stripsmith status` shows the state, model and loaded paper. `print` and `auto` send one job of all rows; sessions (`start`, `finish`, `print --finish`) and tape commands refuse page printers. Before sending, the printer must offer paper of the template's size (either orientation, within 0.5 mm); paper the printer reports as not loaded refuses unless `--allow-media-mismatch` (alias of `--allow-tape-mismatch`) is given. Page media with `output` `vector` (the default) go as a vector PDF, sharp at any printer resolution; a printer without PDF gets a raster instead, with a warning. With `output` `raster`, pages render at the template's resolution when the printer takes it, else at the printer's preferred resolution, with a warning; template margins narrower than the printer's also warn. Only `ipp://` is supported, not `ipps://`.
 
 Print one label per data row, then feed and cut:
 
@@ -77,7 +77,7 @@ Print one label per data row, then feed and cut:
 stripsmith auto examples/pantry.strip --data examples/pantry.csv
 ```
 
-`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer. `--scale` sets the pixels per printer dot: 4 by default for tape; for a page, the default renders its long side at 2000 px (never above 1 pixel per dot).
+`stripsmith preview examples/pantry.strip --data examples/pantry.csv -o "row-{n}.png"` renders the rows to PNG files without a printer. `--scale` sets the pixels per printer dot: 4 by default for tape, which shows printer dots; for a page, the default renders its long side at 2000 px (never above 1 pixel per dot). `--pixels-per-mm` sets the size per mm instead (not with `--scale`). `--mode dots|smooth|auto` chooses what the image shows: `dots` draws printer dots as printed, `smooth` draws antialiased coverage at the preview scale and is fast for large pages, and `auto` (default) draws dots for tape, labels and raster pages at 1 or more pixels per dot, and smooth below that and for vector pages at every scale.
 
 To let an AI assistant work on the label open in the editor, turn on the MCP endpoint in the editor settings and register it:
 

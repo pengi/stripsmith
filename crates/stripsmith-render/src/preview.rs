@@ -1,12 +1,14 @@
 //! Colour preview of a rendered label as it comes out of the printer.
 
 use image::{ImageFormat, Rgba, RgbaImage};
+use schemars::JsonSchema;
+use serde::Serialize;
 use stripsmith_model::{Color, Material, PageMedia, mm_to_dots};
 
 use crate::issue::RenderError;
 use crate::raster::{Coverage, INK_THRESHOLD, row_to_pin};
 use crate::scene::{MAX_RASTER_PIXELS, PixelRect, RasterMode, RasterScale, Rasterizer, Scene};
-use crate::{LabelGeometry, PageGeometry, RenderedLabel, TapeGeometry};
+use crate::{ElementBounds, LabelGeometry, PageGeometry, RenderedLabel, TapeGeometry};
 
 /// Preview settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +34,30 @@ impl Default for PreviewOptions {
             show_bounds: false,
         }
     }
+}
+
+impl PreviewOptions {
+    /// Returns the overlays the options ask for.
+    pub fn overlays(&self) -> Overlays {
+        Overlays {
+            printable_area: self.show_printable_area,
+            margins: self.show_margins,
+            bounds: self.show_bounds,
+        }
+    }
+}
+
+/// Marks drawn over a preview; they look the same in every
+/// [`PreviewMode`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Overlays {
+    /// Outlines the printable area of the head; on a page, the area
+    /// inside the margins.
+    pub printable_area: bool,
+    /// Marks the leading and trailing margins; on a page, all four.
+    pub margins: bool,
+    /// Outlines the bounds of every element.
+    pub bounds: bool,
 }
 
 const PRINTABLE_OUTLINE: [u8; 4] = [0, 140, 255, 170];
@@ -160,6 +186,121 @@ fn outline(img: &mut RgbaImage, a: (u32, u32), b: (u32, u32), c: [u8; 4]) {
     }
 }
 
+/// Draws the `overlays` on `img`, an image of `frame`.
+fn draw_overlays(img: &mut RgbaImage, frame: &Frame<'_>, bounds: &[ElementBounds], o: Overlays) {
+    match frame {
+        Frame::Tape(f) => tape_overlays(img, f, bounds, o),
+        Frame::Page(f) => page_overlays(img, f, bounds, o),
+    }
+}
+
+fn tape_overlays(img: &mut RgbaImage, f: &TapeFrame<'_>, bounds: &[ElementBounds], o: Overlays) {
+    let TapeFrame {
+        g,
+        width,
+        height,
+        s: scale,
+        sx,
+        top,
+        pins,
+        ..
+    } = *f;
+    if o.bounds {
+        let lines = |mm: f64| mm_to_dots(g.margins.leading + mm, g.dpi_x) * sx;
+        let pins = |mm: f64| top + mm_to_dots(mm, g.dpi_y) * scale;
+        for b in bounds {
+            let f = &b.bounds;
+            let x0 = lines(f.x).round().max(0.0) as u32;
+            let x1 = (lines(f.right()).round() as u32).saturating_sub(1);
+            let y0 = pins(f.y).round().max(0.0) as u32;
+            let y1 = (pins(f.bottom()).round() as u32).saturating_sub(1);
+            outline(img, (x0, y0), (x1.max(x0), y1.max(y0)), BOUNDS_OUTLINE);
+        }
+    }
+
+    let thick = (scale / 4.0).round().max(1.0) as u32;
+    if o.printable_area {
+        let y0 = top as u32;
+        let y1 = (top + pins as f64 * scale).round() as u32;
+        for t in 0..thick {
+            for x in 0..width {
+                blend(img, x, y0 + t, PRINTABLE_OUTLINE);
+                blend(img, x, y1.saturating_sub(1 + t), PRINTABLE_OUTLINE);
+            }
+            for y in y0 + thick..y1.saturating_sub(thick) {
+                blend(img, t, y, PRINTABLE_OUTLINE);
+                blend(img, width.saturating_sub(1 + t), y, PRINTABLE_OUTLINE);
+            }
+        }
+    }
+    if o.margins {
+        let to_px = |mm: f64| (mm * f64::from(g.dpi_x) / 25.4 * sx).round() as u32;
+        let dash = (3.0 * scale).round().max(2.0) as u32;
+        let lead = to_px(g.margins.leading);
+        let trail = width.saturating_sub(to_px(g.margins.trailing));
+        for x in [lead, trail.saturating_sub(thick)] {
+            for y in (0..height).filter(|y| (y / dash).is_multiple_of(2)) {
+                for t in 0..thick {
+                    blend(img, x + t, y, MARGIN_MARK);
+                }
+            }
+        }
+    }
+}
+
+fn page_overlays(img: &mut RgbaImage, f: &PageFrame<'_>, bounds: &[ElementBounds], o: Overlays) {
+    let PageFrame {
+        g,
+        width,
+        height,
+        s: scale,
+        content: (cx0, cy0, cx1, cy1),
+        ..
+    } = *f;
+    let to_px = |mm: f64| mm_to_dots(mm, g.dpi) * scale;
+    if o.bounds {
+        let m = &g.margins;
+        for b in bounds {
+            let f = &b.bounds;
+            let x0 = to_px(m.left + f.x).round().max(0.0) as u32;
+            let x1 = (to_px(m.left + f.right()).round() as u32).saturating_sub(1);
+            let y0 = to_px(m.top + f.y).round().max(0.0) as u32;
+            let y1 = (to_px(m.top + f.bottom()).round() as u32).saturating_sub(1);
+            outline(img, (x0, y0), (x1.max(x0), y1.max(y0)), BOUNDS_OUTLINE);
+        }
+    }
+    let px = |dots: usize| (dots as f64 * scale).round() as u32;
+    let (x0, y0, x1, y1) = (px(cx0), px(cy0), px(cx1), px(cy1));
+    let thick = (scale / 4.0).round().max(1.0) as u32;
+    if o.printable_area {
+        for t in 0..thick {
+            outline(
+                img,
+                (x0 + t, y0 + t),
+                (
+                    x1.saturating_sub(1 + t).max(x0 + t),
+                    y1.saturating_sub(1 + t).max(y0 + t),
+                ),
+                PRINTABLE_OUTLINE,
+            );
+        }
+    }
+    if o.margins {
+        let dash = (3.0 * scale).round().max(2.0) as u32;
+        let on = |v: u32| (v / dash).is_multiple_of(2);
+        for t in 0..thick {
+            for x in (0..width).filter(|x| on(*x)) {
+                blend(img, x, y0 + t, MARGIN_MARK);
+                blend(img, x, y1.saturating_sub(1 + t), MARGIN_MARK);
+            }
+            for y in (0..height).filter(|y| on(*y)) {
+                blend(img, x0 + t, y, MARGIN_MARK);
+                blend(img, x1.saturating_sub(1 + t), y, MARGIN_MARK);
+            }
+        }
+    }
+}
+
 /// Renders the label on its media: tape colour or paper as background,
 /// dots in the ink colour. Tape shows its full physical width with the
 /// printable area centred across it; a page shows the whole sheet in the
@@ -193,13 +334,15 @@ fn tape_preview(
     scale: f64,
     opts: &PreviewOptions,
 ) -> RgbaImage {
-    let pins = g.tape_width.pin_count as usize;
-    let tape_dots = g.cassette.size * f64::from(g.dpi_y) / 25.4;
-    let height = ((tape_dots * scale).round() as u32).max((pins as f64 * scale).ceil() as u32);
-    let top = ((f64::from(height) / scale - pins as f64) / 2.0 * scale).round();
-    // Lines along the tape keep their physical length if dpi_x != dpi_y.
-    let sx = scale * f64::from(g.dpi_y) / f64::from(g.dpi_x);
-    let width = ((label.length_dots as f64 * sx).round() as u32).max(1);
+    let frame = TapeFrame::new(g, label.length_dots, scale);
+    let TapeFrame {
+        width,
+        height,
+        sx,
+        top,
+        pins,
+        ..
+    } = frame;
 
     let ink = color_rgb(&g.cassette.material.text_color).unwrap_or(DEFAULT_INK);
     let tape = color_rgb(&g.cassette.material.color);
@@ -224,47 +367,12 @@ fn tape_preview(
         }
     }
 
-    if opts.show_bounds {
-        let lines = |mm: f64| mm_to_dots(g.margins.leading + mm, g.dpi_x) * sx;
-        let pins = |mm: f64| top + mm_to_dots(mm, g.dpi_y) * scale;
-        for b in &label.bounds {
-            let f = &b.bounds;
-            let x0 = lines(f.x).round().max(0.0) as u32;
-            let x1 = (lines(f.right()).round() as u32).saturating_sub(1);
-            let y0 = pins(f.y).round().max(0.0) as u32;
-            let y1 = (pins(f.bottom()).round() as u32).saturating_sub(1);
-            outline(&mut img, (x0, y0), (x1.max(x0), y1.max(y0)), BOUNDS_OUTLINE);
-        }
-    }
-
-    let thick = (scale / 4.0).round().max(1.0) as u32;
-    if opts.show_printable_area {
-        let y0 = top as u32;
-        let y1 = (top + pins as f64 * scale).round() as u32;
-        for t in 0..thick {
-            for x in 0..width {
-                blend(&mut img, x, y0 + t, PRINTABLE_OUTLINE);
-                blend(&mut img, x, y1.saturating_sub(1 + t), PRINTABLE_OUTLINE);
-            }
-            for y in y0 + thick..y1.saturating_sub(thick) {
-                blend(&mut img, t, y, PRINTABLE_OUTLINE);
-                blend(&mut img, width.saturating_sub(1 + t), y, PRINTABLE_OUTLINE);
-            }
-        }
-    }
-    if opts.show_margins {
-        let to_px = |mm: f64| (mm * f64::from(g.dpi_x) / 25.4 * sx).round() as u32;
-        let dash = (3.0 * scale).round().max(2.0) as u32;
-        let lead = to_px(g.margins.leading);
-        let trail = width.saturating_sub(to_px(g.margins.trailing));
-        for x in [lead, trail.saturating_sub(thick)] {
-            for y in (0..height).filter(|y| (y / dash).is_multiple_of(2)) {
-                for t in 0..thick {
-                    blend(&mut img, x + t, y, MARGIN_MARK);
-                }
-            }
-        }
-    }
+    draw_overlays(
+        &mut img,
+        &Frame::Tape(frame),
+        &label.bounds,
+        opts.overlays(),
+    );
     img
 }
 
@@ -274,9 +382,13 @@ fn page_preview(
     scale: f64,
     opts: &PreviewOptions,
 ) -> RgbaImage {
-    let (w, h) = g.size_dots();
-    let width = ((w as f64 * scale).round() as u32).max(1);
-    let height = ((h as f64 * scale).round() as u32).max(1);
+    let frame = PageFrame::new(g, scale);
+    let PageFrame {
+        width,
+        height,
+        dots: (w, h),
+        ..
+    } = frame;
     let material = PageMedia::material();
     let ink = color_rgb(&material.text_color).unwrap_or(DEFAULT_INK);
     let paper = color_rgb(&material.color);
@@ -292,54 +404,18 @@ fn page_preview(
         }
     });
 
-    let to_px = |mm: f64| mm_to_dots(mm, g.dpi) * scale;
-    if opts.show_bounds {
-        let m = &g.margins;
-        for b in &label.bounds {
-            let f = &b.bounds;
-            let x0 = to_px(m.left + f.x).round().max(0.0) as u32;
-            let x1 = (to_px(m.left + f.right()).round() as u32).saturating_sub(1);
-            let y0 = to_px(m.top + f.y).round().max(0.0) as u32;
-            let y1 = (to_px(m.top + f.bottom()).round() as u32).saturating_sub(1);
-            outline(&mut img, (x0, y0), (x1.max(x0), y1.max(y0)), BOUNDS_OUTLINE);
-        }
-    }
-    let (cx0, cy0, cx1, cy1) = g.content_dots();
-    let px = |dots: usize| (dots as f64 * scale).round() as u32;
-    let (x0, y0, x1, y1) = (px(cx0), px(cy0), px(cx1), px(cy1));
-    let thick = (scale / 4.0).round().max(1.0) as u32;
-    if opts.show_printable_area {
-        for t in 0..thick {
-            outline(
-                &mut img,
-                (x0 + t, y0 + t),
-                (
-                    x1.saturating_sub(1 + t).max(x0 + t),
-                    y1.saturating_sub(1 + t).max(y0 + t),
-                ),
-                PRINTABLE_OUTLINE,
-            );
-        }
-    }
-    if opts.show_margins {
-        let dash = (3.0 * scale).round().max(2.0) as u32;
-        let on = |v: u32| (v / dash).is_multiple_of(2);
-        for t in 0..thick {
-            for x in (0..width).filter(|x| on(*x)) {
-                blend(&mut img, x, y0 + t, MARGIN_MARK);
-                blend(&mut img, x, y1.saturating_sub(1 + t), MARGIN_MARK);
-            }
-            for y in (0..height).filter(|y| on(*y)) {
-                blend(&mut img, x0 + t, y, MARGIN_MARK);
-                blend(&mut img, x1.saturating_sub(1 + t), y, MARGIN_MARK);
-            }
-        }
-    }
+    draw_overlays(
+        &mut img,
+        &Frame::Page(frame),
+        &label.bounds,
+        opts.overlays(),
+    );
     img
 }
 
 /// How [`Scene::preview`] turns coverage into colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum PreviewMode {
     /// Printer dots: the scene rasterized at the design grid with images
     /// dithered, thresholded like the print bitmap; each dot covers a
@@ -351,38 +427,80 @@ pub enum PreviewMode {
     Smooth,
 }
 
-/// Placement of the canvas in a scene's preview image at one scale.
+/// Placement of the canvas in a preview image at one scale.
 #[derive(Debug, Clone, Copy)]
-enum Frame {
-    /// Tape: the image spans the nominal tape width; the printable pins
-    /// start at row `top`. Raster lines are `sx` pixels wide, pins `s`
-    /// pixels high.
-    Tape {
-        width: u32,
-        height: u32,
-        s: f64,
-        sx: f64,
-        top: f64,
-        lines: usize,
-        pins: usize,
-    },
-    /// Page: the whole sheet, `s` pixels per dot; ink only inside the
-    /// margins (`content`, in dots: x0, y0, x1, y1 exclusive).
-    Page {
-        width: u32,
-        height: u32,
-        s: f64,
-        dots: (usize, usize),
-        content: (usize, usize, usize, usize),
-    },
+enum Frame<'a> {
+    Tape(TapeFrame<'a>),
+    Page(PageFrame<'a>),
 }
 
-impl Frame {
+/// Tape: the image spans the nominal tape width; the printable pins start
+/// at row `top`. Raster lines are `sx` pixels wide, pins `s` pixels high.
+#[derive(Debug, Clone, Copy)]
+struct TapeFrame<'a> {
+    g: &'a TapeGeometry,
+    width: u32,
+    height: u32,
+    s: f64,
+    sx: f64,
+    top: f64,
+    lines: usize,
+    pins: usize,
+}
+
+impl<'a> TapeFrame<'a> {
+    fn new(g: &'a TapeGeometry, lines: usize, s: f64) -> Self {
+        let pins = g.tape_width.pin_count as usize;
+        let tape_dots = g.cassette.size * f64::from(g.dpi_y) / 25.4;
+        let height = ((tape_dots * s).round() as u32).max((pins as f64 * s).ceil() as u32);
+        let top = ((f64::from(height) / s - pins as f64) / 2.0 * s).round();
+        // Lines along the tape keep their physical length if dpi_x != dpi_y.
+        let sx = s * f64::from(g.dpi_y) / f64::from(g.dpi_x);
+        let width = ((lines as f64 * sx).round() as u32).max(1);
+        Self {
+            g,
+            width,
+            height,
+            s,
+            sx,
+            top,
+            lines,
+            pins,
+        }
+    }
+}
+
+/// Page: the whole sheet, `s` pixels per dot; ink only inside the margins
+/// (`content`, in dots: x0, y0, x1, y1 exclusive).
+#[derive(Debug, Clone, Copy)]
+struct PageFrame<'a> {
+    g: &'a PageGeometry,
+    width: u32,
+    height: u32,
+    s: f64,
+    dots: (usize, usize),
+    content: (usize, usize, usize, usize),
+}
+
+impl<'a> PageFrame<'a> {
+    fn new(g: &'a PageGeometry, s: f64) -> Self {
+        let (w, h) = g.size_dots();
+        Self {
+            g,
+            width: ((w as f64 * s).round() as u32).max(1),
+            height: ((h as f64 * s).round() as u32).max(1),
+            s,
+            dots: (w, h),
+            content: g.content_dots(),
+        }
+    }
+}
+
+impl Frame<'_> {
     fn size(&self) -> (u32, u32) {
-        match *self {
-            Frame::Tape { width, height, .. } | Frame::Page { width, height, .. } => {
-                (width, height)
-            }
+        match self {
+            Frame::Tape(f) => (f.width, f.height),
+            Frame::Page(f) => (f.width, f.height),
         }
     }
 }
@@ -433,34 +551,10 @@ fn mix(bg: Rgba<u8>, ink: [u8; 3], c: u8) -> Rgba<u8> {
 }
 
 impl Scene {
-    fn frame(&self, s: f64) -> Frame {
-        let (lines, rows) = self.size_dots();
+    fn frame(&self, s: f64) -> Frame<'_> {
         match self.geometry() {
-            LabelGeometry::Tape(g) => {
-                // Same arithmetic as `tape_preview`, so the images match.
-                let pins = g.tape_width.pin_count as usize;
-                let tape_dots = g.cassette.size * f64::from(g.dpi_y) / 25.4;
-                let height = ((tape_dots * s).round() as u32).max((pins as f64 * s).ceil() as u32);
-                let top = ((f64::from(height) / s - pins as f64) / 2.0 * s).round();
-                let sx = s * f64::from(g.dpi_y) / f64::from(g.dpi_x);
-                let width = ((lines as f64 * sx).round() as u32).max(1);
-                Frame::Tape {
-                    width,
-                    height,
-                    s,
-                    sx,
-                    top,
-                    lines,
-                    pins,
-                }
-            }
-            LabelGeometry::Page(g) => Frame::Page {
-                width: ((lines as f64 * s).round() as u32).max(1),
-                height: ((rows as f64 * s).round() as u32).max(1),
-                s,
-                dots: (lines, rows),
-                content: g.content_dots(),
-            },
+            LabelGeometry::Tape(g) => Frame::Tape(TapeFrame::new(g, self.size_dots().0, s)),
+            LabelGeometry::Page(g) => Frame::Page(PageFrame::new(g, s)),
         }
     }
 
@@ -469,6 +563,31 @@ impl Scene {
     /// sizes it.
     pub fn preview_size(&self, scale: RasterScale) -> (u32, u32) {
         self.frame(scale.px_per_dot()).size()
+    }
+
+    /// Draws the whole preview image at `scale` like [`Scene::preview`]
+    /// and lays `overlays` over it, with `bounds` the element boxes of
+    /// the label. Rasterizes at the preview scale in
+    /// [`PreviewMode::Smooth`], never the full print raster.
+    pub fn preview_image(
+        &self,
+        rasterizer: &mut Rasterizer,
+        scale: RasterScale,
+        mode: PreviewMode,
+        overlays: Overlays,
+        bounds: &[ElementBounds],
+    ) -> Result<RgbaImage, RenderError> {
+        let frame = self.frame(scale.px_per_dot());
+        let (width, height) = frame.size();
+        let window = PixelRect {
+            x: 0,
+            y: 0,
+            width: width as usize,
+            height: height as usize,
+        };
+        let mut img = self.preview(rasterizer, scale, window, mode)?;
+        draw_overlays(&mut img, &frame, bounds, overlays);
+        Ok(img)
     }
 
     /// Draws `window` (preview pixels) of the scene's preview image at
@@ -536,7 +655,7 @@ impl Scene {
     fn dots_coverage(
         &self,
         rasterizer: &mut Rasterizer,
-        frame: &Frame,
+        frame: &Frame<'_>,
         window: PixelRect,
     ) -> Result<Vec<u8>, RenderError> {
         let xs = window.x..window.x + window.width as i64;
@@ -544,14 +663,14 @@ impl Scene {
         // Dot of a preview column and row, with the arithmetic of
         // `tape_preview` and `page_preview`; `None` where no ink can be.
         let (cols, rows): (Vec<Option<i64>>, Vec<Option<i64>>) = match *frame {
-            Frame::Tape {
+            Frame::Tape(TapeFrame {
                 sx,
                 s,
                 top,
                 lines,
                 pins,
                 ..
-            } => (
+            }) => (
                 xs.map(|px| {
                     let line = (px as f64 / sx) as usize;
                     (px >= 0 && line < lines).then_some(line as i64)
@@ -564,9 +683,9 @@ impl Scene {
                 })
                 .collect(),
             ),
-            Frame::Page {
+            Frame::Page(PageFrame {
                 s, dots, content, ..
-            } => {
+            }) => {
                 let dot = |p: i64, size: usize, lo: usize, hi: usize| {
                     let d = ((p as f64 / s) as usize).min(size - 1);
                     (p >= 0 && (lo..hi).contains(&d)).then_some(d as i64)
@@ -587,7 +706,7 @@ impl Scene {
     fn smooth_coverage(
         &self,
         rasterizer: &mut Rasterizer,
-        frame: &Frame,
+        frame: &Frame<'_>,
         scale: RasterScale,
         window: PixelRect,
     ) -> Result<Vec<u8>, RenderError> {
@@ -597,14 +716,14 @@ impl Scene {
         // Canvas pixel of a preview column and row; `None` where no ink
         // can be.
         let (cols, rows): (Vec<Option<i64>>, Vec<Option<i64>>) = match *frame {
-            Frame::Tape {
+            Frame::Tape(TapeFrame {
                 s,
                 sx,
                 top,
                 lines,
                 pins,
                 ..
-            } => {
+            }) => {
                 let (cw, ch) = (edge(lines, s), edge(pins, s));
                 // Canvas x runs at `s` per raster line, the preview at `sx`.
                 let k = s / sx;
@@ -621,7 +740,7 @@ impl Scene {
                     .collect(),
                 )
             }
-            Frame::Page { s, content, .. } => {
+            Frame::Page(PageFrame { s, content, .. }) => {
                 let (x0, y0) = (edge(content.0, s), edge(content.1, s));
                 let (x1, y1) = (edge(content.2, s), edge(content.3, s));
                 (

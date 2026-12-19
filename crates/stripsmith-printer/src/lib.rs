@@ -28,7 +28,7 @@ pub use error::{Error, Result};
 pub use job::{Completion, CutMode, JobOptions, JobReport, Label};
 pub use page::{
     CupsQueue, DocumentFormat, JobMedia, JobOutcome, JobState, Margins, PageCapabilities,
-    PagePrinter, cups_queues, page_capabilities, print_pages,
+    PagePrinter, cups_queues, page_capabilities, print_pages, print_pdf,
 };
 pub use probe::{FakeProbe, NetworkProbe, PrinterState, Probe, ProbeResult, ProbeSource};
 pub use transport::{

@@ -32,16 +32,23 @@ impl Drop for EvePrinter {
 }
 
 impl EvePrinter {
-    /// Starts ippeveprinter, or returns `None` when it is not installed.
+    /// Starts ippeveprinter taking PWG raster and PDF, or returns `None`
+    /// when it is not installed.
     pub fn start(tag: &str) -> Option<Self> {
+        Self::start_with_formats(tag, "image/pwg-raster,application/pdf")
+    }
+
+    /// Starts ippeveprinter taking the comma-separated MIME types
+    /// `formats`, or returns `None` when it is not installed.
+    pub fn start_with_formats(tag: &str, formats: &str) -> Option<Self> {
         let Some(exe) = find_tool("ippeveprinter") else {
             eprintln!("note: ippeveprinter not installed; skipping");
             return None;
         };
-        Some(Self::start_exe(&exe, tag))
+        Some(Self::start_exe(&exe, tag, formats))
     }
 
-    fn start_exe(exe: &Path, tag: &str) -> Self {
+    fn start_exe(exe: &Path, tag: &str, formats: &str) -> Self {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -63,15 +70,7 @@ impl EvePrinter {
         let child = cmd
             .args(["-n", "localhost", "-p", &port.to_string(), "-d"])
             .arg(&spool)
-            .args([
-                "-k",
-                "-r",
-                "off",
-                "-f",
-                "image/pwg-raster,application/pdf",
-                "-v",
-                "stripsmith test",
-            ])
+            .args(["-k", "-r", "off", "-f", formats, "-v", "stripsmith test"])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -115,9 +114,15 @@ impl EvePrinter {
     }
 }
 
-/// Returns an A4 page template (5 mm margins, 300 dpi) with one text bound
-/// to field `name`, as JSON.
+/// Returns a page template (5 mm margins, 300 dpi, vector output) with
+/// one text bound to field `name`, as JSON.
 pub fn a4_template(width: f64, height: f64) -> String {
+    page_template(width, height, "vector")
+}
+
+/// Returns a page template like [`a4_template`] with `output` (`vector`
+/// or `raster`).
+pub fn page_template(width: f64, height: f64, output: &str) -> String {
     serde_json::json!({
         "name": "Page test",
         "media": {
@@ -125,7 +130,8 @@ pub fn a4_template(width: f64, height: f64) -> String {
             "width": width,
             "height": height,
             "margins": {"left": 5, "right": 5, "top": 5, "bottom": 5},
-            "resolution": 300
+            "resolution": 300,
+            "output": output
         },
         "fields": [{"name": "name", "when_missing": {"default": "Ada"}}],
         "elements": [{

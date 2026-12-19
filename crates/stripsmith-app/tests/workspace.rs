@@ -3,11 +3,16 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, json};
-use stripsmith_app::{AppError, ApplyOptions, DocId, PreviewRequest, Workspace, WorkspaceOptions};
+use stripsmith_app::{
+    AppError, ApplyOptions, DocId, ModeRequest, PreviewMode, PreviewRequest, PreviewScale,
+    Workspace, WorkspaceOptions, auto_mode,
+};
 use stripsmith_model::{
     AutoLayout, Cassette, Color, Command, ElementKind, FontRef, FontSize, FrameProps, LineLayout,
     Point, Size, SizeRule, TextProps, WhenMissing,
 };
+use stripsmith_model::{Media, PageMedia, PageOutput};
+use stripsmith_render::PreviewOptions;
 use tempfile::TempDir;
 
 fn fonts_dir() -> PathBuf {
@@ -359,8 +364,8 @@ fn unknown_document_id() {
             &doc,
             &Map::new(),
             PreviewRequest {
-                scale: 0.0,
-                overlays: false,
+                scale: PreviewScale::PerDot(0.0),
+                ..PreviewRequest::default()
             },
         )
         .unwrap_err();
@@ -978,4 +983,261 @@ fn auto_layout_without_bounds_uses_the_given_row() {
     assert_ne!(ws.template(&doc).unwrap(), &before);
     assert!(ws.undo(&doc).unwrap());
     assert_eq!(ws.template(&doc).unwrap(), &before);
+}
+
+/// Opens a page document of `width` × `height` mm at `resolution` dpi
+/// with one text element.
+fn open_page(
+    ws: &mut Workspace,
+    dir: &Path,
+    width: f64,
+    height: f64,
+    resolution: u32,
+    output: &str,
+) -> DocId {
+    let path = dir.join(format!("page-{output}-{resolution}.json"));
+    let template = json!({
+        "name": "Page test",
+        "media": {
+            "type": "page", "width": width, "height": height,
+            "margins": {"left": 5, "right": 5, "top": 5, "bottom": 5},
+            "resolution": resolution, "output": output
+        },
+        "fields": [{"name": "name", "when_missing": {"default": "Ada"}}],
+        "elements": [{
+            "id": "text-1",
+            "position": {"x": 10.0, "y": 10.0},
+            "size": {"width": 100.0, "height": 20.0},
+            "kind": {"type": "text", "content": "{{ name }}", "size": {"mode": "fit_box", "max": 24.0}}
+        }]
+    });
+    std::fs::write(&path, template.to_string()).unwrap();
+    ws.open(&path).unwrap()
+}
+
+fn tape_document(ws: &mut Workspace) -> DocId {
+    let id = ws.new_document(12.0, 180, "t").unwrap();
+    ws.apply(&id, vec![text("Hello", "Test Sans"), rect()])
+        .unwrap();
+    id
+}
+
+fn pixels(png: &[u8]) -> image::RgbaImage {
+    image::load_from_memory(png).unwrap().to_rgba8()
+}
+
+fn has_grey(img: &image::RgbaImage) -> bool {
+    let (mut dark, mut light) = (u8::MAX, 0);
+    let mut distinct = std::collections::BTreeSet::new();
+    for p in img.pixels() {
+        dark = dark.min(p[0]);
+        light = light.max(p[0]);
+        distinct.insert(p[0]);
+    }
+    // Dots mode has the paper and the ink value only.
+    dark < light && distinct.len() > 2
+}
+
+#[test]
+fn auto_mode_follows_media_and_scale() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = workspace();
+    let tape = tape_document(&mut ws);
+    let raster = open_page(&mut ws, dir.path(), 210.0, 297.0, 300, "raster");
+    let vector = open_page(&mut ws, dir.path(), 210.0, 297.0, 600, "vector");
+    let media: std::collections::BTreeMap<DocId, Media> = [&tape, &raster, &vector]
+        .into_iter()
+        .map(|id| (id.clone(), ws.template(id).unwrap().media.clone()))
+        .collect();
+    for (id, scale, expected) in [
+        (&tape, 4.0, PreviewMode::Dots),
+        (&tape, 1.0, PreviewMode::Dots),
+        (&tape, 0.5, PreviewMode::Smooth),
+        (&raster, 1.0, PreviewMode::Dots),
+        (&raster, 0.57, PreviewMode::Smooth),
+        (&vector, 0.28, PreviewMode::Smooth),
+        (&vector, 4.0, PreviewMode::Smooth),
+    ] {
+        assert_eq!(auto_mode(&media[id], scale), expected, "{id} at {scale}");
+    }
+    assert!(matches!(
+        &media[&vector],
+        Media::Page(PageMedia {
+            output: PageOutput::Vector,
+            ..
+        })
+    ));
+    let mut request = |id: &DocId, scale| {
+        let request = PreviewRequest {
+            scale: PreviewScale::PerDot(scale),
+            ..PreviewRequest::default()
+        };
+        ws.render_preview(id, &Map::new(), request).unwrap().mode
+    };
+    assert_eq!(request(&tape, 4.0), PreviewMode::Dots);
+    assert_eq!(request(&raster, 0.5), PreviewMode::Smooth);
+    assert_eq!(request(&vector, 1.0), PreviewMode::Smooth);
+    let default = ws
+        .render_preview(&tape, &Map::new(), PreviewRequest::default())
+        .unwrap();
+    assert_eq!(default.mode, PreviewMode::Dots);
+    let default = ws
+        .render_preview(&raster, &Map::new(), PreviewRequest::default())
+        .unwrap();
+    assert_eq!(default.mode, PreviewMode::Smooth);
+}
+
+#[test]
+fn dots_previews_equal_the_print_raster_previews() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = workspace();
+    let tape = tape_document(&mut ws);
+    let raster = open_page(&mut ws, dir.path(), 60.0, 40.0, 300, "raster");
+    for (id, scale) in [(&tape, 4.0), (&tape, 0.5), (&raster, 0.5), (&raster, 1.0)] {
+        for overlays in [false, true] {
+            let old = ws
+                .render_labels(id, &[])
+                .unwrap()
+                .remove(0)
+                .preview(&PreviewOptions {
+                    scale,
+                    show_printable_area: overlays,
+                    show_margins: overlays,
+                    show_bounds: overlays,
+                });
+            let new = ws
+                .render_preview(
+                    id,
+                    &Map::new(),
+                    PreviewRequest {
+                        scale: PreviewScale::PerDot(scale),
+                        mode: ModeRequest::Dots,
+                        overlays,
+                    },
+                )
+                .unwrap();
+            assert_eq!(new.mode, PreviewMode::Dots);
+            assert_eq!(
+                pixels(&new.png),
+                old,
+                "{id} at {scale}, overlays {overlays}"
+            );
+        }
+    }
+}
+
+#[test]
+fn smooth_previews_have_grey_levels_and_overlays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = workspace();
+    let tape = tape_document(&mut ws);
+    let vector = open_page(&mut ws, dir.path(), 60.0, 40.0, 300, "vector");
+    for id in [&tape, &vector] {
+        let mut draw = |mode, overlays| {
+            let request = PreviewRequest {
+                scale: PreviewScale::PerDot(1.5),
+                mode,
+                overlays,
+            };
+            ws.render_preview(id, &Map::new(), request).unwrap()
+        };
+        let smooth = draw(ModeRequest::Smooth, false);
+        let dots = draw(ModeRequest::Dots, false);
+        assert_eq!(smooth.mode, PreviewMode::Smooth);
+        assert_eq!((smooth.width, smooth.height), (dots.width, dots.height));
+        assert!(has_grey(&pixels(&smooth.png)), "{id}");
+        assert!(!has_grey(&pixels(&dots.png)), "{id}");
+
+        // Overlays draw the same pixels over either look.
+        let marked = draw(ModeRequest::Smooth, true);
+        let marked_dots = draw(ModeRequest::Dots, true);
+        let (plain, marked_img) = (pixels(&smooth.png), pixels(&marked.png));
+        assert_ne!(plain, marked_img, "{id}");
+        let (plain_dots, marked_dots_img) = (pixels(&dots.png), pixels(&marked_dots.png));
+        let changed = |a: &image::RgbaImage, b: &image::RgbaImage| {
+            a.pixels()
+                .zip(b.pixels())
+                .map(|(p, q)| p != q)
+                .collect::<Vec<_>>()
+        };
+        // Overlay pixels that sit on blank paper in both looks match.
+        let (smooth_changed, dots_changed) = (
+            changed(&plain, &marked_img),
+            changed(&plain_dots, &marked_dots_img),
+        );
+        assert_eq!(smooth_changed.len(), dots_changed.len());
+        let on_paper = plain
+            .pixels()
+            .zip(plain_dots.pixels())
+            .zip(marked_img.pixels().zip(marked_dots_img.pixels()))
+            .filter(|((s, d), _)| s == d)
+            .all(|(_, (ms, md))| ms == md);
+        assert!(on_paper, "{id}");
+    }
+}
+
+#[test]
+fn pixels_per_mm_sets_the_image_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = workspace();
+    let a4 = open_page(&mut ws, dir.path(), 210.0, 297.0, 600, "vector");
+    let per_mm = |ws: &mut Workspace, id: &DocId, v: f32| {
+        ws.render_preview(
+            id,
+            &Map::new(),
+            PreviewRequest {
+                scale: PreviewScale::PerMm(v),
+                ..PreviewRequest::default()
+            },
+        )
+    };
+    let out = per_mm(&mut ws, &a4, 4.0).unwrap();
+    assert_eq!((out.width, out.height), (840, 1188));
+    let tape = tape_document(&mut ws);
+    // 12 mm tape at 180 dpi: 4 px/mm is 0.5 px per dot at 7.087 dots/mm.
+    let out = per_mm(&mut ws, &tape, 4.0).unwrap();
+    assert_eq!(out.mode, PreviewMode::Smooth);
+    assert!((46..=50).contains(&out.height), "{}", out.height);
+}
+
+#[test]
+fn preview_scale_limits_apply_to_both_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = workspace();
+    let a4 = open_page(&mut ws, dir.path(), 210.0, 297.0, 600, "vector");
+    for scale in [
+        PreviewScale::PerDot(32.5),
+        PreviewScale::PerDot(f32::NAN),
+        PreviewScale::PerMm(0.0),
+        // Scale 32 at 600 dpi is 755.9 px/mm.
+        PreviewScale::PerMm(756.0),
+        PreviewScale::PerMm(-1.0),
+    ] {
+        let err = ws
+            .render_preview(
+                &a4,
+                &Map::new(),
+                PreviewRequest {
+                    scale,
+                    ..PreviewRequest::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with("[workspace error]: Invalid "),
+            "{scale:?}: {err}"
+        );
+    }
+    let err = ws
+        .render_preview(
+            &a4,
+            &Map::new(),
+            PreviewRequest {
+                scale: PreviewScale::PerMm(755.0),
+                ..PreviewRequest::default()
+            },
+        )
+        .unwrap_err();
+    // Within the scale limit, an image over the raster limit still fails.
+    assert!(err.to_string().contains("Invalid raster size"), "{err}");
 }

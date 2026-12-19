@@ -1,7 +1,10 @@
 //! Page printers over IPP: CUPS queues (`ipp://localhost:631/printers/<queue>`,
 //! where the system driver prints) and driverless IPP Everywhere printers.
 //!
-//! Pages are full-page 1-bit bitmaps: line 0 is the top row in portrait
+//! Pages go as bitmaps ([`print_pages`]) or as a ready PDF document
+//! ([`print_pdf`]), such as vector output.
+//!
+//! Bitmap pages are full-page 1-bit bitmaps: line 0 is the top row in portrait
 //! feed order, pin 0 the left column, a set bit is black. Each bitmap is
 //! exactly [`JobMedia::size_dots`] at the job's dpi; the margins of the
 //! media are blank in the bitmap and also go to the printer in `media-col`.
@@ -29,7 +32,9 @@ pub use caps::{
     RasterType, Resolution, pwg_media_size,
 };
 pub use cups::{CupsQueue, cups_queues};
-pub use job::{JobOutcome, JobState, PagePrinter, PageTimeouts, page_capabilities, print_pages};
+pub use job::{
+    JobOutcome, JobState, PagePrinter, PageTimeouts, page_capabilities, print_pages, print_pdf,
+};
 
 /// Media margins in hundredths of a millimetre (PWG 5100.7 section 6.3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

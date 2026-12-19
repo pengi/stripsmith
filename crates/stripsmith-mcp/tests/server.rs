@@ -109,6 +109,8 @@ async fn design_preview_save_open_roundtrip() {
     let info: Value = serde_json::from_str(&text(&r)).unwrap();
     assert!(info["length"].as_f64().unwrap() > 0.0);
     assert_eq!(info["width_px"], decoded.width());
+    // Tape at scale 2 shows printer dots.
+    assert_eq!(info["mode"], "dots");
     assert!(r.structured_content.is_none());
     assert_eq!(info["layout"]["resolution"], 180);
     assert!(info["layout"]["printable_height"].as_f64().unwrap() > 0.0);

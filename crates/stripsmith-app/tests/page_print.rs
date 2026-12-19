@@ -11,8 +11,10 @@ use stripsmith_app::{
     Note, PrintOptions, PrintedJob, StatusReport, Workspace, WorkspaceOptions, finish, start,
     status, tape_show,
 };
+use stripsmith_model::PageOutput;
+use stripsmith_printer::page::DocumentFormat;
 use stripsmith_printer::page::JobState;
-use support::ippeve::{EvePrinter, a4_template};
+use support::ippeve::{EvePrinter, a4_template, page_template};
 
 fn workspace() -> Workspace {
     let fonts =
@@ -163,4 +165,100 @@ fn unsupported_size_and_tape_media_refuse() {
         "{e}"
     );
     assert!(e.notes.is_empty(), "{:?}", e.notes);
+}
+
+/// Prints one A4 page of `output` on `eve` and returns the job, the notes
+/// and the spooled document.
+fn print_one(
+    eve: &EvePrinter,
+    output: &str,
+) -> (stripsmith_app::PageJob, Vec<Note>, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("a4.json");
+    std::fs::write(&path, page_template(210.0, 297.0, output)).unwrap();
+    let mut ws = workspace();
+    let id = ws.open(&path).unwrap();
+    let out = ws
+        .print(&id, Some(&eve.uri()), &rows(&["Ada"]), &opts_plain())
+        .unwrap_or_else(|e| panic!("{e}: {:?}\n{}", e.notes, eve.log()));
+    let Some(PrintedJob::Page(job)) = out.job else {
+        panic!("{:?}", out.job);
+    };
+    assert_eq!(job.state, JobState::Completed, "{job:?}\n{}", eve.log());
+    let docs = eve.documents();
+    assert_eq!(docs.len(), 1, "{docs:?}");
+    (job, out.notes, docs[0].clone())
+}
+
+/// Vector output to a printer that takes PDF sends a vector PDF: glyph
+/// outlines as forms, no full-page bitmap.
+#[test]
+fn vector_page_sends_vector_pdf() {
+    let Some(eve) = EvePrinter::start("vector") else {
+        return;
+    };
+    let (job, notes, doc) = print_one(&eve, "vector");
+    assert_eq!(job.output, PageOutput::Vector);
+    assert_eq!(job.format, DocumentFormat::Pdf);
+    assert_eq!(job.dpi, 300);
+    // Paper and margin warnings only.
+    assert!(
+        !notes.iter().any(|n| n.to_string().contains("vector")),
+        "{notes:?}"
+    );
+    assert_eq!(doc.extension().unwrap(), "pdf");
+    let data = std::fs::read(&doc).unwrap();
+    let has = |needle: &[u8]| data.windows(needle.len()).any(|w| w == needle);
+    assert!(data.starts_with(b"%PDF-1.4"));
+    assert!(has(b"/Subtype /Form"));
+    assert!(!has(b"/Decode [1 0]"));
+    let shown = serde_json::to_value(&job).unwrap();
+    assert_eq!(shown["output"], "vector");
+    assert_eq!(shown["format"], "application/pdf");
+}
+
+/// Vector output to a printer without PDF prints PWG raster with a
+/// warning.
+#[test]
+fn vector_page_falls_back_to_raster() {
+    let Some(eve) = EvePrinter::start_with_formats("fallback", "image/pwg-raster") else {
+        return;
+    };
+    let (job, notes, doc) = print_one(&eve, "vector");
+    assert_eq!(job.output, PageOutput::Raster);
+    assert!(
+        matches!(job.format, DocumentFormat::PwgRaster(_)),
+        "{job:?}"
+    );
+    let warning = format!("printing raster at {} dpi", job.dpi);
+    assert!(
+        notes.iter().any(|n| {
+            let n = n.to_string();
+            n.starts_with("[printer warning]: Unsupported vector output on printer `")
+                && n.ends_with(&warning)
+        }),
+        "{notes:?}"
+    );
+    assert_eq!(doc.extension().unwrap(), "pwg");
+}
+
+/// Raster output prints as before: PWG raster at the template's
+/// resolution, no output warning.
+#[test]
+fn raster_page_is_unchanged() {
+    let Some(eve) = EvePrinter::start("raster") else {
+        return;
+    };
+    let (job, notes, doc) = print_one(&eve, "raster");
+    assert_eq!(job.output, PageOutput::Raster);
+    assert!(
+        matches!(job.format, DocumentFormat::PwgRaster(_)),
+        "{job:?}"
+    );
+    assert_eq!(job.dpi, 300);
+    assert!(
+        !notes.iter().any(|n| n.to_string().contains("vector")),
+        "{notes:?}"
+    );
+    assert_eq!(doc.extension().unwrap(), "pwg");
 }

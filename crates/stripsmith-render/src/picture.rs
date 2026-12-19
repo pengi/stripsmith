@@ -109,6 +109,48 @@ fn raster_grey(img: &RgbaImage, p: Placed, cw: usize, ch: usize) -> Option<Grey>
     })
 }
 
+/// Samples the part of an enlarged raster image inside a `cw` × `ch` box
+/// bilinearly at its exact place. [`raster_grey`] crops whole source
+/// pixels first, which shifts the part when one spans many box pixels.
+fn enlarged_grey(img: &RgbaImage, p: Placed, cw: usize, ch: usize) -> Option<Grey> {
+    let (iw, ih) = (img.width(), img.height());
+    let (sx, sy) = (f64::from(iw) / p.2, f64::from(ih) / p.3);
+    let (x0, y0, w, h) = region(p, cw, ch)?;
+    // Source pixels on both sides of a box pixel's centre, and the share
+    // of the second one.
+    let sample = |at: usize, start: f64, scale: f64, n: u32| {
+        let v = ((at as f64 + 0.5 - start) * scale - 0.5).clamp(0.0, f64::from(n - 1));
+        let i = v.floor() as u32;
+        (i, (i + 1).min(n - 1), v - v.floor())
+    };
+    let columns: Vec<_> = (x0..x0 + w).map(|x| sample(x, p.0, sx, iw)).collect();
+    let mut grey = Vec::with_capacity(w * h);
+    let mut alpha = Vec::with_capacity(w * h);
+    for y in y0..y0 + h {
+        let (ya, yb, fy) = sample(y, p.1, sy, ih);
+        for &(xa, xb, fx) in &columns {
+            let corners =
+                [(xa, ya), (xb, ya), (xa, yb), (xb, yb)].map(|(x, y)| img.get_pixel(x, y));
+            let mix = |c: usize| {
+                let [a, b, d, e] = corners.map(|px| f64::from(px[c]));
+                let (top, bottom) = (a + (b - a) * fx, d + (e - d) * fx);
+                (top + (bottom - top) * fy).round() as u8
+            };
+            let a = u32::from(mix(3));
+            grey.push(((luma(mix(0), mix(1), mix(2)) * a + 255 * (255 - a)) / 255) as u8);
+            alpha.push(a as u8);
+        }
+    }
+    Some(Grey {
+        x0,
+        y0,
+        w,
+        h,
+        grey,
+        alpha,
+    })
+}
+
 fn svg_grey(tree: &usvg::Tree, p: Placed, cw: usize, ch: usize) -> Option<Grey> {
     let size = tree.size();
     let (iw, ih) = (f64::from(size.width()), f64::from(size.height()));
@@ -225,6 +267,23 @@ pub(crate) fn shade(item: &ImageItem, p: Placed, cw: usize, ch: usize) -> Option
         ImageSource::Raster(img) => raster_grey(img, p, cw, ch),
         ImageSource::Svg(tree) => svg_grey(tree, p, cw, ch),
     }?;
+    Some(grey_shade(item, g))
+}
+
+/// Like [`shade`] for a box that shows part of a larger picture: enlarged
+/// raster images are sampled at their exact place.
+pub(crate) fn shade_part(item: &ImageItem, p: Placed, cw: usize, ch: usize) -> Option<Shade> {
+    match &item.source {
+        ImageSource::Raster(img)
+            if f64::from(img.width()) < p.2 && f64::from(img.height()) < p.3 =>
+        {
+            enlarged_grey(img, p, cw, ch).map(|g| grey_shade(item, g))
+        }
+        ImageSource::Raster(_) | ImageSource::Svg(_) => shade(item, p, cw, ch),
+    }
+}
+
+fn grey_shade(item: &ImageItem, g: Grey) -> Shade {
     let ink = |v: u8| if item.invert { 255 - v } else { v };
     let coverage = match item.dither {
         Dither::None => g.alpha.iter().map(|&a| ink(a)).collect(),
@@ -232,13 +291,13 @@ pub(crate) fn shade(item: &ImageItem, p: Placed, cw: usize, ch: usize) -> Option
             g.grey.iter().map(|&v| ink(255 - v)).collect()
         }
     };
-    Some(Shade {
+    Shade {
         x0: g.x0,
         y0: g.y0,
         w: g.w,
         h: g.h,
         coverage,
-    })
+    }
 }
 
 /// Decodes an image asset and places it in a `cw` × `ch` content box;

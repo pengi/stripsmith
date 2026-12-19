@@ -47,9 +47,9 @@ use stripsmith_model::{
 pub use facts::{BarcodeFacts, ElementFacts, FactsKind, QrFacts, TextFacts};
 pub use fonts::{Embedding, FaceInfo, FontFamilyInfo, FontFile, FontSource};
 pub use issue::{RenderError, RenderIssue, RenderIssueCode};
-pub use preview::{PreviewMode, PreviewOptions, color_rgb, encode_png, preview};
+pub use preview::{Overlays, PreviewMode, PreviewOptions, color_rgb, encode_png, preview};
 pub use resources::{MemoryResources, Resources};
-pub use scene::{LabelScene, PixelRect, RasterMode, RasterScale, Rasterizer, Scene};
+pub use scene::{LabelScene, PixelRect, RasterMode, RasterScale, Rasterizer, Scene, pdf};
 pub use text::FontSample;
 
 use text::draw_sample;

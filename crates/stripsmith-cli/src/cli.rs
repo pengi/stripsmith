@@ -199,6 +199,14 @@ pub struct Input {
     pub device: Option<String>,
 }
 
+/// Look of a preview image.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum ModeArg {
+    Auto,
+    Dots,
+    Smooth,
+}
+
 #[derive(Debug, Args)]
 pub struct PreviewArgs {
     #[command(flatten)]
@@ -212,10 +220,24 @@ pub struct PreviewArgs {
     /// Output PNG; `{n}` stands for the 1-based row number.
     #[arg(short, long, value_name = "PATH")]
     pub output: Option<String>,
-    /// Preview pixels per printer dot. Default: 4 for tape; for a page,
-    /// the scale that renders its long side at 2000 px (at most 1).
-    #[arg(long, value_name = "N")]
+    /// Preview pixels per printer dot, above 0 and at most 32. Default: 4
+    /// for tape; for a page, the scale that renders its long side at
+    /// 2000 px (at most 1). Tape at the default scale shows printer dots.
+    #[arg(long, value_name = "N", conflicts_with = "pixels_per_mm")]
     pub scale: Option<f32>,
+    /// Preview pixels per mm, an alternative to `--scale`. At most the
+    /// pixels per mm of scale 32 on the media's grid. A4 at 4 gives about
+    /// 840 × 1188 px.
+    #[arg(long, value_name = "N")]
+    pub pixels_per_mm: Option<f32>,
+    /// What the image shows. `dots`: printer dots as printed, one block
+    /// per dot; a page is rasterized at its full print resolution first.
+    /// `smooth`: antialiased coverage at the preview scale, images in
+    /// grey levels; fast for large pages. `auto`: `dots` for tape, labels
+    /// and raster pages at 1 or more preview pixels per dot, `smooth`
+    /// below that and for vector pages at every scale.
+    #[arg(long, value_enum, default_value_t = ModeArg::Auto)]
+    pub mode: ModeArg,
     /// Outlines the printable area and marks the margins.
     #[arg(long)]
     pub overlays: bool,

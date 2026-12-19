@@ -29,6 +29,7 @@ pub mod issue;
 pub mod load;
 pub mod model;
 pub mod page_print;
+pub mod preview;
 pub mod printing;
 pub mod state;
 pub mod tapes;
@@ -54,7 +55,11 @@ pub use model::{
     DetectedModel, ModelSource, UnsupportedModel, detect_model, effective_profile,
     mismatch_warning, percent_encode,
 };
-pub use page_print::{PageJob, PagePlan, describe_page_size, plan_page_job};
+pub use page_print::{PageJob, PagePlan, PlannedOutput, describe_page_size, plan_page_job};
+pub use preview::{
+    DrawnPreview, MAX_PREVIEW_SCALE, ModeRequest, PreviewRequest, PreviewScale, auto_mode,
+    draw_preview,
+};
 pub use printing::{
     CheckState, Completion, DetectedTape, FinishAction, FinishOutcome, LoadedTape, PageStatus,
     PrintInput, PrintOptions, PrintOutcome, PrintedJob, PrinterTape, PtouchStatus, StartOutcome,
@@ -65,13 +70,12 @@ pub use printing::{
 };
 pub use state::{ConfirmedTape, PrinterStateFile, PrinterStore, Session};
 pub use stripsmith_render::{
-    BarcodeFacts, ElementBounds, ElementFacts, FactsKind, LabelScene, MeasuredLabel, QrFacts,
-    TextFacts,
+    BarcodeFacts, ElementBounds, ElementFacts, FactsKind, LabelScene, MeasuredLabel, PreviewMode,
+    QrFacts, TextFacts,
 };
 pub use tapes::{list_tapes, parse_tapes, tape_products, tapes_path};
 pub use target::{PageTarget, PtouchTarget, Target};
 pub use workspace::{
     ApplyOptions, ApplyOutcome, DocId, DocumentInfo, EDITOR_ALIAS, EmbedOutcome, LayoutFacts,
-    MAX_PREVIEW_SCALE, OpenDocument, PreviewOutcome, PreviewRequest, PrintSnapshot, Workspace,
-    WorkspaceOptions, layout_of,
+    OpenDocument, PreviewOutcome, PrintSnapshot, Workspace, WorkspaceOptions, layout_of,
 };

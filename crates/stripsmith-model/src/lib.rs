@@ -54,8 +54,8 @@ pub use element::{
 pub use error::ModelError;
 pub use media::{
     DEFAULT_PAGE_MARGIN_MM, DEFAULT_PAGE_RESOLUTION, DEFAULT_RESOLUTION, Enforce, EnforceMaterial,
-    LabelLength, LabelMedia, Media, MediaCommon, Orientation, PageMedia, System, TapeMargins,
-    TapeMedia, TapePrintable, brother_printable_size,
+    LabelLength, LabelMedia, Media, MediaCommon, Orientation, PageMedia, PageOutput, System,
+    TapeMargins, TapeMedia, TapePrintable, brother_printable_size,
 };
 pub use media_table::{
     MediaEntry, MediaSeries, media_by_id, media_for, media_for_cassette, media_table,

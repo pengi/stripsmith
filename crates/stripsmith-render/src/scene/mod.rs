@@ -40,10 +40,20 @@
 //!
 //! - Image assets render at their full size at that scale before the
 //!   window cuts them: fitting and dithering need the whole picture.
+//!   Smooth images in boxes over 4 Mpx sample only the window; their grey
+//!   levels can then differ by a few steps.
 //! - Paths draw their whole content box up to 4 Mpx, since tiny-skia's
 //!   `f32` clipping makes edge pixels depend on the pixmap origin. Larger
 //!   boxes draw the window plus a margin; their antialiased edge pixels can
 //!   then differ from the whole raster by a few coverage steps.
+//!
+//! Text over 512 px on a raster finer than the design grid draws its
+//! outlines inside the window instead of cached glyph images.
+//!
+//! # Vector output
+//!
+//! [`pdf::write`] writes page scenes as a PDF document with the same
+//! placement, clipping and coordinates.
 //!
 //! # Benchmark
 //!
@@ -55,6 +65,7 @@
 //! ```
 
 mod build;
+pub mod pdf;
 mod rasterize;
 
 use std::sync::Arc;

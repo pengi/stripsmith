@@ -78,8 +78,9 @@ Templates hold layout and fields only: data rows come with each call \
 (`data`, `rows`) or from CSV/JSON files the user keeps. This is by design; \
 do not suggest storing rows in a template. \
 list_tape_products gives the tape of a cassette by order code (e.g. TZe-241). \
-Page media (`media.type` `page`: `width`, `height`, `margins`, `resolution`, \
-all mm and dots per inch) designs for ordinary page printers; \
+Page media (`media.type` `page`: `width`, `height`, `margins`, `resolution` \
+in mm and dots per inch, `output` `vector` or `raster`) designs for ordinary \
+page printers; \
 new_template `page_size` creates one (list_page_sizes names the common \
 sizes), x runs across the page and y down it, the printable area is inside \
 the margins, and a page printer prints one page per data row. \

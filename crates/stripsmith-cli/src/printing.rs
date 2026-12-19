@@ -12,7 +12,7 @@ use stripsmith_app::{
     load_template, parse_sets, read_rows, renderer, select_rows, state_name,
 };
 use stripsmith_model::{
-    Color, MaterialType, ProfileWarning, Severity, device_profile, page_display_name,
+    Color, MaterialType, PageOutput, ProfileWarning, Severity, device_profile, page_display_name,
 };
 use stripsmith_printer::ProbeSource;
 use stripsmith_printer::error::{Mm, describe_reasons};
@@ -468,16 +468,21 @@ pub fn print(ctx: &Ctx, args: &PrintArgs, auto: bool, finish: bool) -> Result<bo
                 );
             }
         }
-        PrintedJob::Page(job) => println!(
-            "printed {} page{} on {} at {} dpi as {} (job {}, {})",
-            job.pages,
-            if job.pages == 1 { "" } else { "s" },
-            page_display_name(&job.media).unwrap_or(job.media.clone()),
-            job.dpi,
-            job.format.mime_type(),
-            job.job_id,
-            job.state.keyword()
-        ),
+        PrintedJob::Page(job) => {
+            let how = match job.output {
+                PageOutput::Vector => "as vector".to_owned(),
+                PageOutput::Raster => format!("at {} dpi as", job.dpi),
+            };
+            println!(
+                "printed {} page{} on {} {how} {} (job {}, {})",
+                job.pages,
+                if job.pages == 1 { "" } else { "s" },
+                page_display_name(&job.media).unwrap_or(job.media.clone()),
+                job.format.mime_type(),
+                job.job_id,
+                job.state.keyword()
+            );
+        }
     }
     Ok(true)
 }

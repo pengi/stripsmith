@@ -8,8 +8,8 @@ use serde_json::{Map, Value, json};
 use stripsmith_app::describe_page_size;
 use stripsmith_model::{
     Command, DEFAULT_RESOLUTION, DeviceProfile, EnforceMaterial, LabelLength, Media, Padding,
-    PageMedia, PageSize, System, TapeMedia, Template, ceil_mm, common_page_sizes, device_profiles,
-    floor_mm, page_display_name, resolutions,
+    PageMedia, PageOutput, PageSize, System, TapeMedia, Template, ceil_mm, common_page_sizes,
+    device_profiles, floor_mm, page_display_name, resolutions,
 };
 use stripsmith_printer::Margins;
 
@@ -148,11 +148,16 @@ fn turned(page: &PageMedia) -> PageMedia {
             top: m.right,
         }
     };
-    PageMedia::new(page.height, page.width, margins, page.resolution)
+    PageMedia {
+        width: page.height,
+        height: page.width,
+        margins,
+        ..page.clone()
+    }
 }
 
-/// Shows the paper size, orientation, margins and resolution of page
-/// media, and "Paper from printer".
+/// Shows the paper size, orientation, margins, resolution and output of
+/// page media, and "Paper from printer".
 fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
     let p = theme::current(ui);
     let landscape = page.width > page.height;
@@ -271,11 +276,36 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
     .response;
     ui.ctx()
         .accesskit_node_builder(response.id, |n| n.set_label("Resolution"));
-    response.on_hover_text("Resolution the pages render at; printers without it get their own");
+    response.on_hover_text(
+        "Dot grid of QR codes and barcodes, and resolution of raster output; \
+         printers without it get their own",
+    );
     if sel != page.resolution {
         form.immediate
             .push(media_update(json!({ "resolution": sel })));
     }
+
+    ui.add_space(4.0);
+    grid("page-output-grid").show(ui, |ui| {
+        row_label(ui, "Output");
+        let mut sel = page.output;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut sel, PageOutput::Vector, "Vector")
+                .on_hover_text(
+                    "Prints a PDF of outlines, sharp at any printer resolution; \
+                     printers without PDF get a raster",
+                );
+            ui.selectable_value(&mut sel, PageOutput::Raster, "Raster")
+                .on_hover_text(
+                    "Prints a bitmap at the resolution above; zooming in shows its dots",
+                );
+        });
+        if sel != page.output {
+            form.immediate
+                .push(media_update(json!({ "output": sel.as_str() })));
+        }
+        ui.end_row();
+    });
 
     ui.add_space(6.0);
     let sheet = view.as_ref().and_then(|v| {
@@ -307,12 +337,12 @@ fn paper_sections(ui: &mut Ui, form: &mut Form<'_>, page: &PageMedia) {
         } else {
             (short, long)
         };
-        let next = PageMedia::new(
+        let next = PageMedia {
             width,
             height,
-            design_margins(&m.margins, landscape),
-            page.resolution,
-        );
+            margins: design_margins(&m.margins, landscape),
+            ..page.clone()
+        };
         if next != *page {
             form.immediate.push(Command::SetMedia {
                 media: Media::Page(next),

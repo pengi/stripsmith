@@ -85,6 +85,29 @@ impl Orientation {
     }
 }
 
+/// How a page goes to the printer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PageOutput {
+    /// Vector PDF: text as glyph outlines, shapes as paths, at any
+    /// printer resolution. Printers without PDF get a raster with a
+    /// warning.
+    #[default]
+    Vector,
+    /// Bitmap at `resolution`: PWG raster, else an image PDF.
+    Raster,
+}
+
+impl PageOutput {
+    /// Returns the snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PageOutput::Vector => "vector",
+            PageOutput::Raster => "raster",
+        }
+    }
+}
+
 /// Printer system the media is made for, with its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -361,8 +384,11 @@ pub struct PageMedia {
     pub height: f64,
     /// Unprintable edges in the design view, mm.
     pub margins: Padding,
-    /// Dots per inch the design is tuned for.
+    /// Dots per inch of the design grid: QR modules and barcode bars snap
+    /// to it, dot-based checks count in it, and raster output prints at
+    /// it.
     pub resolution: u32,
+    pub output: PageOutput,
 }
 
 /// Media the template is designed for.
@@ -445,9 +471,14 @@ enum MediaRepr {
         /// Unprintable edges.
         #[serde(default = "default_page_margins")]
         margins: Padding,
-        /// Dots per inch the design is tuned for.
+        /// Dots per inch of the design grid: QR modules and barcode bars
+        /// snap to it, and raster output prints at it.
         #[serde(default = "default_page_resolution")]
         resolution: u32,
+        /// How pages go to the printer: `vector` PDF, or `raster` at
+        /// `resolution`.
+        #[serde(default)]
+        output: PageOutput,
     },
 }
 
@@ -505,11 +536,13 @@ impl From<MediaRepr> for Media {
                 height,
                 margins,
                 resolution,
+                output,
             } => Media::Page(PageMedia {
                 width,
                 height,
                 margins,
                 resolution,
+                output,
             }),
         }
     }
@@ -551,6 +584,7 @@ impl From<&Media> for MediaRepr {
                 height: p.height,
                 margins: p.margins,
                 resolution: p.resolution,
+                output: p.output,
             },
         }
     }
@@ -698,13 +732,15 @@ impl LabelMedia {
 }
 
 impl PageMedia {
-    /// Returns a page of `width` × `height` mm in the design view.
+    /// Returns a page of `width` × `height` mm in the design view with
+    /// vector output.
     pub fn new(width: f64, height: f64, margins: Padding, resolution: u32) -> Self {
         Self {
             width,
             height,
             margins,
             resolution,
+            output: PageOutput::Vector,
         }
     }
 
@@ -746,7 +782,7 @@ impl PageMedia {
 impl Media {
     /// Returns a page of `size` as named (portrait for the common sizes)
     /// with [`DEFAULT_PAGE_MARGIN_MM`] margins at
-    /// [`DEFAULT_PAGE_RESOLUTION`].
+    /// [`DEFAULT_PAGE_RESOLUTION`], vector output.
     pub fn page(size: PageSize) -> Self {
         Media::Page(PageMedia::new(
             size.width_mm(),
@@ -977,7 +1013,7 @@ mod tests {
             json,
             serde_json::json!({"type": "page", "width": 210.0, "height": 297.0,
                 "margins": {"left": 5.0, "right": 5.0, "top": 5.0, "bottom": 5.0},
-                "resolution": 300})
+                "resolution": 300, "output": "vector"})
         );
         assert_eq!(serde_json::from_value::<Media>(json).unwrap(), m);
         let short: Media = serde_json::from_value(
@@ -985,6 +1021,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(short, m);
+        let raster: Media = serde_json::from_value(
+            serde_json::json!({"type": "page", "width": 210, "height": 297, "output": "raster"}),
+        )
+        .unwrap();
+        assert_eq!(raster.as_page().unwrap().output, PageOutput::Raster);
+        assert!(
+            serde_json::from_value::<Media>(serde_json::json!(
+                {"type": "page", "width": 210, "height": 297, "output": "pdf"}
+            ))
+            .is_err()
+        );
         assert!(
             serde_json::from_value::<Media>(serde_json::json!(
                 {"type": "page", "width": 210, "height": 297, "orientation": "vertical"}

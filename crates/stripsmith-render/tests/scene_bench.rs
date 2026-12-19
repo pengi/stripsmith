@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, json};
 use stripsmith_model::Template;
+use stripsmith_render::pdf::{self, Paper};
 use stripsmith_render::{
     MemoryResources, PixelRect, RasterScale, Rasterizer, RenderTarget, Renderer, RendererOptions,
 };
@@ -103,6 +104,12 @@ fn a4_page_at_600_dpi() {
             .unwrap()
     });
     let (render, _) = best(|| renderer.render(&t, &data, target, &res).unwrap());
+    let scenes = [label.scene.clone()];
+    let paper = Paper {
+        width_mm: 210.0,
+        height_mm: 297.0,
+    };
+    let (pdf, document) = best(|| pdf::write(&scenes, paper).unwrap());
     eprintln!("A4 at {DPI} dpi, best of {RUNS}:");
     eprintln!("  scene build:                 {build:?}");
     eprintln!(
@@ -117,4 +124,5 @@ fn a4_page_at_600_dpi() {
     );
     eprintln!("  1000 x 1000 window at 40 px/mm: {zoom:?}");
     eprintln!("  render (build, raster, bitmap): {render:?}");
+    eprintln!("  vector PDF ({} bytes): {pdf:?}", document.len());
 }

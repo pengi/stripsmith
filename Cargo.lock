@@ -4660,6 +4660,7 @@ version = "0.1.0"
 dependencies = [
  "cosmic-text",
  "image",
+ "miniz_oxide 0.9.1",
  "resvg",
  "rxing",
  "schemars",
