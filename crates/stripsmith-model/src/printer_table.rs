@@ -22,7 +22,7 @@ pub(crate) const WIDTHS_CSV: &str = include_str!("../data/printer-tape-widths.cs
 /// One row per media ID.
 pub(crate) const MEDIA_CSV: &str = include_str!("../data/media.csv");
 
-const MODEL_COLUMNS: [&str; 33] = [
+const MODEL_COLUMNS: [&str; 32] = [
     "model",
     "family",
     "status_model_code",
@@ -32,7 +32,6 @@ const MODEL_COLUMNS: [&str; 33] = [
     "head_pins",
     "raster_line_bytes",
     "max_tape_mm",
-    "media_types",
     "half_cut",
     "chain_printing",
     "cut_every",
@@ -330,7 +329,6 @@ fn parse_model(r: &Row<'_>) -> Result<ModelRow, String> {
         last_page_flag: r.yes_no("last_page_flag")?,
         status_byte6: r.req_with("status_byte6", status_byte)?,
         status_byte7: r.req_with("status_byte7", status_byte)?,
-        status_media_types: r.req_with("media_types", |v| list(v, hex_u8))?,
         limits,
     };
     let profile = DeviceProfile {
@@ -491,13 +489,6 @@ pub(crate) fn build_profiles(
                     w.line, profile.head_pins, profile.model
                 ));
             }
-            // The width table is per family; a model whose status block
-            // reports no such media (PT-P910BT: no tubes) cannot take it.
-            if let Some(code) = m.series.status_media_type()
-                && !profile.protocol.status_media_types.contains(&code)
-            {
-                continue;
-            }
             let Some(tape_family) = m.series.family() else {
                 continue;
             };
@@ -598,9 +589,13 @@ mod tests {
             .unwrap()
     }
 
-    /// Returns the data lines of a table (header excluded).
+    /// Returns the data lines of a table (header and `#` comments excluded).
     fn data_lines(text: &str) -> usize {
-        text.lines().filter(|l| !l.trim().is_empty()).count() - 1
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .count()
+            - 1
     }
 
     #[test]
@@ -714,7 +709,6 @@ mod tests {
     fn sl_rows_are_left_out() {
         assert!(widths().iter().any(|w| series(w) == MediaSeries::Sl));
         let e3 = profile("PT-E560BT");
-        assert!(e3.protocol.status_media_types.contains(&0x16));
         let rows = widths()
             .iter()
             .filter(|w| w.family == PrinterFamily::E3e5 && series(w) != MediaSeries::Sl)
@@ -722,20 +716,11 @@ mod tests {
         assert_eq!(e3.tape_widths.len() + e3.tube_widths.len(), rows);
     }
 
-    /// The width table is per family; a model takes only the series its
-    /// status block reports.
+    /// The width table is per family; every model of a family takes all its
+    /// rows, and the printer firmware rejects incompatible cassettes.
     #[test]
-    fn series_follow_status_media_types() {
+    fn models_take_their_family_widths() {
         for p in builtin_profiles().unwrap() {
-            let types = &p.protocol.status_media_types;
-            for t in &p.tube_widths {
-                let code = match t.family {
-                    TapeFamily::HeatShrink2To1 => 0x11,
-                    TapeFamily::HeatShrink3To1 => 0x17,
-                    TapeFamily::Tape => unreachable!(),
-                };
-                assert!(types.contains(&code), "{} {}", p.model, t.geometry.width_mm);
-            }
             assert!(
                 p.catalogue.iter().all(|t| p.supports_tape(t)),
                 "{}",
@@ -743,11 +728,13 @@ mod tests {
             );
         }
         let p910 = profile("PT-P910BT");
-        assert!(p910.tube_widths.is_empty());
+        let p900 = profile("PT-P900");
+        assert!(!p910.tube_widths.is_empty());
+        assert_eq!(p910.tube_widths, p900.tube_widths);
         assert!(
             p910.catalogue
                 .iter()
-                .all(|t| !t.material.r#type.is_heat_shrink())
+                .any(|t| t.material.r#type.is_heat_shrink())
         );
         assert_eq!(p910.tape_widths.len(), 7);
         let p950 = profile("PT-P950NW");

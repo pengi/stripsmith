@@ -291,6 +291,18 @@ mod tests {
         assert_eq!(tape_color(TapeColour::from_code(0x52)), Color::LimeGreen);
     }
 
+    /// TZe-RW34 on a PT-P750W: satin (15h), wine red (54h), gold (0Ah).
+    #[test]
+    fn satin_ribbon_matches_catalogue() {
+        let mut b = TZE_241;
+        (b[10], b[11], b[24], b[25]) = (12, 0x15, 0x54, 0x0A);
+        let p = pt_p750w();
+        let t = loaded_tape(&Status::decode(&b).unwrap(), Some(&p), None).unwrap();
+        let catalogue = stripsmith_model::ProductCatalogue::builtin();
+        let rw34 = catalogue.find("TZe-RW34").unwrap();
+        assert!(rw34.matches(&t), "{t:?}");
+    }
+
     #[test]
     fn no_media_bit_hides_tape() {
         let p = pt_p750w();

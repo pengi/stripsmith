@@ -317,12 +317,15 @@ mod tests {
                     profile.id
                 );
             }
-            let has_hs3 = profile.protocol.status_media_types.contains(&0x17);
             for x in &hs3 {
-                if !has_hs3 {
-                    assert!(!profile.catalogue.contains(&x.spec()), "{} {x}", profile.id);
-                } else if x.width_mm < 31.0 {
+                let in_widths = profile.tube_widths.iter().any(|t| {
+                    t.family == TapeFamily::HeatShrink3To1 && t.geometry.width_mm == x.width_mm
+                });
+                if in_widths && x.width_mm < 31.0 {
                     assert!(profile.catalogue.contains(&x.spec()), "{} {x}", profile.id);
+                }
+                if !in_widths {
+                    assert!(!profile.catalogue.contains(&x.spec()), "{} {x}", profile.id);
                 }
             }
         }

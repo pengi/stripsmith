@@ -57,16 +57,6 @@ pub fn media_type_code(
     }
 }
 
-/// Returns the status media type code (byte 11) of a tube family, which a
-/// model must list to take that tube.
-pub fn tube_status_media_type(family: TapeFamily) -> Option<u8> {
-    match family {
-        TapeFamily::Tape => None,
-        TapeFamily::HeatShrink2To1 => Some(MEDIA_HEAT_SHRINK_2TO1),
-        TapeFamily::HeatShrink3To1 => Some(MEDIA_HEAT_SHRINK_3TO1),
-    }
-}
-
 /// Looks up the flat tape row of a status width code (byte 10). Without a
 /// profile, the first model of the printer tables that has the code
 /// answers: flat tape codes agree across all families (3.5 mm reports 4).

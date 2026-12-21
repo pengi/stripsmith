@@ -120,14 +120,6 @@ fn setup<'p>(
     let tape = profile
         .tape_geometry(family, opts.tape_width_mm)
         .ok_or_else(unknown_width)?;
-    if let Some(code) = media::tube_status_media_type(family)
-        && !protocol.status_media_types.contains(&code)
-    {
-        // A model that reports no such media (PT-P910BT) takes no tubes.
-        // Built-in profiles already leave these rows out; profiles from
-        // elsewhere may not.
-        return Err(unknown_width());
-    }
     let width_code = match (family, tape.status_width_code) {
         (_, Some(code)) => code,
         (TapeFamily::Tape, None) => {
@@ -1014,18 +1006,7 @@ mod tests {
             err(&p950, &b, 360, JobOptions::new(48.0)),
             "[job error]: Unknown tape width 48 mm for Brother PT-P950NW"
         );
-        // The PT-P910BT reports no tubes; the PT-H500 has no high resolution.
-        let p910 = device_profile("brother-pt-p910bt").unwrap();
-        let mut b = Bitmap::new(560, 100);
-        b.set(50, 250, true);
-        let tube = JobOptions {
-            media: Some(MaterialType::HeatShrink),
-            ..JobOptions::new(17.7)
-        };
-        assert_eq!(
-            err(&p910, &b, 360, tube),
-            "[job error]: Unknown heat-shrink tube 2:1 width 17.7 mm for Brother PT-P910BT"
-        );
+        // The PT-H500 has no high resolution.
         let h500 = device_profile("brother-pt-h500").unwrap();
         assert_eq!(
             err(

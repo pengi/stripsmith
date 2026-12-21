@@ -53,19 +53,6 @@ impl MediaSeries {
             MediaSeries::Sl => None,
         }
     }
-
-    /// Returns the status media type code (byte 11) a model must list in
-    /// [`crate::RasterProtocol::status_media_types`] to take the series;
-    /// `None` for TZe, whose codes differ per family and which every model
-    /// takes.
-    pub fn status_media_type(self) -> Option<u8> {
-        match self {
-            MediaSeries::Tze => None,
-            MediaSeries::Hs2 => Some(0x11),
-            MediaSeries::Hs3 => Some(0x17),
-            MediaSeries::Sl => Some(0x16),
-        }
-    }
 }
 
 impl fmt::Display for MediaSeries {

@@ -211,8 +211,6 @@ pub struct RasterProtocol {
     pub last_page_flag: bool,
     pub status_byte6: StatusByteKind,
     pub status_byte7: StatusByteKind,
-    /// Media type codes the status block (byte 11) reports on this model.
-    pub status_media_types: Vec<u8>,
     pub limits: DotLimits,
 }
 
@@ -600,7 +598,6 @@ mod tests {
         assert_eq!(r.raster_command, RasterCommand::UpperG);
         assert_eq!((r.media_type_tape, r.media_type_high_res), (0x01, None));
         assert!(r.compression && !r.last_page_flag);
-        assert_eq!(r.status_media_types, [0x00, 0x01, 0x03, 0x11, 0x17, 0xFF]);
         // The mm limits follow from the dots: 4.37, 999.91, 499.96, 1.98 mm.
         assert_eq!(p.min_length_mm, dots_to_mm(31.0, 180));
         assert_eq!(p.max_length_mm, dots_to_mm(7086.0, 180));

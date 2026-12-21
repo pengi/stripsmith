@@ -128,18 +128,6 @@ code_enum! {
     }
 }
 
-impl MediaType {
-    /// Decodes byte 11 for a model: a code its profile does not list stays
-    /// `Unknown`, so a PT-P750W keeps reporting the codes its reference
-    /// leaves out as unknown. Without a profile every known code decodes.
-    pub fn for_model(code: u8, profile: Option<&DeviceProfile>) -> Self {
-        match profile {
-            Some(p) if !p.protocol.status_media_types.contains(&code) => Self::Unknown(code),
-            _ => Self::from_code(code),
-        }
-    }
-}
-
 code_enum! {
     /// Status type, status byte 18 (p. 28).
     StatusType {
@@ -259,6 +247,8 @@ code_enum! {
         BerryPinkS = 0x50 => "Berry Pink (S)",
         LightGrayS = 0x51 => "Light Gray (S)",
         LimeGreenS = 0x52 => "Lime Green (S)",
+        /// Not in the references: a PT-P750W reports it for TZe-RW34.
+        WineRed = 0x54 => "Wine Red",
         YellowF = 0x60 => "Yellow (F)",
         PinkF = 0x61 => "Pink (F)",
         BlueF = 0x62 => "Blue (F)",
@@ -452,7 +442,7 @@ impl Status {
             error1: raw[8],
             error2: raw[9],
             media_width_mm: raw[10],
-            media_type: MediaType::for_model(raw[11], profile.as_ref()),
+            media_type: MediaType::from_code(raw[11]),
             number_of_colours: raw[12],
             fonts: raw[13],
             mode: raw[15],
@@ -584,11 +574,16 @@ mod tests {
         let s = Status::decode(&b).unwrap();
         assert_eq!(s.tape_colour, TapeColour::Unknown(0x77));
         assert_eq!(s.tape_colour.to_string(), "Unknown (77h)");
-        // Codes outside the PT-P750W's list stay unknown on it.
-        b[11] = 0x15;
+        b[11] = 0x77;
         assert_eq!(
             Status::decode(&b).unwrap().media_type,
-            MediaType::Unknown(0x15)
+            MediaType::Unknown(0x77)
+        );
+        // Byte 11 decodes the same on every model.
+        b[11] = 0x16;
+        assert_eq!(
+            Status::decode(&b).unwrap().media_type,
+            MediaType::SelfLaminatingTape
         );
         // An unknown model: name, reserved bytes 6/7, every media code.
         b[4] = 0x7A;
@@ -598,7 +593,7 @@ mod tests {
         assert_eq!(s.model.to_string(), "Unknown (7Ah)");
         assert_eq!((s.model.name.clone(), s.model.family), (None, None));
         assert_eq!((s.battery, s.extended_error), (None, None));
-        assert_eq!(s.media_type, MediaType::SatinTape);
+        assert_eq!(s.media_type, MediaType::SelfLaminatingTape);
         assert!(s.model.profile().is_none());
     }
 
@@ -643,7 +638,7 @@ mod tests {
             (0x13, MediaType::FleTape),
             (0x14, MediaType::FlexibleIdTape),
             (0x15, MediaType::SatinTape),
-            (0x16, MediaType::Unknown(0x16)),
+            (0x16, MediaType::SelfLaminatingTape),
         ] {
             b[11] = code;
             assert_eq!(Status::decode(&b).unwrap().media_type, media, "{code:02X}h");
@@ -662,11 +657,10 @@ mod tests {
             s.battery.unwrap().to_string(),
             "Level 2 (half), AC adapter (32h)"
         );
-        // HS tubes are not among the PT-P910BT's media.
         b[11] = 0x11;
         assert_eq!(
             Status::decode(&b).unwrap().media_type,
-            MediaType::Unknown(0x11)
+            MediaType::HeatShrink2to1
         );
     }
 
@@ -701,12 +695,8 @@ mod tests {
                 "Unsupported USB power source (27h)"
             ]
         );
-        // FLe is a PT-P900-family media.
         b[11] = 0x13;
-        assert_eq!(
-            Status::decode(&b).unwrap().media_type,
-            MediaType::Unknown(0x13)
-        );
+        assert_eq!(Status::decode(&b).unwrap().media_type, MediaType::FleTape);
         // The same bytes 6 and 7 are reserved on a PT-H500.
         b[4] = 0x64;
         let s = Status::decode(&b).unwrap();
