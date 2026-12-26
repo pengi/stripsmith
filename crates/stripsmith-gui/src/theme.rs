@@ -266,74 +266,65 @@ fn apply(style: &mut egui::Style, theme: Theme) {
     style.visuals = v;
 }
 
-/// Returns the style of the panel dock for `style` and its palette `p`.
+/// Colours and sizes of the panel dock.
 ///
 /// The tab bar sits a shade between the panels and the canvas; the active
 /// tab takes the panel colour and joins its body. Drop targets show as
-/// accent-tinted areas, without the icon cross.
-pub fn dock_style(style: &egui::Style, p: &Palette) -> egui_dock::Style {
-    let mut s = egui_dock::Style::from_egui(style);
-    s.main_surface_border_stroke = Stroke::NONE;
+/// accent-tinted areas.
+#[derive(Debug, Clone, Copy)]
+pub struct DockStyle {
+    pub tab_bar: Color32,
+    pub tab_bar_height: f32,
+    pub tab_radius: CornerRadius,
+    /// Background of the panels and of the active tab.
+    pub body: Color32,
+    /// Background of an inactive tab under the pointer.
+    pub tab_hovered: Color32,
+    /// Background of a close button under the pointer.
+    pub close_hovered: Color32,
+    /// Dividers at rest and the outline of the active tab.
+    pub border: Color32,
+    /// Dividers in use, keyboard focus and drop target outlines.
+    pub accent: Color32,
+    pub text: Color32,
+    pub text_weak: Color32,
+    /// Fill of the group that takes a dropped panel.
+    pub drop_parent: Color32,
+    /// Fill of the place a dropped panel takes.
+    pub drop_target: Color32,
+}
 
-    let sep = &mut s.separator;
-    sep.width = 1.0;
-    sep.extra_interact_width = 4.0;
-    // Smallest share a drag leaves a panel, points.
-    sep.extra = 150.0;
-    sep.color_idle = p.border;
-    sep.color_hovered = p.accent;
-    sep.color_dragged = p.accent;
-
-    let bar = &mut s.tab_bar;
-    bar.bg_fill = p.panel.lerp_to_gamma(p.canvas, 0.5);
-    bar.height = 28.0;
-    bar.hline_color = p.border;
-    bar.corner_radius = CornerRadius::ZERO;
-    bar.inner_margin = Margin::ZERO;
-
-    let tab = |bg_fill: Color32, outline_color: Color32, text_color: Color32| {
-        egui_dock::TabInteractionStyle {
-            outline_color,
-            corner_radius: CornerRadius {
+impl DockStyle {
+    pub fn new(p: &Palette) -> Self {
+        Self {
+            tab_bar: p.panel.lerp_to_gamma(p.canvas, 0.5),
+            tab_bar_height: 28.0,
+            tab_radius: CornerRadius {
                 nw: RADIUS,
                 ne: RADIUS,
                 sw: 0,
                 se: 0,
             },
-            bg_fill,
-            text_color,
+            body: p.panel,
+            tab_hovered: p.hover,
+            close_hovered: p.pressed,
+            border: p.border,
+            accent: p.accent,
+            text: p.text,
+            text_weak: p.text_weak,
+            drop_parent: p.accent_weak,
+            drop_target: p.accent.gamma_multiply(0.25),
         }
-    };
-    let t = &mut s.tab;
-    t.active = tab(p.panel, p.border, p.text);
-    t.focused = tab(p.panel, p.border, p.text);
-    t.active_with_kb_focus = tab(p.panel, p.accent, p.text);
-    t.focused_with_kb_focus = tab(p.panel, p.accent, p.text);
-    t.inactive = tab(Color32::TRANSPARENT, Color32::TRANSPARENT, p.text_weak);
-    t.inactive_with_kb_focus = tab(Color32::TRANSPARENT, p.accent, p.text_weak);
-    t.hovered = tab(p.hover, Color32::TRANSPARENT, p.text);
-    t.hline_below_active_tab_name = false;
-    t.tab_body.bg_fill = p.panel;
-    t.tab_body.stroke = Stroke::NONE;
-    t.tab_body.corner_radius = CornerRadius::ZERO;
-    t.tab_body.inner_margin = Margin::same(PANEL_MARGIN);
+    }
 
-    let b = &mut s.buttons;
-    b.close_tab_color = p.text_weak;
-    b.close_tab_active_color = p.text;
-    b.close_tab_bg_fill = p.pressed;
-
-    let o = &mut s.overlay;
-    o.overlay_type = egui_dock::OverlayType::HighlightedAreas;
-    o.selection_color = p.accent.gamma_multiply(0.25);
-    o.selection_stroke_width = 1.0;
-    o.hovered_leaf_highlight = egui_dock::LeafHighlighting {
-        color: p.accent_weak,
-        corner_radius: CornerRadius::same(RADIUS),
-        stroke: Stroke::new(1.0, p.accent),
-        expansion: 0.0,
-    };
-    s
+    /// Returns fill, outline and text colour of a tab.
+    pub fn tab(&self, active: bool, hovered: bool) -> (Color32, Color32, Color32) {
+        match (active, hovered) {
+            (true, _) => (self.body, self.border, self.text),
+            (false, true) => (self.tab_hovered, Color32::TRANSPARENT, self.text),
+            (false, false) => (Color32::TRANSPARENT, Color32::TRANSPARENT, self.text_weak),
+        }
+    }
 }
 
 /// Returns the icon and tooltip of the theme toggle for `preference`.

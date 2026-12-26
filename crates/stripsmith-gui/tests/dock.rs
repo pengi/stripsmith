@@ -248,3 +248,56 @@ fn edit_in_progress_applies_when_its_panel_closes() {
     assert_eq!(h.state().editor.template().name, format!("{name} 2"));
     assert_eq!(undo_len(&h), 1);
 }
+
+/// Drags the tab of `kind` to `to` and drops it there.
+fn drop_tab(h: &mut Harness<'_, StripsmithApp>, kind: PanelKind, to: egui::Pos2) {
+    // Left of the centre, clear of the close button.
+    let from = tab(h, kind).unwrap().center() - egui::vec2(8.0, 0.0);
+    drag(h, from, to - from);
+}
+
+#[test]
+fn panel_dropped_on_the_canvas_returns() {
+    let mut h = harness(ThemePreference::Light);
+    let canvas = h.state().editor.canvas.rect.unwrap();
+    drop_tab(&mut h, PanelKind::Data, canvas.center());
+    assert_eq!(h.state().panels, PanelLayout::default());
+    // The canvas tab stays in place too.
+    let canvas_tab = canvas.left_top() + egui::vec2(50.0, -14.0);
+    drag(&mut h, canvas_tab, egui::vec2(-150.0, 500.0));
+    assert_eq!(h.state().panels, PanelLayout::default());
+}
+
+#[test]
+fn panel_dropped_beside_the_canvas_splits_it() {
+    let mut h = harness(ThemePreference::Light);
+    let canvas = h.state().editor.canvas.rect.unwrap();
+    drop_tab(
+        &mut h,
+        PanelKind::Data,
+        egui::pos2(canvas.right() - 60.0, canvas.center().y),
+    );
+    let narrow = h.state().editor.canvas.rect.unwrap();
+    assert!(narrow.width() < canvas.width() - 100.0, "{narrow:?}");
+    assert!(tab(&h, PanelKind::Data).unwrap().left() >= narrow.right());
+    assert_content(&h, PanelKind::Data, true);
+}
+
+#[test]
+fn panel_dropped_beside_a_group_keeps_the_group() {
+    let mut h = harness(ThemePreference::Light);
+    let media = content(&h, PanelKind::Media).unwrap();
+    // The lower half of the group, where the drop targets of the group and
+    // of its active panel compete.
+    drop_tab(
+        &mut h,
+        PanelKind::Data,
+        egui::pos2(1250.0, media.center().y),
+    );
+    let top = tab(&h, PanelKind::Media).unwrap().top();
+    for kind in [PanelKind::Label, PanelKind::Fonts, PanelKind::Data] {
+        assert_eq!(tab(&h, kind).unwrap().top(), top, "{kind:?}");
+    }
+    assert_content(&h, PanelKind::Media, true);
+    assert_content(&h, PanelKind::Data, true);
+}
